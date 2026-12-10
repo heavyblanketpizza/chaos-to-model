@@ -1,0 +1,795 @@
+{
+  "@context": {
+    "@language": "en",
+    "@vocab": "https://schema.org/",
+    "arrayShape": "cr:arrayShape",
+    "citeAs": "cr:citeAs",
+    "column": "cr:column",
+    "conformsTo": "dct:conformsTo",
+    "containedIn": "cr:containedIn",
+    "cr": "http://mlcommons.org/croissant/",
+    "data": {
+      "@id": "cr:data",
+      "@type": "@json"
+    },
+    "dataType": {
+      "@id": "cr:dataType",
+      "@type": "@vocab"
+    },
+    "dct": "http://purl.org/dc/terms/",
+    "description": {
+      "@container": "@language"
+    },
+    "equivalentProperty": "cr:equivalentProperty",
+    "examples": {
+      "@id": "cr:examples",
+      "@type": "@json"
+    },
+    "extract": "cr:extract",
+    "field": "cr:field",
+    "fileObject": "cr:fileObject",
+    "fileProperty": "cr:fileProperty",
+    "fileSet": "cr:fileSet",
+    "format": "cr:format",
+    "includes": "cr:includes",
+    "isArray": "cr:isArray",
+    "isLiveDataset": "cr:isLiveDataset",
+    "jsonPath": "cr:jsonPath",
+    "key": "cr:key",
+    "md5": "cr:md5",
+    "name": {
+      "@container": "@language"
+    },
+    "parentField": "cr:parentField",
+    "path": "cr:path",
+    "prov": "http://www.w3.org/ns/prov#",
+    "rai": "http://mlcommons.org/croissant/RAI/",
+    "recordSet": "cr:recordSet",
+    "references": "cr:references",
+    "regex": "cr:regex",
+    "repeated": "cr:repeated",
+    "replace": "cr:replace",
+    "samplingRate": "cr:samplingRate",
+    "sc": "https://schema.org/",
+    "separator": "cr:separator",
+    "source": "cr:source",
+    "subField": "cr:subField",
+    "transform": "cr:transform"
+  },
+  "@type": "sc:Dataset",
+  "conformsTo": "http://mlcommons.org/croissant/1.1",
+  "name": "c2m-mlx",
+  "description": "5 rows (9836 characters) from 5 documents in 5 works, exported by chaos-to-model 0.1.0 under the 'mlx' profile. Every row carries its lineage (source document, pages, and boxes), its rights at export time, and flags; a row read from a document also carries the document's metadata, with each field's source.",
+  "license": [
+    "LicenseRef-c2m-unknown",
+    "https://creativecommons.org/publicdomain/mark/1.0/",
+    "https://spdx.org/licenses/CC-BY-4.0.html",
+    "https://spdx.org/licenses/CC0-1.0.html"
+  ],
+  "version": "0.0.0",
+  "datePublished": "1970-01-01",
+  "citeAs": "c2m-mlx: 5 rows from 5 documents, exported by chaos-to-model 0.1.0 under the 'mlx' profile.",
+  "inLanguage": [
+    "en",
+    "ko"
+  ],
+  "isLiveDataset": false,
+  "keywords": [
+    "chaos-to-model",
+    "continued pretraining",
+    "provenance"
+  ],
+  "prov:wasGeneratedBy": {
+    "@type": "prov:Activity",
+    "name": "c2m export mlx",
+    "prov:wasAssociatedWith": {
+      "@type": "prov:SoftwareAgent",
+      "name": "chaos-to-model 0.1.0"
+    }
+  },
+  "prov:wasDerivedFrom": [
+    {
+      "@id": "urn:sha256:38acae0d9de63a89843db61ad74beec3cde3ff4c4236c1f1dbb992d961a0017d"
+    },
+    {
+      "@id": "urn:sha256:44566b367b9262b3ab8c18f5e680a6aa4756aef3d9af714a4b2e3b71463d89d9"
+    },
+    {
+      "@id": "urn:sha256:64862e7c978f552729ea2a4e9187a4ca3e3764ff085bd43d2a3c74a2548e0013"
+    },
+    {
+      "@id": "urn:sha256:7638d5c99275549c800e552ab86b05ebebf2727c00ad3c6779080622a9e225e7"
+    },
+    {
+      "@id": "urn:sha256:9fe38f5451159092dd4bed21b89ff18a9741327fc7740bc00436aa832049f029"
+    }
+  ],
+  "distribution": [
+    {
+      "@type": "cr:FileObject",
+      "@id": "data/train-00000-of-00001.parquet",
+      "name": "data/train-00000-of-00001.parquet",
+      "contentUrl": "data/train-00000-of-00001.parquet",
+      "encodingFormat": "application/x-parquet",
+      "sha256": "53aafd83b4a178071277eeeda434523d86a11095d70992325c3518bebc3fd8b1"
+    },
+    {
+      "@type": "cr:FileObject",
+      "@id": "data/validation-00000-of-00001.parquet",
+      "name": "data/validation-00000-of-00001.parquet",
+      "contentUrl": "data/validation-00000-of-00001.parquet",
+      "encodingFormat": "application/x-parquet",
+      "sha256": "9f3d288c1b1f6b703afa6cad793c5f4ba3a0201524b68ab5558b716f213c0982"
+    },
+    {
+      "@type": "cr:FileSet",
+      "@id": "parquet-shards",
+      "name": "parquet-shards",
+      "encodingFormat": "application/x-parquet",
+      "includes": "data/*.parquet"
+    },
+    {
+      "@type": "cr:FileObject",
+      "@id": "sft/train.jsonl",
+      "name": "sft/train.jsonl",
+      "contentUrl": "sft/train.jsonl",
+      "encodingFormat": "application/jsonlines",
+      "sha256": "02f279ab72176917d7a8a84fd9ad18826419ff578026cb1ccd05fa78440c42f1"
+    },
+    {
+      "@type": "cr:FileObject",
+      "@id": "sft/valid.jsonl",
+      "name": "sft/valid.jsonl",
+      "contentUrl": "sft/valid.jsonl",
+      "encodingFormat": "application/jsonlines",
+      "sha256": "b825301bf834067c32c8de94dad0f03d64b800cff07decef2aef48367c7b20d4"
+    },
+    {
+      "@type": "cr:FileObject",
+      "@id": "sft/meta.parquet",
+      "name": "sft/meta.parquet",
+      "contentUrl": "sft/meta.parquet",
+      "encodingFormat": "application/x-parquet",
+      "sha256": "5ef696b461812894bad17723c099bb3efc404ec594f2e34c2170c3c8889bf46b"
+    },
+    {
+      "@type": "cr:FileObject",
+      "@id": "preference/train.jsonl",
+      "name": "preference/train.jsonl",
+      "contentUrl": "preference/train.jsonl",
+      "encodingFormat": "application/jsonlines",
+      "sha256": "c0a99558d6e65b9cf88de53c9d904c7de6af81b065810b8dccb8ce07546f473c"
+    },
+    {
+      "@type": "cr:FileObject",
+      "@id": "preference/meta.parquet",
+      "name": "preference/meta.parquet",
+      "contentUrl": "preference/meta.parquet",
+      "encodingFormat": "application/x-parquet",
+      "sha256": "3f5e059fcd2aba60d64fe61e2d36039677d058ae7be21cbb1f9951d83e2cf49c"
+    },
+    {
+      "@type": "cr:FileObject",
+      "@id": "rl/train.jsonl",
+      "name": "rl/train.jsonl",
+      "contentUrl": "rl/train.jsonl",
+      "encodingFormat": "application/jsonlines",
+      "sha256": "677115f295186fee2c20a81c4054b74e1331ab0a94d17284cd9c8683a01a4d93"
+    },
+    {
+      "@type": "cr:FileObject",
+      "@id": "rl/valid.jsonl",
+      "name": "rl/valid.jsonl",
+      "contentUrl": "rl/valid.jsonl",
+      "encodingFormat": "application/jsonlines",
+      "sha256": "ccce89bed431dcba992b7eef8ffa6fd3ad47197c8aacdb98d4b49e522ce10912"
+    },
+    {
+      "@type": "cr:FileObject",
+      "@id": "rl/meta.parquet",
+      "name": "rl/meta.parquet",
+      "contentUrl": "rl/meta.parquet",
+      "encodingFormat": "application/x-parquet",
+      "sha256": "af366a541a41a9f18c1974e8c3535f43914045948ba4c6941f810a43cb4062ab"
+    },
+    {
+      "@type": "cr:FileObject",
+      "@id": "rl/verifier.py",
+      "name": "rl/verifier.py",
+      "contentUrl": "rl/verifier.py",
+      "encodingFormat": "text/x-python",
+      "sha256": "8be8b0fb46b21745d41838c07ec1d5c45f01883f1ec380662aa64ba49874c8d0"
+    },
+    {
+      "@type": "cr:FileSet",
+      "@id": "sft-jsonl",
+      "name": "sft-jsonl",
+      "encodingFormat": "application/jsonlines",
+      "includes": "sft/*.jsonl"
+    },
+    {
+      "@type": "cr:FileSet",
+      "@id": "preference-jsonl",
+      "name": "preference-jsonl",
+      "encodingFormat": "application/jsonlines",
+      "includes": "preference/*.jsonl"
+    },
+    {
+      "@type": "cr:FileSet",
+      "@id": "rl-jsonl",
+      "name": "rl-jsonl",
+      "encodingFormat": "application/jsonlines",
+      "includes": "rl/*.jsonl"
+    }
+  ],
+  "recordSet": [
+    {
+      "@type": "cr:RecordSet",
+      "@id": "corpus",
+      "name": "corpus",
+      "description": "One row per document or top-level section. Nested columns: identifiers (ISBN, OCLC, LCCN), section_spans and page_ends (code-point offsets into text), quality (named signals under a versioned set, per section too), rights (legal basis, jurisdiction, acquisition, opt-out evidence with IETF AIPREF values), synthesis (null unless generated), flags, and lineage (every source page, box, and frame).",
+      "field": [
+        {
+          "@type": "cr:Field",
+          "@id": "corpus/id",
+          "name": "id",
+          "description": "SHA-256 of the row's document and text (and, for a synthetic row, generator and prompt).",
+          "dataType": "sc:Text",
+          "source": {
+            "fileSet": {
+              "@id": "parquet-shards"
+            },
+            "extract": {
+              "column": "id"
+            }
+          }
+        },
+        {
+          "@type": "cr:Field",
+          "@id": "corpus/text",
+          "name": "text",
+          "description": "The text: a whole document, or one of its top-level sections.",
+          "dataType": "sc:Text",
+          "source": {
+            "fileSet": {
+              "@id": "parquet-shards"
+            },
+            "extract": {
+              "column": "text"
+            }
+          }
+        },
+        {
+          "@type": "cr:Field",
+          "@id": "corpus/doc_sha256",
+          "name": "doc_sha256",
+          "description": "SHA-256 of the original file the text came from.",
+          "dataType": "sc:Text",
+          "source": {
+            "fileSet": {
+              "@id": "parquet-shards"
+            },
+            "extract": {
+              "column": "doc_sha256"
+            }
+          }
+        },
+        {
+          "@type": "cr:Field",
+          "@id": "corpus/work_id",
+          "name": "work_id",
+          "description": "The work the document belongs to; editions and duplicates share it.",
+          "dataType": "sc:Text",
+          "source": {
+            "fileSet": {
+              "@id": "parquet-shards"
+            },
+            "extract": {
+              "column": "work_id"
+            }
+          }
+        },
+        {
+          "@type": "cr:Field",
+          "@id": "corpus/split",
+          "name": "split",
+          "description": "The split; whole works are held out, never parts of them.",
+          "dataType": "sc:Text",
+          "source": {
+            "fileSet": {
+              "@id": "parquet-shards"
+            },
+            "extract": {
+              "column": "split"
+            }
+          }
+        },
+        {
+          "@type": "cr:Field",
+          "@id": "corpus/work_size",
+          "name": "work_size",
+          "description": "Documents in the work: editions, exact and near duplicates.",
+          "dataType": "sc:Integer",
+          "source": {
+            "fileSet": {
+              "@id": "parquet-shards"
+            },
+            "extract": {
+              "column": "work_size"
+            }
+          }
+        },
+        {
+          "@type": "cr:Field",
+          "@id": "corpus/near_duplicate_count",
+          "name": "near_duplicate_count",
+          "description": "Other documents with the same or nearly the same text.",
+          "dataType": "sc:Integer",
+          "source": {
+            "fileSet": {
+              "@id": "parquet-shards"
+            },
+            "extract": {
+              "column": "near_duplicate_count"
+            }
+          }
+        },
+        {
+          "@type": "cr:Field",
+          "@id": "corpus/chars",
+          "name": "chars",
+          "description": "Unicode code points in the text.",
+          "dataType": "sc:Integer",
+          "source": {
+            "fileSet": {
+              "@id": "parquet-shards"
+            },
+            "extract": {
+              "column": "chars"
+            }
+          }
+        },
+        {
+          "@type": "cr:Field",
+          "@id": "corpus/token_count",
+          "name": "token_count",
+          "description": "Tokens in the text, counted by the tokenizer the next field names.",
+          "dataType": "sc:Integer",
+          "source": {
+            "fileSet": {
+              "@id": "parquet-shards"
+            },
+            "extract": {
+              "column": "token_count"
+            }
+          }
+        },
+        {
+          "@type": "cr:Field",
+          "@id": "corpus/tokenizer",
+          "name": "tokenizer",
+          "description": "The tiktoken encoding that counted token_count.",
+          "dataType": "sc:Text",
+          "source": {
+            "fileSet": {
+              "@id": "parquet-shards"
+            },
+            "extract": {
+              "column": "tokenizer"
+            }
+          }
+        },
+        {
+          "@type": "cr:Field",
+          "@id": "corpus/language",
+          "name": "language",
+          "description": "BCP-47 language holding most of the row's characters, or und.",
+          "dataType": "sc:Text",
+          "source": {
+            "fileSet": {
+              "@id": "parquet-shards"
+            },
+            "extract": {
+              "column": "language"
+            }
+          }
+        },
+        {
+          "@type": "cr:Field",
+          "@id": "corpus/language_script",
+          "name": "language_script",
+          "description": "ISO 15924 script of that language's letters.",
+          "dataType": "sc:Text",
+          "source": {
+            "fileSet": {
+              "@id": "parquet-shards"
+            },
+            "extract": {
+              "column": "language_script"
+            }
+          }
+        },
+        {
+          "@type": "cr:Field",
+          "@id": "corpus/language_score",
+          "name": "language_score",
+          "description": "Mean language-identification confidence of the text in that language.",
+          "dataType": "sc:Float",
+          "source": {
+            "fileSet": {
+              "@id": "parquet-shards"
+            },
+            "extract": {
+              "column": "language_score"
+            }
+          }
+        },
+        {
+          "@type": "cr:Field",
+          "@id": "corpus/language_share",
+          "name": "language_share",
+          "description": "Share of the row's characters in that language.",
+          "dataType": "sc:Float",
+          "source": {
+            "fileSet": {
+              "@id": "parquet-shards"
+            },
+            "extract": {
+              "column": "language_share"
+            }
+          }
+        },
+        {
+          "@type": "cr:Field",
+          "@id": "corpus/metadata",
+          "name": "metadata",
+          "description": "The document's metadata at export time; null on a synthetic row. The row's language is in its own fields.",
+          "subField": [
+            {
+              "@type": "cr:Field",
+              "@id": "corpus/metadata/title",
+              "name": "title",
+              "description": "The document's title.",
+              "dataType": "sc:Text",
+              "source": {
+                "fileSet": {
+                  "@id": "parquet-shards"
+                },
+                "extract": {
+                  "column": "metadata"
+                },
+                "transform": [
+                  {
+                    "jsonPath": "title"
+                  }
+                ]
+              }
+            },
+            {
+              "@type": "cr:Field",
+              "@id": "corpus/metadata/creators",
+              "name": "creators",
+              "description": "The document's creators, in order.",
+              "subField": [
+                {
+                  "@type": "cr:Field",
+                  "@id": "corpus/metadata/creators/name",
+                  "name": "name",
+                  "description": "The creator's name as the document writes it.",
+                  "dataType": "sc:Text",
+                  "source": {
+                    "fileSet": {
+                      "@id": "parquet-shards"
+                    },
+                    "extract": {
+                      "column": "metadata"
+                    },
+                    "transform": [
+                      {
+                        "jsonPath": "creators"
+                      },
+                      {
+                        "jsonPath": "name"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "@type": "cr:Field",
+                  "@id": "corpus/metadata/creators/kind",
+                  "name": "kind",
+                  "description": "person or organization; null for a name read from the file's own metadata.",
+                  "dataType": "sc:Text",
+                  "source": {
+                    "fileSet": {
+                      "@id": "parquet-shards"
+                    },
+                    "extract": {
+                      "column": "metadata"
+                    },
+                    "transform": [
+                      {
+                        "jsonPath": "creators"
+                      },
+                      {
+                        "jsonPath": "kind"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "@type": "cr:Field",
+                  "@id": "corpus/metadata/creators/role",
+                  "name": "role",
+                  "description": "author, editor, translator, illustrator, or contributor.",
+                  "dataType": "sc:Text",
+                  "source": {
+                    "fileSet": {
+                      "@id": "parquet-shards"
+                    },
+                    "extract": {
+                      "column": "metadata"
+                    },
+                    "transform": [
+                      {
+                        "jsonPath": "creators"
+                      },
+                      {
+                        "jsonPath": "role"
+                      }
+                    ]
+                  }
+                }
+              ],
+              "isArray": true
+            },
+            {
+              "@type": "cr:Field",
+              "@id": "corpus/metadata/publisher",
+              "name": "publisher",
+              "description": "The document's publisher.",
+              "dataType": "sc:Text",
+              "source": {
+                "fileSet": {
+                  "@id": "parquet-shards"
+                },
+                "extract": {
+                  "column": "metadata"
+                },
+                "transform": [
+                  {
+                    "jsonPath": "publisher"
+                  }
+                ]
+              }
+            },
+            {
+              "@type": "cr:Field",
+              "@id": "corpus/metadata/issued",
+              "name": "issued",
+              "description": "When the document was issued: EDTF level 0 (YYYY, YYYY-MM, YYYY-MM-DD).",
+              "dataType": "sc:Text",
+              "source": {
+                "fileSet": {
+                  "@id": "parquet-shards"
+                },
+                "extract": {
+                  "column": "metadata"
+                },
+                "transform": [
+                  {
+                    "jsonPath": "issued"
+                  }
+                ]
+              }
+            },
+            {
+              "@type": "cr:Field",
+              "@id": "corpus/metadata/sources",
+              "name": "sources",
+              "description": "Where each field came from; a null value from a human was decided absent.",
+              "subField": [
+                {
+                  "@type": "cr:Field",
+                  "@id": "corpus/metadata/sources/title",
+                  "name": "title",
+                  "description": "Where the value came from: human, model, embedded (the file's own metadata), heading, or null.",
+                  "dataType": "sc:Text",
+                  "source": {
+                    "fileSet": {
+                      "@id": "parquet-shards"
+                    },
+                    "extract": {
+                      "column": "metadata"
+                    },
+                    "transform": [
+                      {
+                        "jsonPath": "sources"
+                      },
+                      {
+                        "jsonPath": "title"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "@type": "cr:Field",
+                  "@id": "corpus/metadata/sources/creators",
+                  "name": "creators",
+                  "description": "Where the value came from: human, model, embedded (the file's own metadata), heading, or null.",
+                  "dataType": "sc:Text",
+                  "source": {
+                    "fileSet": {
+                      "@id": "parquet-shards"
+                    },
+                    "extract": {
+                      "column": "metadata"
+                    },
+                    "transform": [
+                      {
+                        "jsonPath": "sources"
+                      },
+                      {
+                        "jsonPath": "creators"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "@type": "cr:Field",
+                  "@id": "corpus/metadata/sources/publisher",
+                  "name": "publisher",
+                  "description": "Where the value came from: human, model, embedded (the file's own metadata), heading, or null.",
+                  "dataType": "sc:Text",
+                  "source": {
+                    "fileSet": {
+                      "@id": "parquet-shards"
+                    },
+                    "extract": {
+                      "column": "metadata"
+                    },
+                    "transform": [
+                      {
+                        "jsonPath": "sources"
+                      },
+                      {
+                        "jsonPath": "publisher"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "@type": "cr:Field",
+                  "@id": "corpus/metadata/sources/issued",
+                  "name": "issued",
+                  "description": "Where the value came from: human, model, embedded (the file's own metadata), heading, or null.",
+                  "dataType": "sc:Text",
+                  "source": {
+                    "fileSet": {
+                      "@id": "parquet-shards"
+                    },
+                    "extract": {
+                      "column": "metadata"
+                    },
+                    "transform": [
+                      {
+                        "jsonPath": "sources"
+                      },
+                      {
+                        "jsonPath": "issued"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "@type": "cr:Field",
+              "@id": "corpus/metadata/described_by",
+              "name": "described_by",
+              "description": "model@revision of the description behind any field whose source is model.",
+              "dataType": "sc:Text",
+              "source": {
+                "fileSet": {
+                  "@id": "parquet-shards"
+                },
+                "extract": {
+                  "column": "metadata"
+                },
+                "transform": [
+                  {
+                    "jsonPath": "described_by"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "@type": "cr:RecordSet",
+      "@id": "sft",
+      "name": "sft",
+      "description": "One row per a passage and a question, and the answer to learn, rendered for mlx-lm-lora's strings.",
+      "field": [
+        {
+          "@type": "cr:Field",
+          "@id": "sft/id",
+          "name": "id",
+          "description": "SHA-256 of the row's set and content; meta.parquet holds its provenance.",
+          "dataType": "sc:Text",
+          "source": {
+            "fileSet": {
+              "@id": "sft-jsonl"
+            },
+            "extract": {
+              "column": "id"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "@type": "cr:RecordSet",
+      "@id": "preference",
+      "name": "preference",
+      "description": "One row per a passage and a question, a chosen reply and a rejected one, rendered for mlx-lm-lora's strings.",
+      "field": [
+        {
+          "@type": "cr:Field",
+          "@id": "preference/id",
+          "name": "id",
+          "description": "SHA-256 of the row's set and content; meta.parquet holds its provenance.",
+          "dataType": "sc:Text",
+          "source": {
+            "fileSet": {
+              "@id": "preference-jsonl"
+            },
+            "extract": {
+              "column": "id"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "@type": "cr:RecordSet",
+      "@id": "rl",
+      "name": "rl",
+      "description": "One row per a passage and a question to answer in the passage's own words, scored by rl/verifier.py, rendered for mlx-lm-lora's strings.",
+      "field": [
+        {
+          "@type": "cr:Field",
+          "@id": "rl/id",
+          "name": "id",
+          "description": "SHA-256 of the row's set and content; meta.parquet holds its provenance.",
+          "dataType": "sc:Text",
+          "source": {
+            "fileSet": {
+              "@id": "rl-jsonl"
+            },
+            "extract": {
+              "column": "id"
+            }
+          }
+        },
+        {
+          "@type": "cr:Field",
+          "@id": "rl/answer",
+          "name": "answer",
+          "description": "The short answer, words of the passage, that the verifier scores replies against.",
+          "dataType": "sc:Text",
+          "source": {
+            "fileSet": {
+              "@id": "rl-jsonl"
+            },
+            "extract": {
+              "column": "answer"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

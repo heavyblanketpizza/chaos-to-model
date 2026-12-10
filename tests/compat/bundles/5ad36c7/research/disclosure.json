@@ -1,0 +1,151 @@
+{
+  "format": "chaos-to-model/disclosure/5",
+  "profile": "research",
+  "toolkit": "chaos-to-model 0.1.0",
+  "sources": {
+    "documents": 5,
+    "works": 5,
+    "media_types": {
+      "epub": 1,
+      "html": 2,
+      "markdown": 1,
+      "pdf": 1
+    },
+    "rights_statuses": {
+      "open-license": 2,
+      "public-domain": 2,
+      "unknown": 1
+    },
+    "jurisdictions": {
+      "none": 5
+    },
+    "licenses": {
+      "CC-BY-4.0": 1,
+      "CC0-1.0": 1,
+      "none": 3
+    },
+    "acquisition": {
+      "none": 3,
+      "purchase": 2
+    }
+  },
+  "content": {
+    "rows": 15,
+    "characters": 17883,
+    "splits": {
+      "train": 14,
+      "validation": 1
+    },
+    "languages": {
+      "en": 16804,
+      "ko": 1079
+    }
+  },
+  "collection": {
+    "first_ingested": null,
+    "last_ingested": null
+  },
+  "processing": {
+    "excluded_documents": {
+      "duplicate": 0
+    },
+    "dropped_blocks": {
+      "boilerplate": 3,
+      "section:front": 2,
+      "section:index": 2,
+      "section:toc": 2
+    },
+    "duplicate_documents_collapsed": 0,
+    "metadata": {
+      "described_documents": 0,
+      "models": [],
+      "web_lookup": false
+    }
+  },
+  "personal_information": {
+    "redactions": {
+      "email": 1,
+      "phone": 1
+    },
+    "sensitivity_admitted": [
+      "public",
+      "personal"
+    ],
+    "documents_excluded_by_sensitivity": 0,
+    "redacted_kinds": [
+      "email",
+      "phone",
+      "ip_address",
+      "payment_card",
+      "iban",
+      "kr_rrn",
+      "us_ssn",
+      "passport_mrz"
+    ],
+    "metadata_values_dropped": 0
+  },
+  "rights_reservations": {
+    "honored": true,
+    "documents_excluded": 0,
+    "mechanisms": [
+      "TDMRep",
+      "C2PA training-and-mining assertion",
+      "robots noai",
+      "IETF AIPREF (draft-ietf-aipref-vocab-08), mapped from the above"
+    ]
+  },
+  "synthetic_data": {
+    "rows": 10,
+    "share": 0.666667,
+    "characters": 8047,
+    "generators": [
+      "stub/model@unpinned"
+    ],
+    "recipes": {
+      "entigraph": {
+        "kind": "entigraph",
+        "rows": 6
+      },
+      "rephrase": {
+        "kind": "rephrase",
+        "rows": 4
+      },
+      "qa": {
+        "kind": "qa",
+        "rows": 14
+      }
+    },
+    "fine_tuning_sets": {
+      "preference": 2,
+      "rl": 14,
+      "sft": 29
+    },
+    "verification": "deterministic checks only; no model judged the rows",
+    "judge": null,
+    "excluded": {
+      "held_out": 1,
+      "over_share": 8
+    },
+    "generator_licenses": {
+      "stub/model@unpinned": "Apache-2.0"
+    }
+  },
+  "frameworks": {
+    "eu_ai_act_public_summary": {
+      "data sources": "sources",
+      "text and data mining reservations": "rights_reservations",
+      "personal data": "personal_information",
+      "processing": "processing"
+    },
+    "california_ab_2013": {
+      "sources or owners": "sources",
+      "number and types of data points": "content",
+      "intellectual property status": "sources.rights_statuses",
+      "purchased or licensed": "sources.acquisition",
+      "personal information": "personal_information",
+      "cleaning and processing": "processing",
+      "collection dates": "collection",
+      "synthetic data": "synthetic_data"
+    }
+  }
+}

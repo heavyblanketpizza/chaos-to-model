@@ -1,0 +1,124 @@
+# chaos-to-model workspace configuration. Every key shown is the default; delete any you do not change.
+
+inbox = "raw"                        # put documents here; `c2m run` ingests them. Or an absolute or ~ path.
+
+[ingest]
+max_file_bytes = 2_147_483_648       # larger files are quarantined as too_large
+follow_symlinks = false
+exclude = ["**/.*", "**/.DS_Store"]  # glob patterns, relative to each ingested root
+
+[rights]
+require_evidence = true              # any status but "unknown" needs evidence
+
+[profile]
+tiny_font_pt = 2.0                   # text smaller than this is a hidden-text signal
+scanned_image_ratio = 0.8            # image coverage above which a page with little text is a scan
+min_text_chars = 32
+garbled_ratio = 0.05                 # replacement-character share that marks a text layer as garbled
+force_ocr_on_hidden = false          # false: the screen decides; true: OCR every flagged page
+
+[screen]
+sample_rate = 0.02                   # share of clean born-digital pages screened anyway
+seed = 0
+dpi = 200
+suspicious_threshold = 0.15
+
+[parse]
+device = "mps"                       # "mps", "cpu", or "auto"
+document_timeout_s = 1800.0
+ocr_languages = []                   # Apple Vision languages; empty means automatic detection
+
+[escalate]
+mode = "cascade"                     # or "vlm-all": every OCR-derived page goes to the readers
+agree_threshold = 0.8                # two competent readings of a real page score 0.8 to 0.95
+ocr_confidence_threshold = 0.8
+min_chars = 16                       # OCR text shorter than this on a page is escalated
+preference = ["paddleocr-vl", "glm-ocr", "base"]
+concurrency = 4                      # match the model server's batch slots
+
+# Each reader is a full-page OCR model behind an OpenAI-compatible URL; see sidecar/README.md.
+[readers.paddleocr-vl]
+base_url = "http://127.0.0.1:8000/v1"
+model = "PaddlePaddle/PaddleOCR-VL-1.6"
+prompt = "OCR:"
+license = "Apache-2.0"
+response_format = "markdown"
+max_tokens = 4096
+timeout_s = 300.0
+
+[readers.glm-ocr]
+base_url = "http://127.0.0.1:8001/v1"
+model = "mlx-community/GLM-OCR-bf16"
+prompt = "Text Recognition:"
+license = "MIT"
+response_format = "markdown"
+max_tokens = 4096
+timeout_s = 300.0
+
+# `c2m fix-metadata` asks this local model to correct PDF titles, authors, and dates before ingestion.
+[metadata_agent]
+base_url = "http://127.0.0.1:8083/v1"
+model = "qwen3.8-27b"
+max_turns = 6                        # model replies per document, page reads and corrections included
+page_chars = 2000                    # characters of each page the model reads
+timeout_s = 300.0
+
+[runner]
+commit_every_units = 64
+commit_every_seconds = 30.0
+circuit_breaker = 5                  # consecutive transient failures that stop a stage
+
+[policy]
+allowed_model_licenses = ["Apache-2.0", "MIT"]
+
+# ---------------------------------------------------------------- curation
+
+[compose]
+chunk_chars = 1500                   # chunks pack blocks up to this size and never cross sections
+max_chunk_chars = 4000               # longer blocks split at sentence ends
+
+[language]
+min_chars = 20                       # fewer letters than this: "und"
+min_confidence = 0.5                 # a lower top probability: "und"
+
+[pii]
+phone_regions = ["US", "GB", "KR", "JP", "CN", "DE", "FR"]   # national formats recognized; "+" numbers always
+personal_contact_density = 0.5       # contact findings per 1,000 characters that make a document personal
+
+[sketch]
+shingle_chars = 5                    # character windows, so CJK needs no word segmentation
+permutations = 128
+seed = 0
+
+[cluster]
+near_threshold = 0.8                 # estimated Jaccard similarity at which two documents are one work
+split_seed = 0
+splits = { train = 0.98, validation = 0.01, test = 0.01 }   # whole works are held out, never chunks
+
+[signing]
+key = "~/.config/chaos-to-model/signing-key.pem"            # create it with `c2m keygen`
+
+# ---------------------------------------------------------------- exports: `c2m export NAME`
+
+[exports.public]                     # what may be published
+rights = ["public-domain", "open-license"]
+sensitivity = ["public"]             # "public", "personal", "private"
+honor_optouts = true                 # TDM reservations, C2PA "notAllowed", robots "noai"
+languages = []                       # empty: every language
+unit = "document"                    # "document" (whole documents) or "section" (top-level sections)
+drop_sections = ["front", "toc", "index"]
+drop_labels = ["document_index"]
+boilerplate_works = 3                # a block in this many works is boilerplate; 0 keeps every block
+boilerplate_min_chars = 40
+redact = ["email", "phone", "ip_address", "payment_card", "iban", "kr_rrn", "us_ssn", "passport_mrz"]
+unresolved_pages = "exclude"         # pages still awaiting OCR review: "exclude" or "include"
+min_chars = 200                      # shorter rows are dropped (section units merge first)
+tokenizer = "o200k_base"             # token_count's tiktoken encoding: "o200k_base" or "cl100k_base"
+sign = true
+shard_rows = 50_000
+shard_bytes = 536_870_912            # a shard also closes at 512 MiB of text
+# Optional quality filters, per chunk: min_letter_ratio, max_replacement_ratio, max_repetition
+
+[exports.research]                   # a private research corpus; unset keys take the built-in defaults
+rights = ["public-domain", "open-license", "licensed", "unknown"]
+sensitivity = ["public", "personal"]

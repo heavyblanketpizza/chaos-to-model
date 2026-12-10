@@ -1,0 +1,611 @@
+import re
+import shutil
+import sys
+from collections.abc import Callable
+from functools import partial
+from pathlib import Path
+
+import pytest
+
+from chaos_to_model import (
+    AcquisitionMethod,
+    CreatorKind,
+    CreatorName,
+    CreatorRole,
+    MetadataField,
+    Rights,
+    RightsStatus,
+    SensitivityLevel,
+    Workspace,
+    WriteResult,
+)
+from chaos_to_model.adapters.pdfmeta import read_back
+from chaos_to_model.core.digest import sha256_file
+from chaos_to_model.core.errors import ConfigError, WorkspaceError
+from chaos_to_model.pipeline.seatbelt import endpoint_of
+from chaos_to_model.store.cas import ObjectStore
+from chaos_to_model.store.rows import Candidate, HeadRow, LedgerRow, MetadataDecisionRow, make_event
+from chaos_to_model.store.tables import TableStore
+from chaos_to_model.workspace import Check
+from tests import corpus, factories
+from tests.describing import (
+    BOOK,
+    BOOK_RECORD,
+    DOWN,
+    MODEL,
+    calling,
+    close_services,
+    configure,
+    copy_library,
+    scripted,
+    searxng,
+    seed_library,
+)
+from tests.factories import DOC, NOW
+from tests.making import SERVE
+from tests.stub_chat import stub_chat
+from tests.stub_web import stub_web
+
+
+@pytest.fixture
+def inbox(tmp_path: Path) -> Path:
+    folder = tmp_path / "Downloads"
+    folder.mkdir()
+    corpus.born_digital_pdf(folder / "prose.pdf", pages=[["One."], ["Two."]])
+    corpus.write(folder / "empty.pdf", b"")
+    corpus.epub(folder / "book.epub")
+    return folder
+
+
+@pytest.fixture
+def workspace(tmp_path: Path) -> Workspace:
+    return Workspace.init(tmp_path / "library")
+
+
+@pytest.fixture
+def doc(workspace: Workspace, inbox: Path) -> str:
+    workspace.ingest([inbox])
+    return sha256_file(inbox / "prose.pdf")
+
+
+@pytest.fixture
+def offline(tmp_path: Path) -> Path:
+    root = tmp_path / "lib"
+    Workspace.init(root)
+    close_services(root)
+    return root
+
+
+def doctor(root: Path) -> dict[str, Check]:
+    return {check.name: check for check in Workspace.open(root).doctor()}
+
+
+def test_init_creates_layout_tables_and_an_empty_inbox(workspace: Workspace) -> None:
+    assert (workspace.root / "c2m.toml").is_file()
+    assert (workspace.root / "tables" / "documents.lance").is_dir()
+    assert workspace.sql("select count(*) from current_documents").fetchone() == (0,)
+    assert workspace.inbox == workspace.root / "raw"
+    assert workspace.inbox.is_dir()
+    assert not any(workspace.inbox.iterdir())
+
+
+def test_run_ingests_whatever_is_in_the_inbox(workspace: Workspace) -> None:
+    corpus.epub(workspace.inbox / "book.epub")
+    assert workspace.status(outstanding=True).outstanding["ingest"] == 1
+    assert workspace.run(until="ingest").exit_code == 0
+    assert workspace.status().documents == 1
+    assert workspace.status(outstanding=True).outstanding["ingest"] == 0
+
+
+def test_a_bare_ingest_reads_the_inbox(workspace: Workspace) -> None:
+    corpus.epub(workspace.inbox / "book.epub")
+    assert workspace.ingest().exit_code == 0
+    assert workspace.status().documents == 1
+
+
+def test_the_inbox_can_be_a_folder_elsewhere(workspace: Workspace, inbox: Path) -> None:
+    config = workspace.root / "c2m.toml"
+    config.write_text(config.read_text().replace('inbox = "raw"', f'inbox = "{inbox}"'))
+    elsewhere = Workspace.open(workspace.root)
+    assert elsewhere.inbox == inbox
+    assert elsewhere.run(until="ingest").exit_code == 0
+    assert elsewhere.status().documents == 3
+
+
+def test_without_an_inbox_run_still_runs_and_a_bare_ingest_says_why(workspace: Workspace) -> None:
+    workspace.inbox.rmdir()
+    assert workspace.run(until="ingest").exit_code == 0
+    with pytest.raises(ConfigError, match="nothing to ingest"):
+        workspace.ingest()
+
+
+def test_init_twice_fails(workspace: Workspace) -> None:
+    with pytest.raises(WorkspaceError, match="already"):
+        Workspace.init(workspace.root)
+
+
+def test_open_requires_a_workspace(tmp_path: Path) -> None:
+    with pytest.raises(WorkspaceError, match="not a c2m workspace"):
+        Workspace.open(tmp_path)
+
+
+def test_find_walks_up(workspace: Workspace) -> None:
+    deep = workspace.root / "notes" / "drafts"
+    deep.mkdir(parents=True)
+    assert Workspace.find(deep).root == workspace.root
+    with pytest.raises(WorkspaceError, match="no c2m workspace"):
+        Workspace.find(workspace.root.parent)
+
+
+def test_ingest_and_status(workspace: Workspace, inbox: Path) -> None:
+    report = workspace.ingest([inbox])
+    assert report.exit_code == 0
+    status = workspace.status()
+    assert (status.documents, status.accepted) == (3, 2)
+    assert status.quarantined == {"empty": 1}
+    ingest = next(stage for stage in status.stages if stage.name == "ingest")
+    assert (ingest.ok, ingest.failed) == (3, 0)
+
+
+def test_ingest_missing_path(workspace: Workspace, tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="nothing to ingest"):
+        workspace.ingest([tmp_path / "absent"])
+
+
+def test_status_invariant_and_throughput(workspace: Workspace, inbox: Path) -> None:
+    workspace.ingest([inbox])
+    workspace.run(until="profile")
+    status = workspace.status(outstanding=True)
+    assert status.outstanding["profile"] == 0
+    profile = [entry for entry in status.throughput if entry.stage == "profile"]
+    assert profile
+    assert profile[0].pages == 2
+    assert profile[0].pages_per_hour > 0
+
+
+def test_set_rights_requires_evidence(workspace: Workspace, doc: str) -> None:
+    with pytest.raises(ConfigError, match="requires evidence"):
+        workspace.set_rights(doc, Rights(status=RightsStatus.LICENSED))
+
+
+def test_set_rights_appends_and_wins(workspace: Workspace, doc: str) -> None:
+    bought = Rights(
+        status=RightsStatus.UNKNOWN,
+        jurisdiction="KR",
+        acquisition_method=AcquisitionMethod.PURCHASE,
+        acquisition="bookshop",
+        evidence="receipt:7",
+    )
+    workspace.set_rights(doc, bought)
+    row = workspace.sql(
+        "select status, jurisdiction, acquisition_method, acquisition, evidence from current_rights "
+        "where doc_sha256 = ?",
+        [doc],
+    ).fetchone()
+    assert row == ("unknown", "KR", "purchase", "bookshop", "receipt:7")
+
+
+def test_decisions_on_an_unknown_document_are_refused(workspace: Workspace) -> None:
+    with pytest.raises(ConfigError, match="no document"):
+        workspace.set_rights("0" * 64, Rights(status=RightsStatus.UNKNOWN))
+    with pytest.raises(ConfigError, match="no document"):
+        workspace.set_sensitivity(DOC, SensitivityLevel.PUBLIC, note="test numbers only")
+
+
+def _document(workspace: Workspace) -> None:
+    TableStore(workspace.root).insert_if_absent("documents", [factories.document_row()])
+    TableStore(workspace.root).upsert_heads(
+        [HeadRow(entity="document", key=DOC, producer=factories.PRODUCER, run_id="r", updated_at=NOW)]
+    )
+
+
+def _queued_review(workspace: Workspace) -> str:
+    _document(workspace)
+    tables = TableStore(workspace.root)
+    main = factories.parse_row(producer="1" * 64)
+    tables.insert_if_absent("parses", [main])
+    tables.insert_if_absent("pages", [factories.page_row(1, producer="1" * 64)])
+    queued = factories.resolution_row(selected_parse_id="v" * 64, producer="2" * 64)
+    candidates = (
+        Candidate(reader="base", parse_id=main.id),
+        Candidate(reader="paddleocr-vl", parse_id="v" * 64),
+    )
+    resolution = queued.model_copy(
+        update={"needs_review": True, "method": "review", "candidates": candidates}
+    )
+    tables.insert_if_absent("resolutions", [resolution])
+    tables.upsert_heads(
+        [
+            HeadRow(entity=entity, key=key, producer=producer, run_id="r", updated_at=NOW)
+            for entity, key, producer in (
+                ("parse", DOC, "1" * 64),
+                ("pages", DOC, "1" * 64),
+                ("resolution", f"{DOC}:1", "2" * 64),
+            )
+        ]
+    )
+    return main.id
+
+
+def test_review_resolve_changes_selection(workspace: Workspace) -> None:
+    base_id = _queued_review(workspace)
+    [item] = workspace.review_queue()
+    assert (item.doc_sha256, item.page_no, item.readers) == (DOC, 1, ("base", "paddleocr-vl"))
+    workspace.resolve_review(DOC, 1, "base", note="the scan is fine")
+    assert workspace.review_queue() == []
+    assert workspace.sql("select parse_id, selected_by from page_selection").fetchone() == (base_id, "review")
+
+
+def test_resolve_review_rejects_unknown_reader(workspace: Workspace) -> None:
+    _queued_review(workspace)
+    with pytest.raises(ConfigError, match="glm-ocr"):
+        workspace.resolve_review(DOC, 1, "glm-ocr")
+
+
+def test_resolve_review_without_resolution(workspace: Workspace) -> None:
+    _document(workspace)
+    with pytest.raises(ConfigError, match="no resolution"):
+        workspace.resolve_review(DOC[:8], 9, "base")
+
+
+def test_show_resolves_document(workspace: Workspace, inbox: Path, doc: str) -> None:
+    shown = workspace.show(doc)
+    assert shown.table == "documents"
+    assert shown.row["media_type"] == "pdf"
+    assert shown.paths == (str((inbox / "prose.pdf").resolve()),)
+    assert shown.rights is not None
+    assert shown.rights["status"] == "unknown"
+    assert [step["op"] for step in shown.steps] == ["ingest"]
+
+
+def test_show_any_row_by_id(workspace: Workspace, inbox: Path) -> None:
+    workspace.ingest([inbox])
+    workspace.run(until="profile")
+    [(page_id,)] = workspace.sql("select id from current_pages order by page_no limit 1").fetchall()
+    shown = workspace.show(str(page_id))
+    assert shown.table == "pages"
+    assert [step["op"] for step in shown.steps] == ["ingest", "profile"]
+
+
+def test_show_unknown(workspace: Workspace) -> None:
+    with pytest.raises(WorkspaceError, match="no row"):
+        workspace.show("f" * 64)
+
+
+def test_doctor_reports_unreachable_readers_and_marks_the_describe_checks_optional(offline: Path) -> None:
+    checks = doctor(offline)
+    assert checks["reader paddleocr-vl"].ok is False
+    assert "127.0.0.1:9" in checks["reader paddleocr-vl"].detail
+    assert "sidecar/serve.sh paddleocr-vl" in checks["reader paddleocr-vl"].detail
+    assert checks["tables"].ok
+    assert checks["apple vision" if sys.platform == "darwin" else "ocr"].ok
+    expected_gen_hint = (
+        "mlx_lm.server --model"
+        if sys.platform == "darwin"
+        else "uv run python -m scripts.serve_model run --role generator"
+    )
+    expected_judge_hint = (
+        "mlx_lm.server --model"
+        if sys.platform == "darwin"
+        else "uv run python -m scripts.serve_model run --role judge"
+    )
+    assert expected_gen_hint in checks["generator"].detail
+    assert expected_judge_hint in checks["judge"].detail
+    for name in ("describe model (optional)", "search (optional)"):
+        assert (checks[name].ok, checks[name].optional) == (False, True)
+    assert "sidecar/search.sh" in checks["search (optional)"].detail
+    assert not checks["macos" if sys.platform == "darwin" else "linux"].optional
+
+
+def test_doctor_accepts_a_stopped_reader_that_escalate_serves(offline: Path) -> None:
+    (offline / "serve-reader.sh").write_text("#!/bin/sh\n")
+    (offline / "serve-reader.sh").chmod(0o755)
+    text = (
+        (offline / "c2m.toml")
+        .read_text()
+        .replace('kind = "layout"', 'kind = "layout"\nserve = ["./serve-reader.sh", "paddleocr-vl"]')
+        .replace(
+            'prompt = "Text Recognition:"', 'prompt = "Text Recognition:"\nserve = ["no-such-command-c2m"]'
+        )
+    )
+    (offline / "c2m.toml").write_text(text)
+    checks = doctor(offline)
+    assert checks["reader paddleocr-vl"].ok
+    assert "escalate starts it" in checks["reader paddleocr-vl"].detail
+    assert checks["reader glm-ocr"].ok is False
+    assert "no-such-command-c2m" in checks["reader glm-ocr"].detail
+
+
+def test_doctor_checks_the_figures_describer_while_figures_are_on(offline: Path) -> None:
+    text = (offline / "c2m.toml").read_text()
+    describer = doctor(offline)["figures describer"]
+    assert (describer.ok, describer.optional) == (False, True)
+    assert "127.0.0.1:9" in describer.detail
+    assert "sidecar/serve.sh describer" in describer.detail
+    on = text.replace('enabled = false\nreader = "paddleocr-vl"', 'enabled = true\nreader = "paddleocr-vl"')
+    (offline / "c2m.toml").write_text(on)
+    describer = doctor(offline)["figures describer"]
+    assert (describer.ok, describer.optional) == (False, False)
+
+
+def test_doctor_checks_the_span_checker_only_while_it_is_on(offline: Path) -> None:
+    assert "span checker" not in doctor(offline)
+    text = (offline / "c2m.toml").read_text()
+    (offline / "c2m.toml").write_text(re.sub(r"(\[spans\][^\n]*\nenabled = )false", r"\1true", text))
+    checker = doctor(offline)["span checker"]
+    assert (checker.ok, checker.optional) == (False, False)
+    assert "127.0.0.1:9" in checker.detail
+
+
+def test_doctor_checks_each_generator_role_a_table_names(offline: Path) -> None:
+    assert "deep generator" not in doctor(offline)
+    text = (offline / "c2m.toml").read_text()
+    (offline / "c2m.toml").write_text(f'{text}\n[generators.deep]\nbase_url = "http://127.0.0.1:9/v1"\n')
+    deep = doctor(offline)["deep generator"]
+    assert (deep.ok, deep.optional) == (False, False)
+    assert "127.0.0.1:9" in deep.detail
+
+
+def test_doctor_accepts_a_stopped_describer_that_the_figures_stage_serves(offline: Path) -> None:
+    (offline / "serve-describer.sh").write_text("#!/bin/sh\n")
+    (offline / "serve-describer.sh").chmod(0o755)
+    text = (
+        (offline / "c2m.toml")
+        .read_text()
+        .replace('# serve = ["<checkout>/sidecar/serve.sh", "describer"]', 'serve = ["./serve-describer.sh"]')
+    )
+    (offline / "c2m.toml").write_text(text)
+    describer = doctor(offline)["figures describer"]
+    assert describer.ok
+    assert "the figures stage starts it" in describer.detail
+
+
+def serving(root: Path, generator: str, judge: str = SERVE["judge"]) -> None:
+    text = (root / "c2m.toml").read_text()
+    assert text.count(SERVE["generator"]) == text.count(SERVE["judge"]) == 1
+    (root / "c2m.toml").write_text(text.replace(SERVE["generator"], generator).replace(SERVE["judge"], judge))
+
+
+def test_doctor_accepts_a_stopped_generator_that_its_stages_serve_and_names_a_missing_command(
+    offline: Path,
+) -> None:
+    (offline / "serve-model.sh").write_text("#!/bin/sh\n")
+    (offline / "serve-model.sh").chmod(0o755)
+    serving(offline, 'serve = ["./serve-model.sh"]', 'serve = ["no-such-command-c2m"]')
+    checks = doctor(offline)
+    assert checks["generator"].ok
+    assert (
+        "the stage that needs it starts it (./serve-model.sh) when it has work" in checks["generator"].detail
+    )
+    assert checks["judge"].ok is False
+    assert "no-such-command-c2m" in checks["judge"].detail
+
+
+def test_a_model_stage_with_no_work_needs_no_model_and_starts_none(offline: Path) -> None:
+    assert Workspace.open(offline).vet().exit_code == 0
+    serving(offline, 'serve = ["no-such-command-c2m"]')
+    workspace = Workspace.open(offline)
+    assert (workspace.vet().exit_code, workspace.judge().exit_code, workspace.label_quality().exit_code) == (
+        0,
+        0,
+        0,
+    )
+    assert not (offline / "logs").exists(), (
+        "no pairs to vet or judge and no chunks to label, so nothing started"
+    )
+
+
+@pytest.mark.darwin
+def test_sandboxed_workers_may_reach_the_describer(tmp_path: Path) -> None:
+    root = tmp_path / "lib"
+    Workspace.init(root)
+    default_sandbox = Workspace.open(root)._sandbox(())  # pyright: ignore[reportPrivateUsage]
+    assert endpoint_of("http://127.0.0.1:8003/v1") not in default_sandbox._endpoints  # pyright: ignore[reportPrivateUsage]
+    config = root / "c2m.toml"
+    config.write_text(
+        config.read_text().replace(
+            'enabled = false\nreader = "paddleocr-vl"', 'enabled = true\nreader = "paddleocr-vl"'
+        )
+    )
+    sandbox = Workspace.open(root)._sandbox(())  # pyright: ignore[reportPrivateUsage]
+    endpoints = sandbox._endpoints  # pyright: ignore[reportPrivateUsage]
+    assert endpoint_of("http://127.0.0.1:8003/v1") in endpoints
+
+
+def test_expand_document_prefix(workspace: Workspace, doc: str) -> None:
+    assert workspace.expand(doc[:10]) == doc
+    assert workspace.expand(doc) == doc
+    with pytest.raises(ConfigError, match="no document"):
+        workspace.expand("ffff0000")
+    with pytest.raises(ConfigError, match="at least 6"):
+        workspace.expand("ab")
+
+
+def test_a_workspace_never_ingests_itself_but_its_inbox(inbox: Path) -> None:
+    workspace = Workspace.init(inbox / "library")
+    corpus.write(workspace.inbox / "note.md", "# A note\n\nDropped in the inbox.\n")
+    report = workspace.ingest([inbox])
+    assert report.exit_code == 0
+    paths = [Path(path) for (path,) in workspace.sql("select path from t_files").fetchall()]
+    assert [path for path in paths if path.is_relative_to(workspace.root)] == [workspace.inbox / "note.md"]
+    assert workspace.status().documents == 4
+
+
+def test_open_upgrades_an_older_workspace(workspace: Workspace) -> None:
+    store = TableStore(workspace.root)
+    store.insert_if_absent("documents", [factories.document_row()])
+    for name in ("compositions", "blocks", "exports"):
+        shutil.rmtree(store.path(name))
+    reopened = Workspace.open(workspace.root)
+    assert reopened.sql("select count(*) from t_blocks").fetchone() == (0,)
+    assert reopened.sql("select count(*) from t_documents").fetchone() == (1,)
+
+
+def test_set_sensitivity_needs_a_note(workspace: Workspace) -> None:
+    _document(workspace)
+    with pytest.raises(ConfigError, match="note"):
+        workspace.set_sensitivity(DOC, SensitivityLevel.PUBLIC, note="  ")
+
+
+def test_corpus_of_an_empty_workspace(workspace: Workspace) -> None:
+    report = workspace.corpus()
+    assert (report.documents, report.works, report.chars, report.boilerplate_share) == (0, 0, 0, 0.0)
+    assert report.chars_per_work == (0, 0)
+
+
+AUTHOR = CreatorName(name="김가람", kind=CreatorKind.PERSON, role=CreatorRole.AUTHOR)
+DESCRIBES = (calling("web_search", {"query": "홍계월전 김가람"}), calling("submit", BOOK_RECORD))
+
+
+@pytest.fixture(scope="module")
+def book_template(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
+    root = tmp_path_factory.mktemp("metadata") / "library"
+    return root, seed_library(root)[BOOK]
+
+
+@pytest.fixture
+def books(book_template: tuple[Path, str], tmp_path: Path) -> tuple[Path, str]:
+    template, book = book_template
+    root = tmp_path / "books"
+    copy_library(template, root)
+    configure(root, f"{DOWN}/v1")
+    return root, book
+
+
+def inbox_book(root: Path) -> Path:
+    return (root / "inbox" / BOOK).resolve()
+
+
+def test_describe_end_to_end_with_stubs(books: tuple[Path, str]) -> None:
+    root, book = books
+    path = inbox_book(root)
+    with stub_web({}) as site:
+        site.routes["/search"] = searxng(
+            (f"{site.base_url}/book", "홍계월전 | 가상출판", "작자 미상 고전소설")
+        )
+        with stub_chat(scripted(*DESCRIBES), models=(MODEL,)) as chat:
+            configure(root, chat.base_url, site.base_url)
+            workspace = Workspace.open(root)
+            report = workspace.describe(argv=("c2m", "metadata", "describe"))
+            again = workspace.describe()
+    assert report.exit_code == 0, report
+    [stage] = report.run.stages
+    assert (stage.name, stage.executed, stage.failed) == ("describe", 1, 0)
+    assert report.writes == (WriteResult(book, str(path), "written", None),)
+    original = ObjectStore(root).path_of(book).read_bytes()
+    written = path.read_bytes()
+    assert written.startswith(original)
+    assert len(written) > len(original)
+    found = read_back(path)
+    assert (found.title, found.author, found.xmp_title) == ("홍계월전", "김가람", "홍계월전")
+    editions = workspace.sql(
+        "select edition_sha256 from t_files where path = ? and edition_sha256 is not null", [str(path)]
+    ).fetchall()
+    assert editions == [(sha256_file(path),)], "the written file was ingested as an edition of the book"
+    assert [stage.executed for stage in again.run.stages] == [0]
+    assert again.writes == (), "a document not described in this run is not written"
+    metadata = workspace.metadata(book[:10])
+    assert (metadata.title, metadata.title_source) == ("홍계월전", "model")
+    assert (metadata.creators, metadata.creators_source) == ((AUTHOR,), "model")
+    assert (metadata.issued, metadata.described_by) == ("2021-03-15", f"{MODEL}@unpinned")
+    shown = workspace.show(book).metadata
+    assert shown is not None
+    assert shown.web == ("search 홍계월전 김가람",), "show says what left the machine"
+
+
+def test_set_metadata_validates_and_writes(books: tuple[Path, str]) -> None:
+    root, book = books
+    workspace = Workspace.open(root)
+    path = inbox_book(root)
+    translator = CreatorName(name="Jane  Doe", kind=CreatorKind.PERSON, role=CreatorRole.TRANSLATOR)
+    [result] = workspace.set_metadata(
+        book[:8],
+        title=" 홍계월전 ",
+        creators=[AUTHOR, translator],
+        issued="2021-03",
+        clear=[MetadataField.PUBLISHER],
+        note="read from the colophon",
+        decided_by="tester",
+    )
+    assert (result.path, result.outcome) == (str(path), "written")
+    found = read_back(path)
+    assert (found.title, found.author) == ("홍계월전", "김가람")
+    [decision] = TableStore(root).rows("metadata_decisions", MetadataDecisionRow)
+    assert (decision.doc_sha256, decision.title, decision.issued) == (book, "홍계월전", "2021-03")
+    assert [creator.name for creator in decision.creators or ()] == ["김가람", "Jane Doe"]
+    assert (decision.cleared, decision.decided_by) == ((MetadataField.PUBLISHER,), "tester")
+    metadata = workspace.metadata(book)
+    assert (metadata.title_source, metadata.publisher, metadata.publisher_source) == ("human", None, "human")
+    decide = partial(workspace.set_metadata, book, note="a note")
+    refusals: list[tuple[str, Callable[[], object]]] = [
+        ("title: the title ends in a file extension", lambda: decide(title="보고서.hwp")),
+        ("issued: '2024-13' is not", lambda: decide(issued="2024-13")),
+        ("publisher: holds personal data", lambda: decide(publisher="문의 010-1234-5678")),
+        ("nothing to decide", decide),
+    ]
+    for message, refused in refusals:
+        with pytest.raises(ConfigError, match=message):
+            refused()
+    assert len(TableStore(root).rows("metadata_decisions", MetadataDecisionRow)) == 1
+
+
+@pytest.mark.linux
+def test_doctor_checks_linux_its_gpu_and_the_engines_that_stand_in_for_apples(tmp_path: Path) -> None:
+    checks = {check.name: check for check in Workspace.init(tmp_path / "library").doctor()}
+    assert checks["linux"].ok
+    assert checks["ocr"].ok, checks["ocr"].detail
+    assert "RapidOCR" in checks["ocr"].detail
+    assert checks["language"].ok, checks["language"].detail
+    assert checks["cuda"].optional
+    assert checks["mlx"].optional
+    assert "macos" not in checks
+    assert not checks["sandbox"].ok
+    assert "--no-sandbox" in checks["sandbox"].detail or "disabled" in checks["sandbox"].detail
+
+
+def test_deck_row_ids_unknown_table_and_first_browse_row_id(workspace: Workspace, inbox: Path) -> None:
+    assert workspace.first_browse_row_id() is None
+    assert workspace.deck_row_ids("nonexistent_table") == ()
+    assert workspace.deck_row_ids("synthetic_texts") == ()
+    workspace.ingest([inbox])
+    first = workspace.first_browse_row_id()
+    assert first is not None
+    assert first in workspace.deck_row_ids("documents")
+
+
+def test_status_populates_failure_details_from_ledger(workspace: Workspace) -> None:
+    tables = TableStore(workspace.root)
+    row = make_event(
+        LedgerRow,
+        stage="figures",
+        unit_key="u1",
+        cache_key="c1",
+        run_id="r1",
+        status="failed",
+        error_code="describer_down",
+        error_message="connection refused\non :8003",
+        traceback_sha256=None,
+        retryable=True,
+        started_at=NOW,
+        duration_s=0.1,
+        pages=None,
+        label=None,
+        heads=(),
+    )
+    tables.insert_if_absent("ledger", [row])
+    snapshot = workspace.status()
+    assert snapshot.failures == {"figures:describer_down": 1}
+    assert snapshot.failure_details == {"figures:describer_down": "connection refused on :8003"}
+
+
+def test_doctor_linux_start_hint_uses_serve_model_roles_and_sidecar(
+    offline: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    checks = doctor(offline)
+    gen_detail = checks["generator"].detail
+    judge_detail = checks["judge"].detail
+    assert "uv run python -m scripts.serve_model run --role generator" in gen_detail
+    assert "sidecar/serve.sh teacher" in gen_detail
+    assert "uv run python -m scripts.serve_model run --role judge" in judge_detail
+    assert "sidecar/serve.sh teacher" in judge_detail

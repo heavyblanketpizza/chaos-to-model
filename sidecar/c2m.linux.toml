@@ -1,0 +1,23 @@
+[readers.paddleocr-vl]
+model = "PaddlePaddle/PaddleOCR-VL-1.8"
+serve = ["sidecar/serve.sh", "paddleocr-vl"]
+
+[readers.glm-ocr]
+model = "zai-org/GLM-OCR"
+serve = ["sidecar/serve.sh", "glm-ocr"]
+
+[figures]
+enabled = true
+
+[figures.describer]
+model = "Qwen/Qwen4-35B-A3B-FP8"
+serve = ["sidecar/serve.sh", "describer"]
+
+[generator]
+model = "Qwen/Qwen4-35B-A3B-FP8"
+
+[judge]
+model = "google/gemma-4-26B-A4B-it"
+
+[describe]
+model = "Qwen/Qwen4-35B-A3B-FP8"

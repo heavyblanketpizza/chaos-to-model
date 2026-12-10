@@ -1,0 +1,6 @@
+[exceptions]
+sigstore-models = "MIT: the wheel bundles an MIT LICENSE (Astral Software Inc.) but declares no license metadata. Pulled in by model-signing via sigstore. Reviewed 2026-10-08."
+tiktoken = "MIT: the License metadata field holds the full MIT text (Copyright (c) 2022 OpenAI, Shantanu Jain) instead of an SPDX expression or classifier, which the audit reads only as one line. Counts export tokens (R1). Reviewed 2026-10-08."
+
+[exceptions-linux]
+cuda-toolkit = "NVIDIA's proprietary CUDA license, not copyleft: NVIDIA's CUDA Toolkit meta-package (13.0.3), whose wheel declares no license metadata. Pulled in by torch's CUDA 13 build, which the GPU stages need on a Runpod pod. Reviewed 2026-11-04."

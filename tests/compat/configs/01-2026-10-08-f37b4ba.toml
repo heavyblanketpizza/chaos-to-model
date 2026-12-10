@@ -1,0 +1,62 @@
+# chaos-to-model workspace configuration. Every key shown is the default; delete any you do not change.
+
+[ingest]
+max_file_bytes = 2_147_483_648       # larger files are quarantined as too_large
+follow_symlinks = false
+exclude = ["**/.*", "**/.DS_Store"]  # glob patterns, relative to each ingested root
+
+[rights]
+require_evidence = true              # any status but "unknown" needs evidence
+
+[profile]
+tiny_font_pt = 2.0                   # text smaller than this is a hidden-text signal
+scanned_image_ratio = 0.8            # image coverage above which a page with little text is a scan
+min_text_chars = 32
+garbled_ratio = 0.05                 # replacement-character share that marks a text layer as garbled
+force_ocr_on_hidden = false          # false: the screen decides; true: OCR every flagged page
+
+[screen]
+sample_rate = 0.02                   # share of clean born-digital pages screened anyway
+seed = 0
+dpi = 200
+suspicious_threshold = 0.15
+
+[parse]
+device = "mps"                       # "mps", "cpu", or "auto"
+document_timeout_s = 1800.0
+ocr_languages = []                   # Apple Vision languages; empty means automatic detection
+
+[escalate]
+mode = "cascade"                     # or "vlm-all": every OCR-derived page goes to the readers
+agree_threshold = 0.8                # two competent readings of a real page score 0.8 to 0.95
+ocr_confidence_threshold = 0.8
+min_chars = 16                       # OCR text shorter than this on a page is escalated
+preference = ["paddleocr-vl", "glm-ocr", "base"]
+concurrency = 4                      # match the model server's batch slots
+
+# Each reader is a full-page OCR model behind an OpenAI-compatible URL; see sidecar/README.md.
+[readers.paddleocr-vl]
+base_url = "http://127.0.0.1:8000/v1"
+model = "PaddlePaddle/PaddleOCR-VL-1.6"
+prompt = "OCR:"
+license = "Apache-2.0"
+response_format = "markdown"
+max_tokens = 4096
+timeout_s = 300.0
+
+[readers.glm-ocr]
+base_url = "http://127.0.0.1:8001/v1"
+model = "mlx-community/GLM-OCR-bf16"
+prompt = "Text Recognition:"
+license = "MIT"
+response_format = "markdown"
+max_tokens = 4096
+timeout_s = 300.0
+
+[runner]
+commit_every_units = 64
+commit_every_seconds = 30.0
+circuit_breaker = 5                  # consecutive transient failures that stop a stage
+
+[policy]
+allowed_model_licenses = ["Apache-2.0", "MIT"]

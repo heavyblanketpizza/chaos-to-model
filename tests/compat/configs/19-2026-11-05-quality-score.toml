@@ -1,0 +1,289 @@
+# chaos-to-model workspace configuration. Every key shown is the default; delete any you do not change.
+
+inbox = "raw"                        # put documents here; `c2m run` ingests them. Or an absolute or ~ path.
+
+[ingest]
+max_file_bytes = 2_147_483_648       # larger files are quarantined as too_large
+follow_symlinks = false
+exclude = ["**/.*", "**/.DS_Store"]  # glob patterns, relative to each ingested root
+
+[rights]
+require_evidence = true              # any status but "unknown" needs evidence
+
+[profile]
+tiny_font_pt = 2.0                   # text smaller than this is a hidden-text signal
+scanned_image_ratio = 0.8            # image coverage above which a page with little text is a scan
+min_text_chars = 32
+garbled_ratio = 0.05                 # replacement-character share that marks a text layer as garbled
+force_ocr_on_hidden = false          # false: the screen decides; true: OCR every flagged page
+
+[screen]
+sample_rate = 0.02                   # share of clean born-digital pages screened anyway
+seed = 0
+dpi = 200
+suspicious_threshold = 0.15
+
+[parse]
+device = "auto"                      # Apple GPU on macOS, CUDA if present elsewhere; or "mps", "cuda", "cpu"
+document_timeout_s = 1800.0
+ocr_languages = []                   # OCR languages (Vision's tags); empty means automatic detection
+
+[escalate]
+mode = "cascade"                     # or "vlm-all": every OCR-derived page goes to the readers
+agree_threshold = 0.8                # two competent readings of a real page score 0.8 to 0.95
+ocr_confidence_threshold = 0.8
+min_chars = 16                       # OCR text shorter than this on a page is escalated
+preference = ["paddleocr-vl", "glm-ocr", "base"]
+concurrency = 4                      # match the model server's batch slots
+
+# A "layout" reader detects regions and reads each with its own prompt.
+# A "page" reader receives the whole page as an image.
+[readers.paddleocr-vl]
+kind = "layout"
+base_url = "http://127.0.0.1:8002/v1"  # the sidecar's page reader, in front of the model on :8000
+model = "PaddlePaddle/PaddleOCR-VL-1.6"
+license = "Apache-2.0"
+dpi = 200                            # a PDF page is rendered at this resolution; an image is sent as it is
+timeout_s = 300.0
+# serve = ["<checkout>/sidecar/serve.sh", "paddleocr-vl"]  # escalate starts it for its pages, then stops it
+
+[readers.glm-ocr]
+base_url = "http://127.0.0.1:8001/v1"
+model = "mlx-community/GLM-OCR-bf16"
+prompt = "Text Recognition:"
+license = "MIT"
+response_format = "markdown"
+max_tokens = 4096
+timeout_s = 300.0
+# serve = ["<checkout>/sidecar/serve.sh", "glm-ocr"]
+
+[runner]
+commit_every_units = 64
+commit_every_seconds = 30.0
+circuit_breaker = 5                  # consecutive transient failures that stop a stage
+
+[sandbox]
+enabled = true                       # confine the stages that open documents (Seatbelt); c2m --no-sandbox
+unit_timeout_s = 3600.0              # a unit still running after this is killed and recorded as hung
+
+[policy]
+allowed_model_licenses = ["Apache-2.0", "MIT"]
+
+[figures]                            # charts, photographs, illustrations, and diagrams, read into the text
+enabled = true
+reader = "paddleocr-vl"              # the layout reader for a chart's data and an imaged table; "" for none
+dpi = 200                            # a PDF page's figures are cut from a render at this resolution
+min_share = 0.01                     # figures smaller than this share of their page are skipped
+min_pixels = 4096                    # and crops or EPUB images with fewer pixels
+max_side = 1536                      # a figure is scaled to fit this before a model sees it
+page_ink = 0.5                       # a page with this share of its ink outside every element has a figure
+
+[figures.describer]                  # a vision-language model says what each figure is and describes it
+base_url = "http://127.0.0.1:8003/v1"  # sidecar/serve.sh describer: mlx-vlm on :8003
+model = "mlx-community/Qwen3.8-27B-4bit"   # sees images when mlx-vlm serves it
+license = "Apache-2.0"               # must be in policy.allowed_model_licenses
+structured_output = true             # send the reply's JSON schema as response_format
+extra = { enable_thinking = false, chat_template_kwargs = { enable_thinking = false } }
+concurrency = 1                      # figures at once; match the server's batch slots
+timeout_s = 300.0
+max_tokens = 512                     # per reply: a kind and a few sentences
+# revision = "…"                     # the served snapshot; recorded on every description
+# serve = ["<checkout>/sidecar/serve.sh", "describer"]  # the figures stage starts it for its figures
+
+# ---------------------------------------------------------------- curation
+
+[compose]
+chunk_chars = 1500                   # chunks pack blocks up to this size and never cross sections
+max_chunk_chars = 4000               # longer blocks split at sentence ends, code and tables between lines
+
+[language]
+min_chars = 20                       # fewer letters than this: "und"
+min_confidence = 0.5                 # a lower top probability: "und"
+
+[pii]
+phone_regions = ["US", "GB", "KR", "JP", "CN", "DE", "FR"]   # national formats; "+" numbers always
+personal_contact_density = 0.5       # contact findings per 1,000 characters that make a document personal
+
+[quality]                            # each chunk's heuristic signals; with a classifier, a learned 0-5 score
+# classifier = "…"                   # trained by `c2m quality label`, then `c2m quality train NAME`
+
+[quality.label]                      # `c2m quality label`: the generator scores a sample, once, to train on
+chunks = 100_000                     # the most chunks asked about, sampled by content hash
+min_chars = 200                      # shorter chunks, such as a lone heading, are not asked about
+seed = 0
+max_tokens = 256                     # per reply: a short reason, then the score
+
+[sketch]
+shingle_chars = 5                    # character windows, so CJK needs no word segmentation
+permutations = 128
+seed = 0
+
+[cluster]
+near_threshold = 0.8                 # estimated Jaccard similarity at which two documents are one work
+split_seed = 0
+splits = { train = 0.98, validation = 0.01, test = 0.01 }   # whole works are held out, never chunks
+
+[signing]
+key = "~/.config/chaos-to-model/signing-key.pem"            # create it with `c2m keygen`
+
+# ---------------------------------------------------------------- synthesis: `c2m synthesize`
+
+[generator]                          # the local model that writes synthetic data: an OpenAI-compatible URL
+base_url = "http://127.0.0.1:8080/v1"  # oMLX serves it beside the judge: omlx serve --port 8080
+model = "mlx-community/gemma-4-26B-A4B-it-qat-4bit"   # as aliased in oMLX; not the judge's family
+license = "Apache-2.0"               # must be in policy.allowed_model_licenses
+structured_output = true             # send JSON schemas as response_format (mlx-lm ignores it)
+extra = { chat_template_kwargs = { enable_thinking = false } }  # merged into every request: no thinking
+concurrency = 4                      # match the server's batch slots
+timeout_s = 600.0
+# revision = "…"                     # the served snapshot; recorded on every synthetic row
+
+[synthesis]
+context_chars = 3000                 # passages pack kept blocks up to this size, within top-level sections
+min_context_chars = 400              # shorter passages are not used
+
+[recipes.qa]                         # grounded questions and answers: the sft, preference, and rl sets
+kind = "qa"
+source = "research"                  # the export profile whose view it reads
+share = 0.05                         # share of that view's passages it uses, chosen by content hash
+samples = 2
+seed = 0
+temperature = 0.7
+max_tokens = 768
+kinds = ["fact", "explanation", "synthesis"]
+
+[recipes.rephrase]                   # restatements in varied styles: synthetic corpus rows
+kind = "rephrase"
+source = "research"
+share = 0.02
+samples = 1
+seed = 0
+temperature = 0.8
+max_tokens = 4096                    # a Korean passage costs about a token per character
+styles = ["encyclopedia", "textbook", "lecture", "faq", "dialogue", "plain"]
+max_copy = 0.5                       # most of the output that may be copied verbatim
+
+[recipes.entigraph]                  # passages relating the passage's entities: synthetic corpus rows
+kind = "entigraph"
+source = "research"
+share = 0.01
+samples = 3
+seed = 0
+temperature = 0.8
+max_tokens = 1024
+max_entities = 12
+max_copy = 0.5
+
+# ---------------------------------------------------------------- judging: `c2m judge`, `c2m calibrate`
+
+[judge]                              # a local model that grades question-answer pairs against their evidence
+base_url = "http://127.0.0.1:8080/v1"  # or mlx_lm.server --model <model>, one model at a time
+model = "mlx-community/Qwen3.8-27B-4bit"   # best from another family than the generator's
+license = "Apache-2.0"               # must be in policy.allowed_model_licenses
+structured_output = true             # send the verdict's JSON schema as response_format
+extra = { chat_template_kwargs = { enable_thinking = false } }  # merged into every request: no thinking
+concurrency = 4                      # match the server's batch slots
+timeout_s = 300.0
+# revision = "…"                     # the served snapshot; recorded on every verdict
+max_tokens = 512                     # per verdict, its reason included
+min_labels = 200                     # your labels (`c2m calibrate`) a judge is measured on to be trusted
+min_kappa = 0.6                      # its agreement with them (Cohen's kappa) before exports apply it
+min_ac1 = 0.7                        # or Gwet's AC1, when under 15 % or over 85 % of labels say supported
+per_language_labels = 50             # labels a language needs before exports apply the judge to it
+min_specificity = 0.7                # share of the pairs you reject that it must reject too, in a language
+min_negatives = 20                   # pairs you reject, in a language, before that share counts
+max_position_bias = 0.1              # the most |P(first) - 0.5| over the evidence's two orders may be
+
+# ---------------------------------------------------------------- span checking, in `c2m synthesize`
+
+[spans]                              # LettuceDetect: fail a pair whose answer says what its evidence does not
+enabled = false                      # needs the spans extra: uv sync --extra spans
+base_url = "http://127.0.0.1:8080/v1"  # an OpenAI-compatible URL, as for the generator
+model = "KRLabsOrg/lettucedect-v2-qwen-2b"
+license = "Apache-2.0"               # must be in policy.allowed_model_licenses
+concurrency = 4
+timeout_s = 120.0
+max_tokens = 512                     # per reply: the unsupported spans it quotes
+languages = ["en", "de", "fr", "es", "it", "pl", "zh-Hans"]  # what it was trained on; others go unchecked
+# [spans.second_opinion]             # HHEM-2.1-Open, in-process: a flagged pair fails only if it agrees
+# model = "vectara/hallucination_evaluation_model"
+# revision = "de9a5e6ba9ba49531a022dba17e35ffeb2a6fad8"   # its repository's code runs, so it is pinned
+# license = "Apache-2.0"
+# threshold = 0.5                    # at or above this score the evidence supports the answer
+# languages = ["en"]
+
+# ---------------------------------------------------------------- vetting: `c2m vet`
+
+[vet]                                # checks of each pair that need no label, asked of the generator
+checks = ["answerable_without", "necessary"]  # title, no passage; the passage less its evidence
+max_tokens = 64                      # per reply: an answer, never an essay
+
+# ---------------------------------------------------------------- the proxy loop: `c2m proxy EXPORT [OTHER]`
+
+[proxy]                              # a small student tuned on an export's sft set, scored on held-out works
+model = "mlx-community/gemma-4-e2b-it-4bit"   # on the Hub; best from another family than the generator's
+license = "Apache-2.0"               # must be in policy.allowed_model_licenses
+# revision = "…"                     # the Hub snapshot; unset, the cached one, else the latest; recorded
+iters = 300                          # LoRA steps, the same for every export: ~50 minutes on an M3 Max
+batch_size = 4
+learning_rate = 1e-5                 # mlx-lm's default, with its LoRA scale of 20
+num_layers = 16                      # the last layers that get adapters; -1 for all
+max_seq_length = 4096                # tokens per training row; a 3,000-character Korean passage fits
+seed = 0
+max_tokens = 64                      # per reply to a held-out question
+
+# ---------------------------------------------------------------- metadata: `c2m metadata describe`
+
+[describe]                           # a local model reads each document and finds its metadata
+base_url = "http://127.0.0.1:8080/v1"
+model = "mlx-community/gemma-4-26B-A4B-it-qat-4bit"
+license = "Apache-2.0"               # must be in policy.allowed_model_licenses
+# revision = "…"                     # the served snapshot; recorded on every description
+extra = { chat_template_kwargs = { enable_thinking = false } }  # merged into every request: no thinking
+concurrency = 1                      # documents at once; raise only if the server has batch slots
+timeout_s = 300.0
+require = ["title", "creators", "issued"]   # a document missing any of these is described by default
+max_turns = 12                       # model replies per document
+max_tokens = 1536                    # per reply
+page_chars = 2000                    # characters of a page the model reads at once (Korean: ~1 token each)
+context_tokens = 32768               # capped by the server's max_model_len, if it reports one
+guidelines = ""                      # your house style, added to the instructions verbatim
+
+[describe.web]
+search = "searxng"                   # "searxng" (start it with sidecar/search.sh) or "off"
+searxng_url = "http://127.0.0.1:8888"
+max_searches = 6                     # per document
+max_fetches = 8                      # per document
+sensitivity = ["public"]             # documents whose metadata may be looked up online
+
+# ---------------------------------------------------------------- exports: `c2m export NAME`
+
+[exports.public]                     # what may be published
+rights = ["public-domain", "open-license"]
+sensitivity = ["public"]             # "public", "personal", "private"
+honor_optouts = true                 # TDM reservations, C2PA "notAllowed", robots "noai"
+languages = []                       # empty: every language
+unit = "document"                    # "document" (whole documents) or "section" (top-level sections)
+drop_sections = ["front", "toc", "index"]
+drop_labels = ["document_index"]     # "figure" leaves out model-written descriptions; "chart", chart data
+boilerplate_works = 3                # a block in this many works is boilerplate; 0 keeps every block
+boilerplate_min_chars = 40
+redact = ["email", "phone", "ip_address", "payment_card", "iban", "kr_rrn", "us_ssn", "passport_mrz"]
+unresolved_pages = "exclude"         # pages still awaiting OCR review: "exclude" or "include"
+min_chars = 200                      # shorter rows are dropped (section units merge first)
+tokenizer = "o200k_base"             # token_count's tiktoken encoding: "o200k_base" or "cl100k_base"
+tokens = false                       # also write each shard as token ids, tokens/*.bin: for from-scratch runs
+sign = true
+shard_rows = 50_000
+shard_bytes = 536_870_912            # a shard also closes at 512 MiB of text
+# Optional quality filters, per chunk: min_letter_ratio, max_replacement_ratio, max_repetition
+recipes = []                         # synthesis recipes whose output this export includes
+max_synthetic_share = 0.5            # the most of each split's characters synthetic rows may hold
+sets = ["sft", "preference", "rl"]   # the fine-tuning sets qa pairs become
+abstain_share = 0.2                  # qa pairs that also get "the passage does not say" variants
+trainer = "trl"                      # "trl" (message lists) or "mlx" (mlx-lm-lora strings)
+
+[exports.research]                   # a private research corpus; unset keys take the built-in defaults
+rights = ["public-domain", "open-license", "licensed", "unknown"]
+sensitivity = ["public", "personal"]
+recipes = ["qa", "rephrase", "entigraph"]
