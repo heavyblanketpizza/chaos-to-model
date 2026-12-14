@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, cast, runtime_checkable
 
 import click
 import typer
@@ -27,7 +27,9 @@ from chaos_to_model.core.rights import (
 )
 
 if TYPE_CHECKING:
+    from chaos_to_model.cli.deck.session import BrowseRequest as CassetteBrowseRequest
     from chaos_to_model.editions import WriteResult
+    from chaos_to_model.make import MakeReport
     from chaos_to_model.pipeline.runner import RunReport
     from chaos_to_model.store.rows import CreatorName
     from chaos_to_model.workspace import DeckSnapshot, Workspace
@@ -225,6 +227,129 @@ def _settings(ctx: typer.Context) -> WorkspaceConfig:
         return WorkspaceConfig()
 
 
+@runtime_checkable
+class _SessionOutcomeSink(Protocol):
+    def mark_settled(self, export_id: str = "", *, can_show_rows: bool = False) -> None: ...
+
+    def mark_failed(self, detail: str) -> None: ...
+
+
+def _make_succeeded(report: "MakeReport") -> bool:
+    return report.exit_code == 0 and not any(
+        step.run is not None and step.run.interrupted for step in report.steps
+    )
+
+
+def _notify_make_outcome(
+    on_progress: Callable[[str, int, int], None],
+    report: "MakeReport",
+    *,
+    can_show_rows: bool,
+) -> None:
+    if not isinstance(on_progress, _SessionOutcomeSink):
+        return
+    if _make_succeeded(report):
+        export_id = report.export.export_id if report.export is not None else ""
+        on_progress.mark_settled(export_id=export_id, can_show_rows=can_show_rows)
+    elif report.exit_code != _INTERRUPTED:
+        on_progress.mark_failed(report.stopped or "pipeline step failed")
+
+
+def _failed_stage_detail(report: "RunReport") -> str:
+    parts: list[str] = []
+    for stage in report.stages:
+        if stage.tripped:
+            parts.append(f"{stage.name} tripped")
+        elif stage.failed:
+            parts.append(f"{stage.name} ({stage.failed} failed)")
+    return ", ".join(parts) if parts else "pipeline step failed"
+
+
+def _notify_run_outcome(
+    on_progress: Callable[[str, int, int], None],
+    report: "RunReport",
+) -> None:
+    if not isinstance(on_progress, _SessionOutcomeSink):
+        return
+    if report.exit_code == 1 and not report.interrupted:
+        on_progress.mark_failed(_failed_stage_detail(report))
+
+
+def _validate_make_inputs(paths: Sequence[Path]) -> None:
+    roots = [Path(path).expanduser() for path in paths]
+    if missing := [str(path) for path in roots if not path.exists()]:
+        raise ConfigError(f"nothing to make a dataset of at {', '.join(missing)}")
+
+
+def _build_make_browse_request(root: Path, *, sandbox: bool) -> "CassetteBrowseRequest | None":
+    from chaos_to_model.cli.deck.session import BrowseRequest as CassetteBrowseRequest  # noqa: PLC0415
+    from chaos_to_model.workspace import Workspace  # noqa: PLC0415
+
+    workspace = Workspace.open(root, sandbox=sandbox)
+    first_id = workspace.first_browse_row_id()
+    if first_id is None:
+        return None
+
+    def render_page(snap: "DeckSnapshot", mw: int, mh: int) -> bytes | None:
+        return workspace.deck_page_png(snap, max_width=mw, max_height=mh)
+
+    def render_crop(snap: "DeckSnapshot", mw: int, mh: int) -> bytes | None:
+        return workspace.deck_crop_png(snap, max_width=mw, max_height=mh)
+
+    def inspect_current(snap: "DeckSnapshot") -> str | None:
+        if not snap.doc_sha256:
+            return None
+        written = workspace.inspect_page(snap.doc_sha256, snap.page_no)
+        typer.launch(str(written.html))
+        return str(written.html)
+
+    return CassetteBrowseRequest(
+        load_ids=workspace.deck_row_ids,
+        load_snapshot=workspace.deck_snapshot,
+        render_page=render_page,
+        render_crop=render_crop,
+        initial_id=first_id,
+        inline_images=None,
+        on_inspect=inspect_current,
+    )
+
+
+def _open_post_make_browser(root: Path, *, sandbox: bool) -> None:
+    from chaos_to_model.cli import deck  # noqa: PLC0415
+    from chaos_to_model.workspace import Workspace  # noqa: PLC0415
+
+    if not deck.can_browse_interactive(render.out):
+        return
+    workspace = Workspace.open(root, sandbox=sandbox)
+    first_id = workspace.first_browse_row_id()
+    if first_id is None:
+        return
+    snapshot = workspace.deck_snapshot(first_id)
+
+    def media(snap: "DeckSnapshot", kind: Literal["page", "crop"], mw: int, mh: int) -> bytes | None:
+        if kind == "page":
+            return workspace.deck_page_png(snap, max_width=mw, max_height=mh)
+        return workspace.deck_crop_png(snap, max_width=mw, max_height=mh)
+
+    def inspect_current(snap: "DeckSnapshot") -> str | None:
+        if not snap.doc_sha256:
+            return None
+        written = workspace.inspect_page(snap.doc_sha256, snap.page_no)
+        typer.launch(str(written.html))
+        return str(written.html)
+
+    deck.browse_show(
+        deck.BrowseRequest(
+            snapshot=snapshot,
+            console=render.out,
+            row_ids=workspace.deck_row_ids(snapshot.table),
+            load_snapshot=workspace.deck_snapshot,
+            media=media,
+            on_inspect=inspect_current,
+        )
+    )
+
+
 def _units[T](
     ctx: typer.Context,
     step: Callable[..., "RunReport"],
@@ -234,10 +359,19 @@ def _units[T](
     *,
     command: str = "c2m pipeline",
 ) -> "tuple[RunReport, T]":
-    with _aborts(), _usage_errors(), render.progress(command=command) as progress:
+    options = _options(ctx)
+    with _aborts(), _usage_errors():
         workspace = _workspace(ctx)
-        report = step(workspace, retry_failed=retry_failed, limit=limit, argv=sys.argv, on_progress=progress)
-        return report, then(workspace)
+        with render.progress(
+            command=command,
+            workspace_root=workspace.root,
+            sandbox=options.sandbox,
+        ) as progress:
+            report = step(
+                workspace, retry_failed=retry_failed, limit=limit, argv=sys.argv, on_progress=progress
+            )
+            _notify_run_outcome(progress, report)
+            return report, then(workspace)
 
 
 def _version(value: bool) -> None:
@@ -334,8 +468,17 @@ def ingest(
             evidence=evidence,
             note=note,
         )
-    with _aborts(), _usage_errors(), render.progress(command="c2m ingest") as on_progress:
-        run = _workspace(ctx).ingest(paths or (), assertion, argv=sys.argv, on_progress=on_progress)
+    options = _options(ctx)
+    with _aborts(), _usage_errors():
+        workspace = _workspace(ctx)
+        with render.progress(
+            command="c2m ingest",
+            workspace_root=workspace.root,
+            input_paths=paths or (),
+            sandbox=options.sandbox,
+        ) as on_progress:
+            run = workspace.ingest(paths or (), assertion, argv=sys.argv, on_progress=on_progress)
+            _notify_run_outcome(on_progress, run)
     render.report(run)
     raise typer.Exit(run.exit_code)
 
@@ -351,15 +494,23 @@ def run(
     ] = None,
 ) -> None:
     """Run the pipeline: parse every document, curate and index it. Finished work is never repeated."""
-    with _aborts(), _usage_errors(), render.progress(command="c2m run") as on_progress:
-        report = _workspace(ctx).run(
-            until=until,
-            only=only,
-            retry_failed=retry_failed,
-            limit=limit,
-            argv=sys.argv,
-            on_progress=on_progress,
-        )
+    options = _options(ctx)
+    with _aborts(), _usage_errors():
+        workspace = _workspace(ctx)
+        with render.progress(
+            command="c2m run",
+            workspace_root=workspace.root,
+            sandbox=options.sandbox,
+        ) as on_progress:
+            report = workspace.run(
+                until=until,
+                only=only,
+                retry_failed=retry_failed,
+                limit=limit,
+                argv=sys.argv,
+                on_progress=on_progress,
+            )
+            _notify_run_outcome(on_progress, report)
     render.report(report)
     raise typer.Exit(report.exit_code)
 
@@ -739,6 +890,13 @@ def make_(
     profile: Annotated[
         str, typer.Option(help="The export profile; quick needs no labels and no rights evidence.")
     ] = _QUICK,
+    show: Annotated[
+        bool | None,
+        typer.Option(
+            "--show/--no-show",
+            help="Open the Signal Deck per-page browser after a successful fullscreen run.",
+        ),
+    ] = None,
 ) -> None:
     """Take folders to a verified dataset: ingest, run, synthesize, vet, judge, export. Reruns resume."""
     from chaos_to_model.make import make  # noqa: PLC0415
@@ -746,17 +904,42 @@ def make_(
 
     options = _options(ctx)
     found = options.workspace or nearest(Path.cwd())
-    with _aborts(), _usage_errors(), render.progress(command=f"c2m make --profile {profile}") as on_progress:
-        report = make(
-            found or Path.cwd(),
-            folders or (),
+    target_root = found or Path.cwd()
+    outcome: list[MakeReport] = []
+    shown_in_session = [False]
+
+    def _post_show() -> "CassetteBrowseRequest | None":
+        if not outcome or not _make_succeeded(outcome[0]):
+            return None
+        req = _build_make_browse_request(outcome[0].root, sandbox=options.sandbox)
+        if req is not None:
+            shown_in_session[0] = True
+        return req
+
+    with _aborts(), _usage_errors():
+        _validate_make_inputs(folders or ())
+        with render.progress(
+            command=f"c2m make --profile {profile}",
+            workspace_root=target_root,
+            input_paths=folders or (),
             profile=profile,
-            here=found is None,
             sandbox=options.sandbox,
-            argv=sys.argv,
-            on_progress=on_progress,
-        )
+            post_show=None if show is False else _post_show,
+        ) as on_progress:
+            report = make(
+                target_root,
+                folders or (),
+                profile=profile,
+                here=found is None,
+                sandbox=options.sandbox,
+                argv=sys.argv,
+                on_progress=on_progress,
+            )
+            outcome.append(report)
+            _notify_make_outcome(on_progress, report, can_show_rows=show is not False)
     render.made(report)
+    if show is True and not shown_in_session[0] and _make_succeeded(report):
+        _open_post_make_browser(report.root, sandbox=options.sandbox)
     raise typer.Exit(report.exit_code)
 
 
@@ -781,9 +964,16 @@ def proxy(
     other: Annotated[Path | None, typer.Argument(help="A second export, compared against the first.")] = None,
 ) -> None:
     r"""Tune the \[proxy] student on an export's sft set, score it on held-out works; or compare two."""
+    options = _options(ctx)
     exports = [directory] if other is None else [directory, other]
-    with _aborts(), _usage_errors(), _integrity(), render.progress(command="c2m proxy") as on_progress:
-        report = _workspace(ctx).proxy(exports, on_progress=on_progress)
+    with _aborts(), _usage_errors(), _integrity():
+        workspace = _workspace(ctx)
+        with render.progress(
+            command="c2m proxy",
+            workspace_root=workspace.root,
+            sandbox=options.sandbox,
+        ) as on_progress:
+            report = workspace.proxy(exports, on_progress=on_progress)
     render.proxy(report)
 
 
@@ -803,10 +993,17 @@ def proxy_arms(
     ] = "caption",
 ) -> None:
     """Compare three representation arms (figure, caption, page) on shared held-out questions."""
-    with _aborts(), _usage_errors(), _integrity(), render.progress(command="c2m proxy-arms") as on_progress:
-        report = _workspace(ctx).compare_arms(
-            figure, caption, page, metric=metric, baseline=baseline, on_progress=on_progress
-        )
+    options = _options(ctx)
+    with _aborts(), _usage_errors(), _integrity():
+        workspace = _workspace(ctx)
+        with render.progress(
+            command="c2m proxy-arms",
+            workspace_root=workspace.root,
+            sandbox=options.sandbox,
+        ) as on_progress:
+            report = workspace.compare_arms(
+                figure, caption, page, metric=metric, baseline=baseline, on_progress=on_progress
+            )
     render.proxy(report)
 
 
@@ -965,10 +1162,15 @@ def inspect_(
     open_view: Annotated[bool, typer.Option("--open", help="Open the view in a browser.")] = False,
 ) -> None:
     """Check a parse by eye: a page's element boxes beside its text, or the whole document chunk by chunk."""
+    options = _options(ctx)
     with _aborts(), _usage_errors():
         workspace = _workspace(ctx)
         if page is None:
-            with render.progress(command="c2m inspect") as update:
+            with render.progress(
+                command="c2m inspect",
+                workspace_root=workspace.root,
+                sandbox=options.sandbox,
+            ) as update:
                 written = workspace.inspect_document(
                     document,
                     dpi=dpi or _DOCUMENT_DPI,
@@ -1006,18 +1208,31 @@ def metadata_describe(
     ] = False,
 ) -> None:
     """Have the local model find documents' metadata, then rewrite their PDFs in the inbox with it."""
-    with _aborts(), _usage_errors(), render.progress(command="c2m metadata describe") as on_progress:
+    options = _options(ctx)
+    with _aborts(), _usage_errors():
         workspace = _workspace(ctx)
-        report = workspace.describe(
-            docs or (),
-            every=every,
-            limit=limit,
-            retry_failed=retry_failed,
-            write=not no_write,
-            argv=sys.argv,
-            on_progress=on_progress,
-        )
-        named = [workspace.expand(doc) for doc in docs or ()]
+        with render.progress(
+            command="c2m metadata describe",
+            workspace_root=workspace.root,
+            sandbox=options.sandbox,
+        ) as on_progress:
+            report = workspace.describe(
+                docs or (),
+                every=every,
+                limit=limit,
+                retry_failed=retry_failed,
+                write=not no_write,
+                argv=sys.argv,
+                on_progress=on_progress,
+            )
+            _notify_run_outcome(on_progress, report.run)
+            if (
+                report.run.exit_code == 0
+                and report.exit_code == 1
+                and isinstance(on_progress, _SessionOutcomeSink)
+            ):
+                on_progress.mark_failed("metadata write skipped")
+            named = [workspace.expand(doc) for doc in docs or ()]
     render.report(report.run)
     if not no_write:
         _written(report.writes, named, bare=None)

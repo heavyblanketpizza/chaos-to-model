@@ -1,11 +1,15 @@
 """CJK-safe terminal canvas, ANSI fg/bg encoder, and retro-arcade Signal Deck widgets."""
 
+from __future__ import annotations
+
 import math
+import re
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
+from rich.cells import get_character_cell_size
 from rich.color import Color, ColorSystem
 from rich.console import Console
 from rich.style import Style
@@ -13,6 +17,9 @@ from rich.text import Text
 
 from chaos_to_model.cli.deck import palette as pal
 from chaos_to_model.inspection.deck import DeckElement
+
+if TYPE_CHECKING:
+    from chaos_to_model.cli.opening.scene import Frame as OpeningFrame
 
 _PLAIN_SGR = "\x1b[0m"
 _DEPTHS = {"standard": ColorSystem.STANDARD, "256": ColorSystem.EIGHT_BIT, "truecolor": ColorSystem.TRUECOLOR}
@@ -92,6 +99,52 @@ _MIN_CROP_TEXT_W = 12
 _FFT_MIN_REM = 0.05
 _MIN_WIREFRAME_DIM = 4
 _MIN_PREVIEW_BOX_W = 6
+_HALF_BLOCK_SCALE = 2
+_BRAILLE_BASE = 0x2800
+_BRAILLE_SUB_X = 2
+_BRAILLE_SUB_Y = 4
+_QUADRANT_SUB_Y = 2
+_QUADRANT_Y_ASPECT = 2.0
+_MIN_Y_SCALE = 0.01
+_BRAILLE_BITS: tuple[tuple[int, int], ...] = (
+    (0x01, 0x08),
+    (0x02, 0x10),
+    (0x04, 0x20),
+    (0x40, 0x80),
+)
+_QUADRANT_BITS: tuple[tuple[int, int], ...] = (
+    (0x01, 0x02),
+    (0x04, 0x08),
+)
+_QUADRANT_CHARS = " ▘▝▀▖▌▞▛▗▚▐▜▄▙▟█"
+_BYTE_MASK = 0xFF
+_RGB_SHIFT_R = 16
+_RGB_SHIFT_G = 8
+_ASCII_LIMIT = 0x80
+_C0_LIMIT = 0x20
+_DEL_CODE = 0x7F
+_C1_LIMIT = 0x9F
+_MIN_PIN_GAP = 3
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_COMBINING_CATEGORIES = frozenset(("Mn", "Me"))
+_ZERO_WIDTH_CATEGORIES = frozenset(("Mn", "Me", "Cf"))
+
+
+@dataclass(frozen=True, slots=True)
+class _OpeningCell:
+    ch: str
+    fg: int
+    bold: bool
+    width: int
+
+
+@dataclass(frozen=True, slots=True)
+class _OpeningRun:
+    col: int
+    cells: tuple[_OpeningCell, ...]
+    width: int
+    has_wide: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,7 +158,13 @@ class ImageSlot:
     height: int
 
 
+def _finite(value: float, default: float = 0.0) -> float:
+    return value if math.isfinite(value) else default
+
+
 def clamp(value: float, lo: float = 0.0, hi: float = 1.0) -> float:
+    if not math.isfinite(value):
+        return lo if math.isnan(value) or value < 0 else hi
     return lo if value < lo else min(value, hi)
 
 
@@ -124,35 +183,74 @@ def ease_io(value: float) -> float:
 
 
 def span(now: float, start: float, length: float) -> float:
-    return clamp((now - start) / length) if length > 0 else float(now >= start)
+    if not math.isfinite(length) or length <= 0:
+        return float(math.isfinite(now) and math.isfinite(start) and now >= start)
+    return clamp((now - start) / length)
 
 
 def typed(text: str, now: float, start: float, *, cps: float = 140.0) -> str:
-    if now <= start:
+    if not (math.isfinite(now) and math.isfinite(start) and math.isfinite(cps)) or now <= start or cps <= 0:
         return ""
-    count = int((now - start) * cps)
-    return text if count >= len(text) else text[:count]
+    elapsed = (now - start) * cps
+    if not math.isfinite(elapsed) or elapsed >= len(text):
+        return text
+    return text[: int(elapsed)]
+
+
+def _sanitize_text(text: str) -> str:
+    if not text or (text.isascii() and text.isprintable()):
+        return text
+    cleaned = _CTRL_RE.sub(" ", _ANSI_RE.sub("", text))
+    normalized = unicodedata.normalize("NFC", cleaned)
+    return "".join(
+        ch
+        for ch in normalized
+        if unicodedata.category(ch) not in _ZERO_WIDTH_CATEGORIES and get_character_cell_size(ch) > 0
+    )
+
+
+def _fill_char(ch: str) -> str:
+    if ch == " ":
+        return " "
+    clean = _sanitize_text(ch)
+    if not clean:
+        return " "
+    first = clean[0]
+    return " " if is_wide(first) else first
+
+
+def _char_width(ch: str) -> int:
+    if ord(ch) < _ASCII_LIMIT:
+        return 1
+    return _MIN_WIDE_PAIR if get_character_cell_size(ch) == _MIN_WIDE_PAIR else 1
+
+
+def _clean_cell_w(clean: str) -> int:
+    return sum(_char_width(ch) for ch in clean)
 
 
 def is_wide(ch: str) -> bool:
-    return bool(ch) and unicodedata.east_asian_width(ch) in ("W", "F")
+    if not ch or ord(ch) < _ASCII_LIMIT:
+        return False
+    return get_character_cell_size(ch) == _MIN_WIDE_PAIR
 
 
 def cell_w(text: str) -> int:
-    return sum(2 if is_wide(ch) else 1 for ch in text)
+    return _clean_cell_w(_sanitize_text(text))
 
 
 def fit(text: str, max_cols: int) -> str:
     if max_cols <= 0:
         return ""
-    if cell_w(text) <= max_cols:
-        return text
+    clean = _sanitize_text(text)
+    if _clean_cell_w(clean) <= max_cols:
+        return clean
     if max_cols == 1:
         return "…"
     out: list[str] = []
     used = 0
-    for ch in text:
-        width = 2 if is_wide(ch) else 1
+    for ch in clean:
+        width = _char_width(ch)
         if used + width > max_cols - 1:
             out.append("…")
             break
@@ -164,30 +262,40 @@ def fit(text: str, max_cols: int) -> str:
 def wrap_cjk(text: str, max_cols: int, max_lines: int) -> list[str]:
     if not text or max_cols <= 0 or max_lines <= 0:
         return []
+    stripped = _ANSI_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+    paragraphs = [_sanitize_text(part) for part in stripped.split("\n")]
     lines: list[str] = []
+    for para_idx, para in enumerate(paragraphs):
+        if para_idx > 0 and len(lines) >= max_lines:
+            return lines
+        if not para:
+            if para_idx < len(paragraphs) - 1:
+                lines.append("")
+            continue
+        _wrap_clean_paragraph(para, max_cols, max_lines, lines)
+        if len(lines) >= max_lines:
+            return lines[:max_lines]
+    return lines[:max_lines]
+
+
+def _wrap_clean_paragraph(para: str, max_cols: int, max_lines: int, lines: list[str]) -> None:
     cur = ""
     cur_w = 0
-    for ch in text:
-        if ch == "\n":
-            lines.append(cur.rstrip())
-            cur, cur_w = "", 0
-            if len(lines) >= max_lines:
-                return lines
-            continue
-        width = 2 if is_wide(ch) else 1
+    for ch in para:
+        width = _char_width(ch)
         if cur_w + width > max_cols:
             space = cur.rfind(" ")
             if space > len(cur) // 2 and space > 0:
                 lines.append(cur[:space].rstrip())
                 rem = cur[space + 1 :] + ch
-                cur, cur_w = rem, cell_w(rem)
+                cur, cur_w = rem, _clean_cell_w(rem)
             else:
                 lines.append(cur.rstrip())
                 cur = "" if ch == " " else ch
                 cur_w = 0 if ch == " " else width
             if len(lines) >= max_lines:
                 lines[-1] = fit(lines[-1], max_cols)
-                return lines
+                return
         else:
             if not cur and ch == " ":
                 continue
@@ -195,7 +303,6 @@ def wrap_cjk(text: str, max_cols: int, max_lines: int) -> list[str]:
             cur_w += width
     if cur and len(lines) < max_lines:
         lines.append(cur.rstrip())
-    return lines[:max_lines]
 
 
 class DeckCanvas:
@@ -223,13 +330,14 @@ class DeckCanvas:
         *,
         bold: bool = False,
     ) -> int:
+        clean = _sanitize_text(text)
         if row < 0 or row >= self.height:
-            return col + cell_w(text)
+            return col + _clean_cell_w(clean)
         x = col
         base = row * self.width
         style = (fg, bg, bold)
-        for ch in text:
-            width = 2 if is_wide(ch) else 1
+        for ch in clean:
+            width = _char_width(ch)
             if x >= self.width or (width == _MIN_WIDE_PAIR and x + 1 >= self.width):
                 break
             if x >= 0:
@@ -284,11 +392,16 @@ class DeckCanvas:
         *,
         bold: bool = False,
     ) -> int:
+        clean = _sanitize_text(text)
+        if row < 0 or row >= self.height:
+            return col + _clean_cell_w(clean)
         x = col
-        for ch in text:
-            width = 2 if is_wide(ch) else 1
-            if ch != " ":
-                self.put(x, row, ch, fg, bg, bold=bold)
+        base = row * self.width
+        style = (fg, bg, bold)
+        for ch in clean:
+            width = _char_width(ch)
+            if ch != " " and 0 <= x < self.width and (width == 1 or x + 1 < self.width):
+                self._write_cell(base, x, ch, style, wide=width == _MIN_WIDE_PAIR)
             x += width
         return x
 
@@ -302,8 +415,9 @@ class DeckCanvas:
         *,
         bold: bool = False,
     ) -> int:
-        x0 = right_col - cell_w(text)
-        self.put(x0, row, text, fg, bg, bold=bold)
+        clean = _sanitize_text(text)
+        x0 = right_col - _clean_cell_w(clean)
+        self.put(x0, row, clean, fg, bg, bold=bold)
         return x0
 
     def fill(  # noqa: PLR0913, PLR0917
@@ -320,17 +434,20 @@ class DeckCanvas:
     ) -> None:
         r0, r1 = max(0, row), min(self.height, row + height)
         c0, c1 = max(0, col), min(self.width, col + width)
+        if r1 <= r0 or c1 <= c0:
+            return
+        safe_ch = _fill_char(ch)
         for ry in range(r0, r1):
             base = ry * self.width
             if c0 > 0 and self.wide_trail[base + c0]:
                 self.ch[base + c0 - 1] = " "
                 self.wide_lead[base + c0 - 1] = False
-            if c1 < self.width and c1 > 0 and self.wide_lead[base + c1 - 1]:
+            if c1 < self.width and self.wide_lead[base + c1 - 1]:
                 self.ch[base + c1] = " "
                 self.wide_trail[base + c1] = False
             for cx in range(c0, c1):
                 idx = base + cx
-                self.ch[idx] = ch
+                self.ch[idx] = safe_ch
                 self.fg[idx] = fg
                 if bg != pal.KEEP:
                     self.bg[idx] = bg
@@ -581,6 +698,196 @@ def strokes(old: DeckCanvas | None, new: DeckCanvas, pen: DeckPen) -> str:
     return "".join(out)
 
 
+def strokes_abs(
+    old: DeckCanvas | None,
+    new: DeckCanvas,
+    pen: DeckPen,
+    *,
+    row_offset: int = 1,
+    col_offset: int = 1,
+) -> str:
+    """Emit minimal differential ANSI updates using 1-based absolute cursor addressing."""
+    out: list[str] = []
+    for row in range(new.height):
+        base = row * new.width
+        for first, last in _diff_spans(old, new, base):
+            col = first - base
+            out.append(f"\x1b[{row_offset + row};{col_offset + col}H{pen.run(new, first, last)}")
+    if out:
+        out.append(pen.lift())
+    return "".join(out)
+
+
+def _opening_fg(raw_ink: int) -> int:
+    if raw_ink == pal.PLAIN:
+        return pal.ICE
+    return pal.SLATE if raw_ink == pal.FAINT else raw_ink
+
+
+def _is_control_char(ch: str) -> bool:
+    code = ord(ch)
+    return code < _C0_LIMIT or _DEL_CODE <= code <= _C1_LIMIT
+
+
+def _build_opening_cells(
+    raw_span: str,
+    inks: Sequence[int],
+    bolds: Sequence[bool],
+    start: int,
+) -> tuple[_OpeningCell, ...]:
+    cleaned = _ANSI_RE.sub("", raw_span)
+    same_len = len(cleaned) == len(raw_span)
+    cells: list[_OpeningCell] = []
+    idx = 0
+    while idx < len(cleaned):
+        ch = cleaned[idx]
+        src_idx = start + idx if same_len else start
+        fg = _opening_fg(inks[src_idx])
+        is_bold = bolds[src_idx]
+        cluster = ch
+        idx += 1
+        while idx < len(cleaned) and unicodedata.category(cleaned[idx]) in _COMBINING_CATEGORIES:
+            cluster += cleaned[idx]
+            idx += 1
+        for out_ch in unicodedata.normalize("NFC", cluster):
+            if unicodedata.category(out_ch) in _ZERO_WIDTH_CATEGORIES:
+                continue
+            width = get_character_cell_size(out_ch)
+            if width > 0:
+                cells.append(_OpeningCell(out_ch, fg, is_bold, width))
+    return tuple(cells)
+
+
+def _tokenize_opening_row(frame: OpeningFrame, row: int) -> list[_OpeningRun]:
+    base = row * frame.width
+    end = base + frame.width
+    chars = frame.chars[base:end]
+    inks = frame.ink[base:end]
+    bolds = frame.bold[base:end]
+    runs: list[_OpeningRun] = []
+    col = 0
+    while col < frame.width:
+        if chars[col] == " " or _is_control_char(chars[col]):
+            col += 1
+            continue
+        start = col
+        while col < frame.width and chars[col] != " " and not _is_control_char(chars[col]):
+            col += 1
+        cells = _build_opening_cells("".join(chars[start:col]), inks, bolds, start)
+        if cells:
+            total_w = sum(cell.width for cell in cells)
+            has_wide = any(cell.width > 1 for cell in cells)
+            runs.append(_OpeningRun(start, cells, total_w, has_wide))
+    return runs
+
+
+def _stamp_opening_cells(
+    canvas: DeckCanvas,
+    origin: tuple[int, int],
+    cells: Sequence[_OpeningCell],
+    *,
+    limit_x: int | None = None,
+) -> int:
+    col, row = origin
+    cx = col
+    for cell in cells:
+        if limit_x is not None and cx + cell.width > limit_x - 1:
+            if cx < limit_x:
+                canvas.put(cx, row, "…", cell.fg, pal.BG, bold=cell.bold)
+                cx += 1
+            break
+        canvas.put(cx, row, cell.ch, cell.fg, pal.BG, bold=cell.bold)
+        cx += cell.width
+    return cx
+
+
+def _paint_opening_wide_row(
+    canvas: DeckCanvas,
+    origin: tuple[int, int],
+    frame_w: int,
+    runs: Sequence[_OpeningRun],
+    last_wide: int,
+) -> None:
+    x, dst_y = origin
+    sim_x = 0
+    sim_starts: list[int] = []
+    for idx, run in enumerate(runs):
+        sep = 1 if idx > 0 and idx <= last_wide and sim_x >= run.col else 0
+        start_x = max(sim_x + sep, run.col)
+        sim_starts.append(start_x)
+        sim_x = start_x + run.width
+    chrome_ok = (
+        sim_x <= frame_w
+        and (last_wide == len(runs) - 1 or sim_starts[-1] == runs[-1].col)
+        and all(sim_starts[idx] == runs[idx].col for idx in range(last_wide + 2, len(runs)))
+    )
+    if chrome_ok:
+        for start_x, run in zip(sim_starts, runs, strict=True):
+            _stamp_opening_cells(canvas, (x + start_x, dst_y), run.cells)
+        return
+
+    cur_x = 0
+    for idx, run in enumerate(runs[:last_wide]):
+        sep = 1 if idx > 0 and cur_x >= run.col else 0
+        cur_x = _stamp_opening_cells(canvas, (x + max(cur_x + sep, run.col), dst_y), run.cells) - x
+    wide_run = runs[last_wide]
+    wide_sep = 1 if last_wide > 0 and cur_x >= wide_run.col else 0
+    wide_start = max(cur_x + wide_sep, wide_run.col)
+    pin_idx = next(
+        (idx for idx in range(last_wide + 1, len(runs)) if runs[idx].col >= wide_start + _MIN_PIN_GAP),
+        len(runs),
+    )
+    limit = runs[pin_idx].col - 1 if pin_idx < len(runs) else frame_w
+    clip_limit = None if wide_start + wide_run.width <= limit else x + limit
+    _stamp_opening_cells(canvas, (x + wide_start, dst_y), wide_run.cells, limit_x=clip_limit)
+    for run in runs[pin_idx:]:
+        _stamp_opening_cells(canvas, (x + run.col, dst_y), run.cells)
+
+
+def _row_needs_wide_layout(frame: OpeningFrame, src_base: int) -> bool:
+    for offset in range(frame.width):
+        ch = frame.chars[src_base + offset]
+        if ch == " ":
+            continue
+        if (
+            _is_control_char(ch)
+            or is_wide(ch)
+            or unicodedata.category(ch) in _ZERO_WIDTH_CATEGORIES
+            or get_character_cell_size(ch) <= 0
+        ):
+            return True
+    return False
+
+
+def paint_opening_frame(canvas: DeckCanvas, frame: OpeningFrame, *, x: int, y: int) -> None:
+    """Stamp an Opening Boss Cabinet `frame` onto `canvas` at `(x, y)` over `pal.BG`."""
+    canvas.fill(x, y, frame.width, frame.height, " ", pal.ICE, pal.BG)
+    for row in range(frame.height):
+        dst_y = y + row
+        if dst_y < 0 or dst_y >= canvas.height:
+            continue
+        src_base = row * frame.width
+        if not _row_needs_wide_layout(frame, src_base):
+            for col in range(frame.width):
+                dst_x = x + col
+                if dst_x < 0 or dst_x >= canvas.width:
+                    continue
+                src_idx = src_base + col
+                ch = frame.chars[src_idx]
+                if ch == " ":
+                    continue
+                fg = _opening_fg(frame.ink[src_idx])
+                canvas.put(dst_x, dst_y, ch, fg, pal.BG, bold=frame.bold[src_idx])
+            continue
+        runs = _tokenize_opening_row(frame, row)
+        last_wide = max((idx for idx, run in enumerate(runs) if run.has_wide), default=-1)
+        if last_wide < 0:
+            for run in runs:
+                _stamp_opening_cells(canvas, (x + run.col, dst_y), run.cells)
+        else:
+            _paint_opening_wide_row(canvas, (x, dst_y), frame.width, runs, last_wide)
+
+
 def _rgb(colour: int) -> Color | None:
     return None if colour < 0 else Color.from_rgb(colour >> 16, colour >> 8 & 255, colour & 255)
 
@@ -692,6 +999,7 @@ def draw_blended_fft(  # noqa: PLR0913, PLR0917
 ) -> None:
     canvas.fill(col, row, width, height, " ", pal.ICE, bg)
     stops = pal.VU_RAMP
+    now = _finite(now)
     su = clamp(settle_u)
     en = clamp(energy, 0.25, 1.35)
     for i in range(width):
@@ -723,7 +1031,7 @@ def draw_reels(  # noqa: PLR0913
     bead_u: float = 0.85,
     bg: int = pal.DEEP,
 ) -> None:
-    glyph = REEL_IDLE if settled else REEL_FRAMES[int(now * 9.0) % len(REEL_FRAMES)]
+    glyph = REEL_IDLE if settled else REEL_FRAMES[int(_finite(now) * 9.0) % len(REEL_FRAMES)]
     canvas.put(col, row, f"({glyph})", pal.ORANGE, bg, bold=True)
     canvas.put(col + width - 3, row, f"({glyph})", pal.ORANGE, bg, bold=True)
     rx = col + 4
@@ -830,7 +1138,8 @@ def paint_page_wireframe(  # noqa: PLR0913
             canvas.put(cx, ry, "·", pal.LINE, pal.VOID)
     if not show_boxes or not elements:
         return
-    pw, ph = max(1.0, page_size[0]), max(1.0, page_size[1])
+    pw = max(1.0, _finite(page_size[0], 1.0))
+    ph = max(1.0, _finite(page_size[1], 1.0))
     active_rects: list[tuple[int, int, int, int]] = []
     for el in elements:
         if show_active and el.active:
@@ -919,10 +1228,14 @@ def _project_box(
     active: bool,
 ) -> tuple[int, int, int, int]:
     mx, my, mw, mh = rect
-    x0 = mx + 1 + round((el.left / pw) * (mw - 2))
-    y0 = my + 1 + round((el.top / ph) * (mh - 2))
-    x1 = mx + 1 + round((el.right / pw) * (mw - 2))
-    y1 = my + 1 + round((el.bottom / ph) * (mh - 2))
+    left = _finite(el.left)
+    top = _finite(el.top)
+    right = _finite(el.right, left)
+    bottom = _finite(el.bottom, top)
+    x0 = mx + 1 + round((left / pw) * (mw - 2))
+    y0 = my + 1 + round((top / ph) * (mh - 2))
+    x1 = mx + 1 + round((right / pw) * (mw - 2))
+    y1 = my + 1 + round((bottom / ph) * (mh - 2))
     x0 = max(mx + 1, min(mx + mw - 3, x0))
     y0 = max(my + 1, min(my + mh - 3, y0))
     min_w = min(_MIN_ACTIVE_BOX_W, mw - 2) if active else 4
@@ -942,3 +1255,255 @@ def _overlaps_any(
 ) -> bool:
     x0, y0, x1, y1 = box
     return any(not (y1 <= oy0 or y0 >= oy1) and not (x1 <= ox0 or x0 >= ox1) for ox0, oy0, ox1, oy1 in others)
+
+
+def _axis_gap(value: float, lo: float, hi: float) -> float:
+    if value < lo:
+        return lo - value
+    if value > hi:
+        return value - hi
+    return 0.0
+
+
+def _blit_half_cell(
+    canvas: DeckCanvas,
+    col: int,
+    row: int,
+    colors: tuple[int | None, int | None, int],
+) -> None:
+    top, bot, bg = colors
+    if top is None and bot is None:
+        return
+    if top is not None and bot is not None:
+        if top == bot:
+            canvas.put(col, row, "█", top, top)
+        else:
+            canvas.put(col, row, "▀", top, bot)
+        return
+    if top is not None:
+        canvas.put(col, row, "▀", top, bg)
+    elif bot is not None:
+        canvas.put(col, row, "▄", bot, bg)
+
+
+class ArtBuffer:
+    """Half-block (`▀▄█`) sub-cell pixel rasterizer with `(width, height * 2)` resolution."""
+
+    def __init__(self, width: int, height: int, *, fill: int | None = None) -> None:
+        self.width = max(1, width)
+        self.height = max(1, height)
+        self.px_w = self.width
+        self.px_h = self.height * _HALF_BLOCK_SCALE
+        self._px: list[int | None] = [fill] * (self.px_w * self.px_h)
+
+    def set_px(self, x: int, y: int, color: int | None) -> None:
+        """Set pixel `(x, y)` to a 24-bit RGB color or `None` for transparency."""
+        if 0 <= x < self.px_w and 0 <= y < self.px_h:
+            self._px[y * self.px_w + x] = color
+
+    def get_px(self, x: int, y: int) -> int | None:
+        """Return the color at pixel `(x, y)`, or `None` when unset or out of bounds."""
+        if 0 <= x < self.px_w and 0 <= y < self.px_h:
+            return self._px[y * self.px_w + x]
+        return None
+
+    def rect(self, bounds: tuple[int, int, int, int], color: int | None) -> None:
+        """Fill pixel rectangle `(x, y, w, h)` with `color`."""
+        x, y, w, h = bounds
+        x0, x1 = max(0, x), min(self.px_w, x + w)
+        y0, y1 = max(0, y), min(self.px_h, y + h)
+        if x1 <= x0 or y1 <= y0:
+            return
+        span_len = x1 - x0
+        for py in range(y0, y1):
+            base = py * self.px_w
+            self._px[base + x0 : base + x1] = [color] * span_len
+
+    def stadium(self, bounds: tuple[int, int, int, int], color: int | None) -> None:
+        """Fill a capsule/pill shape inside pixel rectangle `(x, y, w, h)`."""
+        x, y, w, h = bounds
+        if w <= 0 or h <= 0:
+            return
+        radius = min(w, h) * _HALF_RATIO
+        cx0, cx1 = x + radius, x + w - radius
+        cy0, cy1 = y + radius, y + h - radius
+        r_sq = radius * radius
+        x0, x1 = max(0, x), min(self.px_w, x + w)
+        y0, y1 = max(0, y), min(self.px_h, y + h)
+        for py in range(y0, y1):
+            dy = _axis_gap(py + _HALF_RATIO, cy0, cy1)
+            dy_sq = dy * dy
+            base = py * self.px_w
+            for px in range(x0, x1):
+                dx = _axis_gap(px + _HALF_RATIO, cx0, cx1)
+                if dx * dx + dy_sq <= r_sq:
+                    self._px[base + px] = color
+
+    def rrect(self, bounds: tuple[int, int, int, int], color: int | None, *, radius: int = 1) -> None:
+        """Fill a rounded pixel rectangle `(x, y, w, h)` with corner `radius`."""
+        x, y, w, h = bounds
+        if w <= 0 or h <= 0:
+            return
+        if radius <= 0:
+            self.rect(bounds, color)
+            return
+        if radius * _HALF_BLOCK_SCALE >= min(w, h):
+            self.stadium(bounds, color)
+            return
+        ix0, ix1 = x + radius, x + w - 1 - radius
+        iy0, iy1 = y + radius, y + h - 1 - radius
+        r_sq = float(radius * radius)
+        x0, x1 = max(0, x), min(self.px_w, x + w)
+        y0, y1 = max(0, y), min(self.px_h, y + h)
+        for py in range(y0, y1):
+            dy = _axis_gap(float(py), float(iy0), float(iy1))
+            dy_sq = dy * dy
+            base = py * self.px_w
+            for px in range(x0, x1):
+                dx = _axis_gap(float(px), float(ix0), float(ix1))
+                if dx * dx + dy_sq <= r_sq:
+                    self._px[base + px] = color
+
+    def blit(self, canvas: DeckCanvas, x: int, y: int, *, bg: int = pal.KEEP) -> None:
+        """Composite half-block pixel pairs onto `canvas` at top-left cell `(x, y)`."""
+        for cy in range(self.height):
+            dst_y = y + cy
+            if dst_y < 0 or dst_y >= canvas.height:
+                continue
+            top_base = (cy * _HALF_BLOCK_SCALE) * self.px_w
+            bot_base = top_base + self.px_w
+            for cx in range(self.width):
+                dst_x = x + cx
+                if dst_x < 0 or dst_x >= canvas.width:
+                    continue
+                _blit_half_cell(canvas, dst_x, dst_y, (self._px[top_base + cx], self._px[bot_base + cx], bg))
+
+
+class DotBuffer:
+    """Sub-cell dot rasterizer supporting 2x4 Braille (`0x2800..0x28FF`) and 2x2 Quadrant blocks."""
+
+    def __init__(self, width: int, height: int, *, quadrants: bool = False) -> None:
+        self.width = max(1, width)
+        self.height = max(1, height)
+        self.quadrants = quadrants
+        self.sub_x = _BRAILLE_SUB_X
+        self.sub_y = _QUADRANT_SUB_Y if quadrants else _BRAILLE_SUB_Y
+        self.y_aspect = _QUADRANT_Y_ASPECT if quadrants else 1.0
+        self.px_w = self.width * self.sub_x
+        self.px_h = self.height * self.sub_y
+        self._px: list[int | None] = [None] * (self.px_w * self.px_h)
+
+    def clear(self) -> None:
+        """Reset every sub-cell dot to transparent."""
+        self._px[:] = [None] * len(self._px)
+
+    def set_px(self, x: int, y: int, color: int | None) -> None:
+        """Set sub-cell dot `(x, y)` to a 24-bit RGB color or `None` to clear it."""
+        if 0 <= x < self.px_w and 0 <= y < self.px_h:
+            self._px[y * self.px_w + x] = color
+
+    def get_px(self, x: int, y: int) -> int | None:
+        """Return the color at sub-cell dot `(x, y)`, or `None` when unset or out of bounds."""
+        if 0 <= x < self.px_w and 0 <= y < self.px_h:
+            return self._px[y * self.px_w + x]
+        return None
+
+    def line(self, start: tuple[float, float], end: tuple[float, float], color: int | None) -> None:
+        """Draw a sub-cell line segment from `start` to `end` in `color`."""
+        x0, y0 = start
+        x1, y1 = end
+        steps = max(1, math.ceil(max(abs(x1 - x0), abs(y1 - y0))))
+        for idx in range(steps + 1):
+            frac = idx / steps
+            self.set_px(round(x0 + (x1 - x0) * frac), round(y0 + (y1 - y0) * frac), color)
+
+    def ring(
+        self,
+        center: tuple[float, float],
+        radii: tuple[float, float],
+        color: int | None,
+        *,
+        y_scale: float | None = None,
+    ) -> None:
+        """Fill an annulus around `center` with `(r_inner, r_outer)` aspect-corrected by `y_scale`."""
+        cx, cy = center
+        r_in, r_out = radii
+        if r_out <= 0.0 or r_out < r_in:
+            return
+        scale = self.y_aspect if y_scale is None else y_scale
+        in_sq = max(0.0, r_in) ** 2
+        out_sq = r_out * r_out
+        x0 = max(0, math.floor(cx - r_out))
+        x1 = min(self.px_w - 1, math.ceil(cx + r_out))
+        ry = r_out / max(scale, _MIN_Y_SCALE)
+        y0 = max(0, math.floor(cy - ry))
+        y1 = min(self.px_h - 1, math.ceil(cy + ry))
+        for py in range(y0, y1 + 1):
+            dy = (py + _HALF_RATIO - cy) * scale
+            dy_sq = dy * dy
+            base = py * self.px_w
+            for px in range(x0, x1 + 1):
+                dx = px + _HALF_RATIO - cx
+                dist_sq = dx * dx + dy_sq
+                if in_sq <= dist_sq <= out_sq:
+                    self._px[base + px] = color
+
+    def disc(
+        self,
+        center: tuple[float, float],
+        radius: float,
+        color: int | None,
+        *,
+        y_scale: float | None = None,
+    ) -> None:
+        """Fill a circle around `center` of `radius` aspect-corrected by `y_scale`."""
+        self.ring(center, (0.0, radius), color, y_scale=y_scale)
+
+    def _sample_cell(self, cx: int, cy: int) -> tuple[int, int]:
+        bits = _QUADRANT_BITS if self.quadrants else _BRAILLE_BITS
+        mask = 0
+        red = green = blue = count = 0
+        row_start = cy * self.sub_y
+        col_start = cx * self.sub_x
+        for sy in range(self.sub_y):
+            base = (row_start + sy) * self.px_w + col_start
+            for sx in range(self.sub_x):
+                colour = self._px[base + sx]
+                if colour is not None:
+                    mask |= bits[sy][sx]
+                    red += colour >> _RGB_SHIFT_R
+                    green += (colour >> _RGB_SHIFT_G) & _BYTE_MASK
+                    blue += colour & _BYTE_MASK
+                    count += 1
+        if count == 0:
+            return 0, pal.ICE
+        fg = (
+            (round(red / count) << _RGB_SHIFT_R)
+            | (round(green / count) << _RGB_SHIFT_G)
+            | round(blue / count)
+        )
+        return mask, fg
+
+    def blit(
+        self,
+        canvas: DeckCanvas,
+        x: int,
+        y: int,
+        *,
+        bg: int = pal.KEEP,
+        bold: bool = False,
+    ) -> None:
+        """Composite lit Braille or Quadrant cells onto `canvas` at top-left cell `(x, y)`."""
+        for cy in range(self.height):
+            dst_y = y + cy
+            if dst_y < 0 or dst_y >= canvas.height:
+                continue
+            for cx in range(self.width):
+                dst_x = x + cx
+                if dst_x < 0 or dst_x >= canvas.width:
+                    continue
+                mask, fg = self._sample_cell(cx, cy)
+                if mask == 0:
+                    continue
+                glyph = _QUADRANT_CHARS[mask] if self.quadrants else chr(_BRAILLE_BASE | mask)
+                canvas.put(dst_x, dst_y, glyph, fg, bg, bold=bold)

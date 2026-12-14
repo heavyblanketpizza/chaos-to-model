@@ -97,8 +97,8 @@ def _build_full_layout() -> DeckLayout:
 
 
 def _build_compact_layout(width: int, height: int) -> DeckLayout:
-    w = min(max(COMPACT_MIN_W, width), FULL_MIN_W - 1)
-    h = min(max(COMPACT_MIN_H, height), FULL_MIN_H - 1)
+    w = min(max(COMPACT_MIN_W, width), FULL_MIN_W)
+    h = min(max(COMPACT_MIN_H, height), FULL_MIN_H)
     left_w = max(_COMPACT_LEFT_MIN_W, round(w * _COMPACT_LEFT_RATIO))
     right_x = left_w + 4
     right_w = max(8, w - right_x - 1)

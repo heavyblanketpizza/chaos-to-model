@@ -21,6 +21,7 @@ from typing import Any
 from chaos_to_model.config import RunnerConfig
 from chaos_to_model.core.digest import Digest, is_digest
 from chaos_to_model.core.errors import ConfigError, ErrorCode, UnitError
+from chaos_to_model.pipeline.events import StageEvent, StageEventSink
 from chaos_to_model.pipeline.lock import workspace_lock
 from chaos_to_model.pipeline.protocol import Job, WorkerError
 from chaos_to_model.pipeline.sandbox import Sandbox
@@ -116,9 +117,7 @@ class Runner:
                 nonlocal notified
                 if not notified and interrupted.is_set():
                     notified = True
-                    with suppress(OSError):
-                        sys.stderr.write(_STOP_NOTICE)
-                        sys.stderr.flush()
+                    self._notify_interrupt()
 
             reports: list[StageReport] = []
             try:
@@ -161,6 +160,18 @@ class Runner:
             )
         return counts
 
+    def _emit_event(self, event: StageEvent) -> None:
+        if isinstance(self._on_progress, StageEventSink):
+            self._on_progress.on_stage_event(event)
+
+    def _notify_interrupt(self) -> None:
+        if isinstance(self._on_progress, StageEventSink) and self._on_progress.on_interrupt():
+            self._on_progress.on_stage_event(StageEvent("interrupt_requested", stage=""))
+            return
+        with suppress(OSError):
+            sys.stderr.write(_STOP_NOTICE)
+            sys.stderr.flush()
+
     def _select(self, until: str | None, only: str | None) -> tuple[Stage, ...]:
         names = [stage.name for stage in self._stages]
         if until is not None and only is not None:
@@ -199,6 +210,16 @@ class Runner:
         if plan.todo and not stopping():
             if self._on_progress is not None:
                 self._on_progress(stage.name, 0, len(plan.todo))
+            self._emit_event(
+                StageEvent(
+                    "stage_start",
+                    stage=stage.name,
+                    done=0,
+                    total=len(plan.todo),
+                    cached=plan.cached,
+                    skipped=plan.skipped,
+                )
+            )
             if ready is not None:
                 ready(stage)
             if not stopping():
@@ -211,6 +232,18 @@ class Runner:
         if limit is None and not interrupted.is_set() and not breaker.tripped:
             self._retract_orphans(stage, tables, plan.produced)
         duration = time.perf_counter() - clock
+        self._emit_event(
+            StageEvent(
+                "stage_done",
+                stage=stage.name,
+                done=executed,
+                total=len(plan.todo),
+                cached=plan.cached,
+                failed=failed,
+                skipped=plan.skipped,
+                duration_s=duration,
+            )
+        )
         return StageReport(
             stage.name, executed, plan.cached, failed, transient, plan.skipped, breaker.tripped, duration
         )
@@ -242,6 +275,9 @@ class Runner:
                     batch.flush()
                 if self._on_progress is not None:
                     self._on_progress(stage.name, executed, len(plan.todo))
+                self._emit_event(
+                    _unit_event(stage.name, unit.key, result, (executed, len(plan.todo), failed))
+                )
         except BaseException:
             aborted = True
             raise
@@ -358,6 +394,37 @@ class _Failure:
 type _Result = _Success | _Failure
 type _Todo = Sequence[tuple[Unit, Digest]]
 type _Done = Iterator[tuple[Unit, Digest, _Result]]
+
+
+def _unit_event(
+    stage: str,
+    unit_key: str,
+    result: _Result,
+    counts: tuple[int, int, int],
+) -> StageEvent:
+    executed, total, failed = counts
+    if isinstance(result, _Failure):
+        return StageEvent(
+            "unit_failed",
+            stage=stage,
+            done=executed,
+            total=total,
+            failed=failed,
+            duration_s=result.duration_s,
+            unit_key=unit_key,
+            detail=result.message,
+        )
+    return StageEvent(
+        "unit_done",
+        stage=stage,
+        done=executed,
+        total=total,
+        failed=failed,
+        duration_s=result.duration_s,
+        unit_key=unit_key,
+        label=result.output.label or "",
+        pages=result.output.pages,
+    )
 
 
 def _cache_key(stage: Stage, unit: Unit, ctx: StageContext) -> Digest:

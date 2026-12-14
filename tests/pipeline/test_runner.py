@@ -18,6 +18,7 @@ from chaos_to_model.adapters.serving import kept, served
 from chaos_to_model.config import ReaderConfig, RunnerConfig
 from chaos_to_model.core.digest import Digest
 from chaos_to_model.core.errors import ConfigError, WorkspaceLockedError
+from chaos_to_model.pipeline.events import StageEvent, StageEventSink
 from chaos_to_model.pipeline.keys import computation_key
 from chaos_to_model.pipeline.lock import workspace_lock
 from chaos_to_model.pipeline.runner import Runner
@@ -587,3 +588,86 @@ def test_serving_kept_reuses_matching_server_and_stops_port_conflicts(tmp_path: 
     assert gone(port)
     assert gone(other_port)
     assert serving_records() == {}
+
+
+class _RecordingSink:
+    def __init__(self, *, handle_interrupt: bool = False) -> None:
+        self.progress: list[tuple[str, int, int]] = []
+        self.events: list[StageEvent] = []
+        self.interrupt_calls = 0
+        self._handle_interrupt = handle_interrupt
+
+    def __call__(self, stage: str, done: int, total: int) -> None:
+        self.progress.append((stage, done, total))
+
+    def on_stage_event(self, event: StageEvent) -> None:
+        self.events.append(event)
+
+    def on_interrupt(self) -> bool:
+        self.interrupt_calls += 1
+        return self._handle_interrupt
+
+
+def test_stage_event_sink_receives_lifecycle_events_including_cached_and_failed(
+    root: Path, log: Path
+) -> None:
+    sink = _RecordingSink()
+    assert isinstance(sink, StageEventSink)
+    stage = FlakyStage(3, log, {1}, "permanent")
+    Runner(root, (stage,), RunnerConfig(), FINGERPRINT, on_progress=sink).run()
+
+    assert [event.kind for event in sink.events] == [
+        "stage_start",
+        "unit_done",
+        "unit_failed",
+        "unit_done",
+        "stage_done",
+    ]
+    start, first_ok, failed_unit, second_ok, finished = sink.events
+    assert (start.stage, start.done, start.total, start.cached, start.skipped) == ("flaky", 0, 3, 0, 0)
+    assert (first_ok.unit_key, first_ok.done, first_ok.total, first_ok.failed) == ("unit-0", 1, 3, 0)
+    assert (first_ok.label, first_ok.pages) == ("fake", 1)
+    assert first_ok.duration_s >= 0.0
+    assert (failed_unit.unit_key, failed_unit.done, failed_unit.failed) == ("unit-1", 2, 1)
+    assert "bad document" in failed_unit.detail
+    assert (second_ok.unit_key, second_ok.done, second_ok.failed) == ("unit-2", 3, 1)
+    assert (finished.stage, finished.done, finished.total, finished.failed) == ("flaky", 3, 3, 1)
+    assert (finished.cached, finished.skipped) == (0, 0)
+    assert finished.duration_s >= 0.0
+    assert sink.progress == [("flaky", 0, 3), ("flaky", 1, 3), ("flaky", 2, 3), ("flaky", 3, 3)]
+
+    sink.events.clear()
+    sink.progress.clear()
+    Runner(root, (stage,), RunnerConfig(), FINGERPRINT, on_progress=sink).run()
+    assert sink.progress == []
+    assert [event.kind for event in sink.events] == ["stage_done"]
+    [cached_done] = sink.events
+    assert (cached_done.stage, cached_done.done, cached_done.total) == ("flaky", 0, 0)
+    assert (cached_done.cached, cached_done.skipped, cached_done.failed) == (2, 1, 0)
+
+
+def test_stage_event_sink_interrupt_suppresses_or_delegates_stderr_notice(
+    root: Path, log: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    handled = _RecordingSink(handle_interrupt=True)
+    report = Runner(
+        root, (InterruptingStage(4, log, at=0),), RunnerConfig(), FINGERPRINT, on_progress=handled
+    ).run()
+    assert report.interrupted
+    assert handled.interrupt_calls == 1
+    assert capsys.readouterr().err == ""
+    interrupt_events = [event for event in handled.events if event.kind == "interrupt_requested"]
+    assert interrupt_events == [StageEvent("interrupt_requested", stage="")]
+
+    unhandled = _RecordingSink(handle_interrupt=False)
+    report2 = Runner(
+        root,
+        (InterruptingStage(4, root / "log2", at=1),),
+        RunnerConfig(),
+        FINGERPRINT,
+        on_progress=unhandled,
+    ).run()
+    assert report2.interrupted
+    assert unhandled.interrupt_calls == 1
+    assert "Stopping after in-flight units finish; press Ctrl-C again to abort." in capsys.readouterr().err
+    assert not any(event.kind == "interrupt_requested" for event in unhandled.events)

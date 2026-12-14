@@ -1,0 +1,2609 @@
+"""Behavioral tests for the Four-Act Signal Deck Cassette TUI, transitions, tracker, and CLI wiring."""
+
+from __future__ import annotations
+
+import dataclasses
+import fcntl
+import io
+import logging
+import os
+import pty
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, Literal
+
+import pytest
+from rich.cells import cell_len
+from rich.console import Console
+from typer.testing import CliRunner
+
+from chaos_to_model.adapters.page_image import PageImage, png_of
+from chaos_to_model.cli import _tty as tty_io
+from chaos_to_model.cli import render
+from chaos_to_model.cli.app import app
+from chaos_to_model.cli.deck import (
+    CASSETTE_FULL_H,
+    CASSETTE_FULL_W,
+    CASSETTE_MIN_H,
+    CASSETTE_MIN_W,
+    STAGE_SPECS,
+    CassetteDoc,
+    CassetteLevels,
+    CassetteLivePage,
+    CassetteStage,
+    CassetteState,
+    CassetteTickerEntry,
+    CassetteTracker,
+    ReelStyle,
+    RenderOptions,
+    TransportMode,
+    build_cassette_layout,
+    can_cassette_deck,
+    can_live_deck,
+    cassette_progress,
+    cassette_to_show_plan,
+    deck_mode,
+    opening_to_cassette_plan,
+    reel_style,
+    render_cassette,
+    render_show,
+    run_transition,
+)
+from chaos_to_model.cli.deck import canvas as cv
+from chaos_to_model.cli.deck import palette as pal
+from chaos_to_model.cli.deck import session as deck_session
+from chaos_to_model.cli.deck import telemetry as deck_telemetry
+from chaos_to_model.cli.deck import terminal as deck_terminal
+from chaos_to_model.cli.deck.session import BrowseRequest as SessionBrowseRequest
+from chaos_to_model.cli.deck.session import CassetteSession, SessionConfig
+from chaos_to_model.cli.deck.telemetry import FLIP_DURATION, MAX_TICKER_ENTRIES
+from chaos_to_model.cli.opening import scene as opening_scene
+from chaos_to_model.core.lineage import Lineage
+from chaos_to_model.inspection.deck import (
+    DeckCheck,
+    DeckElement,
+    DeckHop,
+    DeckJudge,
+    DeckSnapshot,
+    DeckTextProof,
+    DeckVisualProof,
+)
+from chaos_to_model.make import MakeReport
+from chaos_to_model.pipeline.events import StageEvent, StageEventSink
+from chaos_to_model.pipeline.runner import RunReport, StageReport
+from chaos_to_model.store.cas import ObjectStore
+from chaos_to_model.store.rows import (
+    Annotations,
+    AssetRole,
+    AssetRow,
+    BBox,
+    Check,
+    ContextRow,
+    DocumentRow,
+    ElementRow,
+    Evidence,
+    FileRow,
+    HeadRow,
+    JudgmentRow,
+    NormBBox,
+    PageFeatures,
+    PageRow,
+    ParseRow,
+    QaPairRow,
+    Triage,
+    make_object,
+    utcnow,
+)
+from chaos_to_model.store.tables import TableStore
+from chaos_to_model.workspace import Status, Workspace
+
+_ANSI_ALL = re.compile(r"\x1b\[[?0-9;]*[A-Za-z]|\x1b_G[^\x1b]*\x1b\\|\x1b\]1337;[^\x07]*\x07")
+_FORBIDDEN_EMOJI_ICONS = ("⏸", "⏺", "⚡")
+_DOC_SHA = "a" * 64
+_PRODUCER = "f" * 64
+_CLI = CliRunner()
+
+
+def _same_pgrp(_fd: int) -> int:
+    return os.getpgrp()
+
+
+def _assert_cjk_pairs_intact(canvas: cv.DeckCanvas) -> None:
+    width, height = canvas.width, canvas.height
+    for row in range(height):
+        base = row * width
+        for col in range(width):
+            idx = base + col
+            if canvas.wide_lead[idx]:
+                assert col + 1 < width, f"wide_lead at right edge row={row} col={col}"
+                assert canvas.wide_trail[idx + 1], f"orphaned wide_lead at row={row} col={col}"
+            if canvas.wide_trail[idx]:
+                assert col > 0, f"wide_trail at left edge row={row} col={col}"
+                assert canvas.wide_lead[idx - 1], f"orphaned wide_trail at row={row} col={col}"
+
+
+def _sample_snapshot(
+    *,
+    row_id: str = "d4205a8b66662830",
+    filename: str = "raw/한국어_현장보고서_2026.pdf",
+    page_no: int = 3,
+    can_render_page: bool = True,
+) -> DeckSnapshot:
+    return DeckSnapshot(
+        table="qa_pairs",
+        row_id=row_id,
+        row_full=row_id + "0" * 48,
+        doc_sha256=_DOC_SHA,
+        filename=filename,
+        short_file=Path(filename).name,
+        media_type="pdf",
+        recipe="cross_modal_bridge",
+        language="ko",
+        language_confidence=0.98,
+        signed=True,
+        signer="c2m-test",
+        question="그림 1에서 산악 개구리는 어디에서 발견됩니까?",
+        answer="해발 1200m 이상 산악 계곡에서 발견됩니다.",
+        key_summary="1200m 산악 계곡",
+        generator_model="stub/gen",
+        proof_mode="dual",
+        visual_proof=DeckVisualProof(
+            ref="#/pictures/1",
+            asset_sha256="b" * 64,
+            size_str="320x240",
+            box_str="[60,80,240,220]",
+            norm_str="0.12,0.11..0.48,0.31",
+            caption="그림 1. 산악 개구리",
+            y_frac=0.2,
+        ),
+        text_proof=DeckTextProof(
+            ref="#/texts/2",
+            quote="해발 1200m 이상 산악 계곡에서 발견됩니다.",
+            span_str="0..24",
+            box_str="[60,260,420,310]",
+            precision="element",
+            y_frac=0.5,
+        ),
+        checks=(
+            DeckCheck("finished", passed=True),
+            DeckCheck("evidence", passed=True),
+        ),
+        judge=DeckJudge(
+            model="stub/judge",
+            verdict="PASS",
+            passed_votes=3,
+            total_votes=3,
+            detail="Grounded in figure and quote.",
+            judged=True,
+        ),
+        hops=(
+            DeckHop("INGEST", "doc", filename, "c2m", highlight=False),
+            DeckHop("PARSE", "page", f"p.{page_no}", "docling", highlight=False),
+            DeckHop("EXTRACT", "el", "#/pictures/1", "docling", highlight=True),
+            DeckHop("SYNTH", "qa", row_id, "stub/gen", highlight=False),
+            DeckHop("JUDGE", "ok", "3/3", "stub/judge", highlight=False),
+        ),
+        breadcrumb=f"doc > p.{page_no} > qa",
+        page_no=page_no,
+        total_pages=24,
+        printed_page=str(page_no),
+        subject_heading="현장 조사 결과",
+        width_pt=500.0,
+        height_pt=700.0,
+        route_short="STD",
+        page_engine="docling",
+        elements=(
+            DeckElement("#/pictures/1", "picture", "그림 1", 60.0, 80.0, 240.0, 220.0, active=True, tag="P1"),
+            DeckElement("#/texts/2", "text", "산악 계곡", 60.0, 260.0, 420.0, 310.0),
+        ),
+        stage_index=16,
+        can_render_page=can_render_page,
+    )
+
+
+def _sample_cassette_state(
+    *,
+    mode: TransportMode = "play",
+    reel: ReelStyle = "braille",
+    inline_images: bool = False,
+    elapsed_s: float = 125.0,
+    can_render_png: bool = True,
+) -> CassetteState:
+    side: Literal["A", "B"] = "B" if mode == "rec" else "A"
+    flip_progress = 0.45 if mode == "flip" else 0.0
+    stages = tuple(
+        CassetteStage(
+            index=idx,
+            code=code,
+            name=name,
+            side=st_side,
+            done=12 if idx < 5 else (4 if idx == 5 else 0),
+            total=12,
+            cached=2 if idx < 5 else 0,
+            failed=1 if (mode == "error" and idx == 5) else 0,
+            duration_s=1.4 if idx < 5 else 0.0,
+            status=(
+                "done"
+                if idx < 5
+                else ("failed" if (mode == "error" and idx == 5) else ("active" if idx == 5 else "pending"))
+            ),
+        )
+        for idx, (code, name, st_side) in enumerate(STAGE_SPECS)
+    )
+    snap = _sample_snapshot(can_render_page=can_render_png)
+    live_page = CassetteLivePage(
+        doc_name="한국어_현장보고서_2026.pdf",
+        page_no=3,
+        total_pages=24,
+        width_pt=500.0,
+        height_pt=700.0,
+        lang="ko",
+        sha_short=_DOC_SHA[:8],
+        elements=snap.elements,
+        active_ids=("#/pictures/1",),
+        element_summary=(("picture", 1), ("text", 4), ("table", 1)),
+        lock_label="2 PROOFS",
+        can_render_png=can_render_png,
+        snapshot=snap,
+    )
+    return CassetteState(
+        command="c2m make --profile research",
+        profile="research",
+        workspace_label="field_corpus",
+        read_model="docling",
+        gen_model="qwen3-8b",
+        judge_model="qwen3-14b",
+        mode=mode,
+        side=side,
+        flip_progress=flip_progress,
+        active_stage_idx=14 if side == "B" else 5,
+        active_stage_name="synthesize" if side == "B" else "extract",
+        active_done=4,
+        active_total=12,
+        active_doc="한국어_현장보고서_2026.pdf",
+        started_at=1000.0,
+        now=1000.0 + elapsed_s,
+        recent_rate=3.6,
+        total_updates=42,
+        wind_frac=0.45,
+        docs=(
+            CassetteDoc("한국어_현장보고서_2026.pdf", 24, "pdf", "ko", "active"),
+            CassetteDoc("日本語マニュアル.pdf", 18, "pdf", "ja", "done"),
+            CassetteDoc("field_atlas.pdf", 40, "pdf", "en", "pending"),
+        ),
+        stages=stages,
+        levels=CassetteLevels(
+            pages=42,
+            screens=40,
+            blocks=210,
+            elements=640,
+            pairs=88,
+            accepted=79,
+        ),
+        live_page=live_page,
+        ticker=(
+            CassetteTickerEntry("12:00:01", "ING", "한국어_현장보고서_2026.pdf indexed", "ok"),
+            CassetteTickerEntry("12:01:12", "EXT", "p.003 extracted 6 elements", "info"),
+        ),
+        status_detail="extract · 4/12 · 한국어_현장보고서_2026.pdf",
+        inline_images=inline_images,
+        reel_style=reel,
+        can_show_rows=mode == "done",
+        export_id="exp-2026-01" if mode == "done" else "",
+    )
+
+
+def _seed_workspace(root: Path) -> tuple[Workspace, QaPairRow]:
+    ws = Workspace.init(root)
+    tables = TableStore(root)
+    objects = ObjectStore(root)
+
+    png_bytes = png_of(
+        PageImage(
+            width=16, height=12, rgb=bytes([40, 120, 200] * 192), page_width=16.0, page_height=12.0, dpi=72.0
+        )
+    )
+    asset_sha = objects.put_bytes(png_bytes)
+    lineage = Lineage(sources=(), steps=())
+
+    parse_row = make_object(
+        ParseRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        doc_sha256=_DOC_SHA,
+        route="standard",
+        reader="base",
+        page_range=None,
+        status="success",
+        errors=(),
+        docling_json="{}",
+        page_summaries=(),
+        duration_s=0.1,
+    )
+    doc_row = make_object(
+        DocumentRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        doc_sha256=_DOC_SHA,
+        media_type="pdf",
+        size=2048,
+        triage=Triage(verdict="accepted", reason=None, detail=None),
+        page_count=10,
+        pdf_permissions=None,
+    )
+    file_row = make_object(
+        FileRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        path="raw/한국어_가이드.pdf",
+        size=2048,
+        mtime_ns="1",
+        doc_sha256=_DOC_SHA,
+        edition_sha256=None,
+    )
+    page_row = make_object(
+        PageRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        doc_sha256=_DOC_SHA,
+        page_no=3,
+        width_pt=500.0,
+        height_pt=700.0,
+        rotation=0,
+        features=PageFeatures(
+            char_count=120,
+            text_area_ratio=0.4,
+            image_area_ratio=0.3,
+            image_count=1,
+            replacement_char_ratio=0.0,
+            script_hist=(),
+            invisible_chars=0,
+            offpage_chars=0,
+            tiny_font_chars=0,
+        ),
+        flags=(),
+        route="standard",
+        route_reason="born-digital",
+    )
+    el_pic = make_object(
+        ElementRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        parse_id=parse_row.id,
+        doc_sha256=_DOC_SHA,
+        page_no=3,
+        seq=1,
+        self_ref="#/pictures/1",
+        parent_ref=None,
+        label="picture",
+        content_layer="body",
+        text="Figure 1. Alpine frog",
+        level=None,
+        html=None,
+        latex=None,
+        bbox=BBox(l=60.0, t=80.0, r=240.0, b=220.0),
+        bbox_precision="element",
+        char_span=None,
+        picture_ref=None,
+    )
+    el_txt = make_object(
+        ElementRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        parse_id=parse_row.id,
+        doc_sha256=_DOC_SHA,
+        page_no=3,
+        seq=2,
+        self_ref="#/texts/2",
+        parent_ref=None,
+        label="text",
+        content_layer="body",
+        text="Found above 1200 meters in mountain streams.",
+        level=None,
+        html=None,
+        latex=None,
+        bbox=BBox(l=60.0, t=260.0, r=420.0, b=310.0),
+        bbox_precision="element",
+        char_span=(0, 44),
+        picture_ref=None,
+    )
+    asset_row = make_object(
+        AssetRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        doc_sha256=_DOC_SHA,
+        parse_id=parse_row.id,
+        anchor="#/pictures/1",
+        role=AssetRole.FIGURE,
+        asset_sha256=asset_sha,
+        parent_page_sha256=None,
+        mime_type="image/png",
+        width=16,
+        height=12,
+        byte_size=len(png_bytes),
+        page_no=3,
+        raw_bbox=NormBBox(l=0.12, t=0.11, r=0.48, b=0.31),
+        crop_bbox=NormBBox(l=0.12, t=0.11, r=0.48, b=0.31),
+        page_width_pt=500.0,
+        page_height_pt=700.0,
+        render_dpi=72,
+        caption_text="Figure 1. Alpine frog",
+        citing_element_refs=("#/texts/2",),
+        structured_html=None,
+        structured_latex=None,
+        structured_table_md=None,
+        svg_source=None,
+        phash64="0" * 16,
+        entropy=4.0,
+        blur_variance=100.0,
+        aspect_ratio=1.33,
+        c2pa_mining_policy="allowed",
+        effective_rights="allowed",
+    )
+    ctx_row = make_object(
+        ContextRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        doc_sha256=_DOC_SHA,
+        profile="research",
+        policy="default",
+        composition=_PRODUCER,
+        annotations=Annotations(language=_PRODUCER, pii=_PRODUCER, quality=_PRODUCER),
+        context_no=1,
+        text="Found above 1200 meters in mountain streams.",
+        text_sha256="c" * 64,
+        chars=44,
+        language="en",
+        block_ids=(),
+        block_starts=(),
+        pages=(3,),
+        redactions=0,
+        asset_ids=(asset_sha,),
+    )
+    pair_row = make_object(
+        QaPairRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        recipe="cross_modal_bridge",
+        context_id=ctx_row.id,
+        doc_sha256=_DOC_SHA,
+        sample=0,
+        facets=(),
+        question="Where is the pictured frog found?",
+        answer="It is found above 1200 meters in mountain streams.",
+        short_answer="above 1200 meters",
+        evidence=(Evidence(quote="above 1200 meters in mountain streams", start=6, end=43),),
+        language="en",
+        generator_model="stub/gen",
+        revision="r1",
+        prompt_id="p1",
+        seed=7,
+        generation_id="g1",
+        finish_reason="stop",
+        checks=(Check(name="finished", passed=True, detail=None),),
+        accepted=True,
+    )
+    jdg_row = make_object(
+        JudgmentRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        pair_id=pair_row.id,
+        doc_sha256=_DOC_SHA,
+        judge="stub/judge@rev",
+        judge_id="jid1",
+        verdict=Check(name="supported", passed=True, detail="Matches quote."),
+        generation_id="jg1",
+        votes=(Check(name="supported", passed=True, detail="ok"),),
+    )
+
+    tables.insert_if_absent("documents", [doc_row])
+    tables.insert_if_absent("files", [file_row])
+    tables.insert_if_absent("pages", [page_row])
+    tables.insert_if_absent("parses", [parse_row])
+    tables.insert_if_absent("elements", [el_pic, el_txt])
+    tables.insert_if_absent("assets", [asset_row])
+    tables.insert_if_absent("contexts", [ctx_row])
+    tables.insert_if_absent("qa_pairs", [pair_row])
+    tables.insert_if_absent("judgments", [jdg_row])
+    now = utcnow()
+    tables.upsert_heads(
+        [
+            HeadRow(entity="document", key=_DOC_SHA, producer=_PRODUCER, run_id="r1", updated_at=now),
+            HeadRow(entity="pages", key=_DOC_SHA, producer=_PRODUCER, run_id="r1", updated_at=now),
+            HeadRow(entity="parse", key=_DOC_SHA, producer=_PRODUCER, run_id="r1", updated_at=now),
+            HeadRow(entity="elements", key=parse_row.id, producer=_PRODUCER, run_id="r1", updated_at=now),
+            HeadRow(entity="asset", key=_DOC_SHA, producer=_PRODUCER, run_id="r1", updated_at=now),
+            HeadRow(entity="composition", key=_DOC_SHA, producer=_PRODUCER, run_id="r1", updated_at=now),
+            HeadRow(entity="language", key=_DOC_SHA, producer=_PRODUCER, run_id="r1", updated_at=now),
+            HeadRow(entity="pii", key=_DOC_SHA, producer=_PRODUCER, run_id="r1", updated_at=now),
+            HeadRow(entity="quality", key=_DOC_SHA, producer=_PRODUCER, run_id="r1", updated_at=now),
+            HeadRow(
+                entity="contexts",
+                key=f"{ctx_row.profile}:{_DOC_SHA}",
+                producer=_PRODUCER,
+                run_id="r1",
+                updated_at=now,
+            ),
+            HeadRow(
+                entity="synthesis",
+                key=f"{pair_row.recipe}:{ctx_row.id}",
+                producer=_PRODUCER,
+                run_id="r1",
+                updated_at=now,
+            ),
+            HeadRow(entity="judgment", key=pair_row.id, producer=_PRODUCER, run_id="r1", updated_at=now),
+        ]
+    )
+    return ws, pair_row
+
+
+def _watch_pty(master: int, received: bytearray, done: threading.Event) -> None:
+    while True:
+        if select.select([master], [], [], 0.02)[0]:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            received.extend(chunk)
+        elif done.is_set():
+            return
+
+
+def _feed_pty(master: int, feed: bytes, delay: float) -> None:
+    time.sleep(delay)
+    for byte in feed:
+        os.write(master, bytes([byte]))
+        time.sleep(0.04)
+
+
+def _run_in_pty(
+    width: int,
+    height: int,
+    action: Callable[[Console, int, int], None],
+    *,
+    feed: bytes = b"",
+    feed_delay: float = 0.08,
+) -> str:
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
+    received = bytearray()
+    done = threading.Event()
+    watcher = threading.Thread(target=_watch_pty, args=(master, received, done))
+    watcher.start()
+    writer = threading.Thread(target=_feed_pty, args=(master, feed, feed_delay)) if feed else None
+    if writer is not None:
+        writer.start()
+
+    try:
+        with os.fdopen(os.dup(slave), "w", encoding="utf-8") as stream:
+            console = Console(
+                file=stream, width=width, height=height, force_terminal=True, soft_wrap=True, emoji=False
+            )
+            action(console, master, slave)
+            stream.flush()
+    finally:
+        if writer is not None:
+            writer.join(timeout=5)
+        done.set()
+        watcher.join(timeout=5)
+        os.close(master)
+        os.close(slave)
+    return received.decode("utf-8", errors="replace")
+
+
+# ---------------------------------------------------------------------------
+# 1. render_cassette coverage
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["standby", "play", "rec", "flip", "rew", "stopping", "done", "error"],
+)
+@pytest.mark.parametrize(
+    ("width", "height"),
+    [(CASSETTE_MIN_W, CASSETTE_MIN_H), (CASSETTE_FULL_W, CASSETTE_FULL_H)],
+    ids=["min-140x40", "full-160x45"],
+)
+def test_render_cassette_all_modes_viewports_and_cjk_safety(
+    mode: TransportMode,
+    width: int,
+    height: int,
+) -> None:
+    state = _sample_cassette_state(mode=mode)
+
+    canvas = render_cassette(state, width=width, height=height)
+    assert canvas.width == width
+    assert canvas.height == height
+    _assert_cjk_pairs_intact(canvas)
+
+    text = canvas.text()
+    lines = text.splitlines()
+    assert len(lines) == height
+    for line in lines:
+        assert cv.cell_w(line) <= width
+
+    for forbidden in _FORBIDDEN_EMOJI_ICONS:
+        assert forbidden not in text
+
+    assert "PLAY" in text
+    assert "HOLD" in text
+    assert "REC" in text
+    assert "REW" in text
+    assert "EJECT" in text
+    assert "한국어" in text
+
+
+def test_render_cassette_reel_styles_and_inline_vs_wireframe_slots() -> None:
+    braille_state = _sample_cassette_state(reel="braille", inline_images=True, can_render_png=True)
+    braille_cv = render_cassette(braille_state, width=CASSETTE_FULL_W, height=CASSETTE_FULL_H)
+    braille_text = braille_cv.text()
+    assert any(0x2800 <= ord(ch) <= 0x28FF for ch in braille_text)
+    assert any(slot.kind == "page" for slot in braille_cv.slots)
+
+    blocks_state = _sample_cassette_state(reel="blocks", inline_images=False, can_render_png=True)
+    blocks_cv = render_cassette(blocks_state, width=CASSETTE_FULL_W, height=CASSETTE_FULL_H)
+    blocks_text = blocks_cv.text()
+    assert not any(0x2800 <= ord(ch) <= 0x28FF for ch in blocks_text)
+    assert blocks_cv.slots == []
+    assert any(ch in blocks_text for ch in ("▀", "▄", "▘", "▝", "▖", "▗", "█"))
+
+
+@pytest.mark.parametrize(
+    ("elapsed_s", "expected_header", "expected_lcd_tag"),
+    [
+        (9 * 3600 + 23 * 60 + 45, "T+ 09:23:45", "overnight"),
+        (125 * 3600 + 17 * 60 + 8, "T+ 125:17", "100h+"),
+    ],
+    ids=["overnight-9h", "multi-day-125h"],
+)
+@pytest.mark.parametrize(
+    ("width", "height"),
+    [(CASSETTE_MIN_W, CASSETTE_MIN_H), (CASSETTE_FULL_W, CASSETTE_FULL_H)],
+)
+def test_render_cassette_overnight_and_100h_clocks_never_overflow(
+    elapsed_s: float,
+    expected_header: str,
+    expected_lcd_tag: str,
+    width: int,
+    height: int,
+) -> None:
+    state = _sample_cassette_state(elapsed_s=elapsed_s)
+    canvas = render_cassette(state, width=width, height=height)
+    assert canvas.width == width
+    assert canvas.height == height
+    _assert_cjk_pairs_intact(canvas)
+    text = canvas.text()
+    lines = text.splitlines()
+    for line in lines:
+        assert cv.cell_w(line) <= width
+    assert expected_header in lines[0]
+    assert expected_lcd_tag in text
+
+
+def _canvas_region_text(canvas: cv.DeckCanvas, rect: tuple[int, int, int, int]) -> str:
+    rx, ry, rw, rh = rect
+    return "\n".join(
+        "".join(canvas.ch[row * canvas.width + col] for col in range(rx, rx + rw))
+        for row in range(ry, ry + rh)
+    )
+
+
+@pytest.mark.parametrize("reel", ["braille", "blocks"])
+def test_render_cassette_flip_regimes_keep_clean_labels_and_gold_spine(reel: ReelStyle) -> None:
+    layout = build_cassette_layout(CASSETTE_FULL_W, CASSETTE_FULL_H)
+    base = _sample_cassette_state(mode="flip", reel=reel)
+
+    # Full shell regime (squash >= 0.85): crisp full headers and FFT title
+    full_cv = render_cassette(
+        dataclasses.replace(base, flip_progress=0.05), width=CASSETTE_FULL_W, height=CASSETTE_FULL_H
+    )
+    _assert_cjk_pairs_intact(full_cv)
+    full_deck = _canvas_region_text(full_cv, layout.deck)
+    assert "CHAOS ▸ TO ▸ MODEL" in full_deck
+    assert "22-BAND LIVE FFT" in full_deck
+
+    # Wide squashed shell regime (0.22 <= squash < 0.85, sw >= 24): clean badge, zero mangled text
+    mid_cv = render_cassette(
+        dataclasses.replace(base, flip_progress=0.32), width=CASSETTE_FULL_W, height=CASSETTE_FULL_H
+    )
+    _assert_cjk_pairs_intact(mid_cv)
+    mid_deck = _canvas_region_text(mid_cv, layout.deck)
+    assert "SIDE A ▸ SIDE B" in mid_deck
+    for mangled in ("HOS▸", "OEL·", "2-AD", "LIEFT", "CHAOS", "22-BAND LIVE FFT"):
+        assert mangled not in mid_deck
+    sx, sy, sw, _ = layout.shell
+    top_bar = "".join(mid_cv.ch[(sy + 1) * mid_cv.width + c] for c in range(sx, sx + sw))
+    assert not any(ch.isalnum() for ch in top_bar)
+
+    # Narrow squashed shell regime (0.22 <= squash < 0.85, sw < 24): crisp FLIP badge
+    narrow_cv = render_cassette(
+        dataclasses.replace(base, flip_progress=0.40), width=CASSETTE_FULL_W, height=CASSETTE_FULL_H
+    )
+    _assert_cjk_pairs_intact(narrow_cv)
+    narrow_deck = _canvas_region_text(narrow_cv, layout.deck)
+    assert "FLIP" in narrow_deck
+    assert "SIDE A ▸ SIDE B" not in narrow_deck
+
+    # Edge-on gold spine regime (squash < 0.22): gleaming gold vertical bevel centered in deck
+    edge_cv = render_cassette(
+        dataclasses.replace(base, flip_progress=0.48), width=CASSETTE_FULL_W, height=CASSETTE_FULL_H
+    )
+    _assert_cjk_pairs_intact(edge_cv)
+    dx, dy, dw, dh = layout.deck
+    edge_deck = _canvas_region_text(edge_cv, layout.deck)
+    assert "◈" in edge_deck
+    assert "CHAOS" not in edge_deck
+    gold_cells = sum(
+        1
+        for row in range(dy + 1, dy + dh - 1)
+        for col in range(dx + 1, dx + dw - 1)
+        if edge_cv.fg[row * edge_cv.width + col] == pal.GOLD
+        or edge_cv.bg[row * edge_cv.width + col] == pal.GOLD
+    )
+    assert gold_cells >= 20
+
+
+def _classify_braille_reel_cell(ch: str, fg: int) -> str | None:
+    code = ord(ch)
+    if not (0x2800 <= code <= 0x28FF):
+        return None
+    dots = (code - 0x2800).bit_count()
+    r, g, b = (fg >> 16) & 0xFF, (fg >> 8) & 0xFF, fg & 0xFF
+    if fg == pal.BORDER:
+        return "rim"
+    if r > b + 50 and g > b + 20 and dots >= 6:
+        return "full_pack" if code == 0x28FF else "dense_pack"
+    if r >= 0xD8 and g >= 0xE0 and b >= 0xEE:
+        return "spoke" if fg == pal.WHITE else "collar"
+    return None
+
+
+def test_render_cassette_braille_reels_high_contrast_hub_spokes_and_pack() -> None:
+    layout = build_cassette_layout(CASSETTE_FULL_W, CASSETTE_FULL_H)
+    base = dataclasses.replace(_sample_cassette_state(reel="braille", elapsed_s=18.4), wind_frac=0.26)
+    cv_a = render_cassette(base, width=CASSETTE_FULL_W, height=CASSETTE_FULL_H)
+    cv_b = render_cassette(
+        dataclasses.replace(base, now=base.now + 0.8), width=CASSETTE_FULL_W, height=CASSETTE_FULL_H
+    )
+
+    sx, sy, sw, _ = layout.shell
+    win_x, win_y, win_w, reel_h = sx + 2, sy + 5, sw - 4, layout.reel_l[3]
+    fft_x, _, fft_w, _ = layout.fft_win
+
+    counts = {"rim": 0, "dense_pack": 0, "full_pack": 0, "collar": 0, "spoke": 0}
+    hub_a: list[str] = []
+    hub_b: list[str] = []
+
+    for row in range(win_y, win_y + reel_h):
+        for col in range(win_x, win_x + win_w):
+            if fft_x <= col < fft_x + fft_w:
+                continue
+            idx = row * cv_a.width + col
+            kind = _classify_braille_reel_cell(cv_a.ch[idx], cv_a.fg[idx])
+            if kind is None:
+                continue
+            counts[kind] += 1
+            if kind in ("collar", "spoke"):
+                hub_a.append(cv_a.ch[idx])
+                hub_b.append(cv_b.ch[idx])
+
+    assert counts["dense_pack"] + counts["full_pack"] >= 40
+    assert counts["full_pack"] >= 12
+    assert counts["collar"] >= 12
+    assert counts["spoke"] >= 6
+    assert counts["rim"] >= 20
+    assert hub_a != hub_b
+
+    # Both center spindle holes remain clean dark CAS_VOID cells
+    for reel_cx_px in (22.0, 118.0):
+        sc = win_x + round(reel_cx_px / 2.0 - 0.5)
+        sr = win_y + round(18.5 / 4.0 - 0.5)
+        spindle_idx = sr * cv_a.width + sc
+        assert cv_a.ch[spindle_idx] == " "
+        assert cv_a.bg[spindle_idx] == pal.CAS_VOID
+
+
+@pytest.mark.parametrize(
+    ("width", "height"),
+    [(CASSETTE_MIN_W, CASSETTE_MIN_H), (CASSETTE_FULL_W, CASSETTE_FULL_H)],
+    ids=["min-140x40", "full-160x45"],
+)
+@pytest.mark.parametrize("stage_idx", [3, 13, 16])
+def test_render_cassette_tuner_preserves_fm_scale_and_animates_carrier_wave(
+    width: int,
+    height: int,
+    stage_idx: int,
+) -> None:
+    layout = build_cassette_layout(width, height)
+    tx, ty, tw, th = layout.tuner
+    base = dataclasses.replace(
+        _sample_cassette_state(mode="play", elapsed_s=18.4),
+        active_stage_idx=stage_idx,
+        side="B" if stage_idx >= 13 else "A",
+    )
+    cv_a = render_cassette(base, width=width, height=height)
+    cv_b = render_cassette(dataclasses.replace(base, now=base.now + 0.7), width=width, height=height)
+
+    # Row ty + 1 keeps the full 88..108 FM frequency scale 100% intact with no needle overwrite
+    scale_row = "".join(cv_a.ch[(ty + 1) * width + c] for c in range(tx + 1, tx + tw - 1))
+    assert "┬" not in scale_row
+    for mhz in ("88", "90", "92", "94", "96", "98", "100", "102", "104", "106", "108"):
+        assert mhz in scale_row
+
+    # Red needle lives on the tick-ruler row (ty + 2)
+    ruler_needles = [
+        col
+        for col in range(tx + 3, tx + 3 + 74)
+        if cv_a.fg[(ty + 2) * width + col] == pal.CORAL and cv_a.ch[(ty + 2) * width + col] in ("▏", "┃", "▕")
+    ]
+    assert len(ruler_needles) == 1
+    needle_col = ruler_needles[0]
+    if th >= 7:
+        marker_row_idx = (ty + 3) * width
+        assert any(
+            cv_a.ch[marker_row_idx + col] == "▲" and cv_a.fg[marker_row_idx + col] == pal.CORAL
+            for col in range(tx + 3, tx + 3 + 74)
+        )
+
+    # Bottom carrier wave row shows lively multi-height waveform peaking near the active station
+    wave_y = ty + 5 if th >= 7 else ty + 4
+    wave_blocks = "▁▂▃▄▅▆▇"
+    wave_cols = range(tx + 3, tx + 3 + 74)
+    wave_a = [cv_a.ch[wave_y * width + col] for col in wave_cols]
+    wave_b = [cv_b.ch[wave_y * width + col] for col in wave_cols]
+    assert all(ch in wave_blocks for ch in wave_a)
+    assert len(set(wave_a)) >= 4
+    assert wave_a != wave_b
+
+    heights = [wave_blocks.index(ch) for ch in wave_a]
+    needle_off = needle_col - (tx + 3)
+    near_peak = max(heights[max(0, needle_off - 3) : min(len(heights), needle_off + 4)])
+    far_vals = [h for i, h in enumerate(heights) if abs(i - needle_off) >= 18]
+    assert near_peak > sum(far_vals) / len(far_vals) + 2.0
+    peak_fg = cv_a.fg[wave_y * width + needle_col]
+    assert ((peak_fg >> 16) & 0xFF) >= 0xB0
+
+
+@pytest.mark.parametrize(
+    ("width", "height"),
+    [(CASSETTE_MIN_W, CASSETTE_MIN_H), (CASSETTE_FULL_W, CASSETTE_FULL_H)],
+    ids=["min-140x40", "full-160x45"],
+)
+def test_cassette_to_show_plan_docks_reels_on_crown_row_without_row3_collision(
+    width: int,
+    height: int,
+) -> None:
+    old_c = render_cassette(_sample_cassette_state(mode="done"), width=width, height=height)
+    new_c = render_show(_sample_snapshot(), at=None, options=RenderOptions(width=width, height=height))
+    plan = cassette_to_show_plan(width, height)
+
+    # Find exact `(◎)` coordinates rendered by show_scene.py in the crown
+    show_reel_cells = [
+        (col, row) for row in range(6) for col in range(width) if new_c.ch[row * width + col] == "◎"
+    ]
+    assert len(show_reel_cells) == 2
+    assert {row for _, row in show_reel_cells} == {2}
+    left_x, right_x = show_reel_cells[0][0] - 1, show_reel_cells[1][0] - 1
+
+    organ_by_name = {organ.name: organ for organ in plan.organs}
+    assert organ_by_name["reel_l_to_crown"].dst_rect == (left_x, 2, 3, 1)
+    assert organ_by_name["reel_r_to_crown"].dst_rect == (right_x, 2, 3, 1)
+
+    for progress in (0.35, 0.55, 0.72, 1.0):
+        mid = run_transition(old_c, new_c, progress, plan)
+        row3_crown = "".join(
+            mid.ch[3 * width + c] for c in range(max(0, left_x - 4), min(width, right_x + 4))
+        )
+        assert "◎" not in row3_crown
+
+    mid35 = run_transition(old_c, new_c, 0.35, plan)
+    row2_crown = "".join(mid35.ch[2 * width + c] for c in range(left_x, right_x + 3))
+    assert row2_crown.count("(◎)") == 2
+
+
+# ---------------------------------------------------------------------------
+# 2. Transitions: opening_to_cassette_plan & cassette_to_show_plan
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("width", "height"),
+    [(CASSETTE_MIN_W, CASSETTE_MIN_H), (CASSETTE_FULL_W, CASSETTE_FULL_H)],
+    ids=["min-140x40", "full-160x45"],
+)
+def test_opening_to_cassette_plan_endpoints_bounds_and_immutability(width: int, height: int) -> None:
+    opening_sc = opening_scene.scene(opening_scene.Layout.FULL, seed=42, caption="c2m make")
+    bx = (width - opening_sc.width) // 2
+    by = (height - opening_sc.height) // 2
+    old_c = cv.DeckCanvas(width, height, fill_bg=pal.BG)
+    cv.paint_opening_frame(old_c, opening_scene.frame(opening_sc, None), x=bx, y=by)
+    new_c = render_cassette(_sample_cassette_state(), width=width, height=height)
+
+    old_snap = (list(old_c.ch), list(old_c.fg), list(old_c.bg), list(old_c.bold))
+    new_snap = (list(new_c.ch), list(new_c.fg), list(new_c.bg), list(new_c.bold))
+
+    plan = opening_to_cassette_plan(width, height, banner_rect=(bx, by, opening_sc.width, opening_sc.height))
+
+    at_start = run_transition(old_c, new_c, 0.0, plan)
+    assert at_start.ch == old_c.ch
+    assert at_start.fg == old_c.fg
+    assert at_start.bg == old_c.bg
+    assert run_transition(old_c, new_c, -0.5, plan).ch == old_c.ch
+    assert run_transition(old_c, new_c, float("nan"), plan).ch == old_c.ch
+
+    at_end = run_transition(old_c, new_c, 1.0, plan)
+    assert at_end.ch == new_c.ch
+    assert at_end.fg == new_c.fg
+    assert at_end.bg == new_c.bg
+    assert run_transition(old_c, new_c, 1.5, plan).ch == new_c.ch
+
+    for progress in (0.12, 0.35, 0.58, 0.82):
+        mid = run_transition(old_c, new_c, progress, plan)
+        assert mid.width == width
+        assert mid.height == height
+        _assert_cjk_pairs_intact(mid)
+        for line in mid.text().splitlines():
+            assert cv.cell_w(line) <= width
+
+    assert (list(old_c.ch), list(old_c.fg), list(old_c.bg), list(old_c.bold)) == old_snap
+    assert (list(new_c.ch), list(new_c.fg), list(new_c.bg), list(new_c.bold)) == new_snap
+
+
+@pytest.mark.parametrize(
+    ("width", "height"),
+    [(CASSETTE_MIN_W, CASSETTE_MIN_H), (CASSETTE_FULL_W, CASSETTE_FULL_H)],
+    ids=["min-140x40", "full-160x45"],
+)
+def test_cassette_to_show_plan_endpoints_bounds_and_immutability(width: int, height: int) -> None:
+    old_c = render_cassette(_sample_cassette_state(mode="done"), width=width, height=height)
+    new_c = render_show(_sample_snapshot(), at=None, options=RenderOptions(width=width, height=height))
+    assert new_c.width == width
+    assert new_c.height == height
+
+    old_snap = (list(old_c.ch), list(old_c.fg), list(old_c.bg), list(old_c.bold))
+    new_snap = (list(new_c.ch), list(new_c.fg), list(new_c.bg), list(new_c.bold))
+
+    plan = cassette_to_show_plan(width, height)
+
+    at_start = run_transition(old_c, new_c, 0.0, plan)
+    assert at_start.ch == old_c.ch
+    assert at_start.fg == old_c.fg
+    assert at_start.bg == old_c.bg
+
+    at_end = run_transition(old_c, new_c, 1.0, plan)
+    assert at_end.ch == new_c.ch
+    assert at_end.fg == new_c.fg
+    assert at_end.bg == new_c.bg
+
+    for progress in (0.15, 0.42, 0.68, 0.90):
+        mid = run_transition(old_c, new_c, progress, plan)
+        assert mid.width == width
+        assert mid.height == height
+        _assert_cjk_pairs_intact(mid)
+        for line in mid.text().splitlines():
+            assert cv.cell_w(line) <= width
+
+    assert (list(old_c.ch), list(old_c.fg), list(old_c.bg), list(old_c.bold)) == old_snap
+    assert (list(new_c.ch), list(new_c.fg), list(new_c.bg), list(new_c.bold)) == new_snap
+
+
+# ---------------------------------------------------------------------------
+# 3. CassetteTracker behavior
+# ---------------------------------------------------------------------------
+
+
+def test_cassette_tracker_events_side_flip_ticker_bound_and_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    clock = [100.0]
+    monkeypatch.setattr("chaos_to_model.cli.deck.telemetry.time.monotonic", lambda: clock[0])
+
+    pdf_a = tmp_path / "한국어_문서.pdf"
+    pdf_a.write_bytes(b"%PDF-1.4")
+    img_b = tmp_path / "plate.png"
+    img_b.write_bytes(b"\x89PNG\r\n\x1a\n")
+    missing_ws = tmp_path / "not-created-yet"
+
+    tracker = CassetteTracker(
+        command="c2m make --profile research",
+        profile="research",
+        workspace_root=missing_ws,
+        input_paths=(pdf_a, img_b),
+    )
+    assert isinstance(tracker, StageEventSink)
+    assert tracker.poll_once() is False
+
+    standby = tracker.snapshot()
+    assert standby.mode == "standby"
+    assert [doc.name for doc in standby.docs] == ["한국어_문서.pdf", "plate.png"]
+
+    # Side A progress + structured events
+    tracker("parse", 0, 4)
+    tracker.on_stage_event(StageEvent(kind="stage_start", stage="parse", done=0, total=4))
+    tracker.on_stage_event(
+        StageEvent(kind="unit_done", stage="parse", done=1, total=4, unit_key=_DOC_SHA, label="pdf")
+    )
+    tracker.on_stage_event(
+        StageEvent(
+            kind="unit_failed",
+            stage="parse",
+            done=2,
+            total=4,
+            failed=1,
+            unit_key="deadbeef",
+            detail="timeout",
+        )
+    )
+    state_a = tracker.snapshot()
+    assert state_a.mode == "play"
+    assert state_a.side == "A"
+    assert state_a.active_stage_name == "parse"
+    assert state_a.active_done == 2
+    assert state_a.active_total == 4
+
+    tracker.on_stage_event(StageEvent(kind="stage_done", stage="parse", done=4, total=4, duration_s=1.2))
+
+    # Transition to Side B triggers flip animation
+    clock[0] += 0.1
+    tracker.on_stage_event(StageEvent(kind="stage_start", stage="synthesize", done=0, total=10))
+    clock[0] += FLIP_DURATION * 0.25
+    flipping = tracker.snapshot()
+    assert flipping.mode == "flip"
+    assert 0.0 < flipping.flip_progress < 1.0
+    assert any(entry.badge == "FLIP" for entry in flipping.ticker)
+
+    clock[0] += FLIP_DURATION
+    recording = tracker.snapshot()
+    assert recording.mode == "rec"
+    assert recording.side == "B"
+
+    # Ticker remains strictly bounded to MAX_TICKER_ENTRIES
+    for i in range(MAX_TICKER_ENTRIES + 35):
+        tracker.on_stage_event(
+            StageEvent(kind="unit_done", stage="synthesize", done=i + 1, total=120, unit_key=f"u{i}")
+        )
+    bounded = tracker.snapshot()
+    assert len(bounded.ticker) == MAX_TICKER_ENTRIES
+    assert f"u{MAX_TICKER_ENTRIES + 34}" in bounded.ticker[-1].message
+
+    # on_interrupt claims notice rendering and enters stopping mode
+    assert tracker.on_interrupt() is True
+    stopping = tracker.snapshot()
+    assert stopping.mode == "stopping"
+    assert any(entry.badge == "INT" for entry in stopping.ticker)
+
+
+def test_cassette_tracker_polls_seeded_workspace(tmp_path: Path) -> None:
+    root = tmp_path / "ws"
+    _seed_workspace(root)
+
+    tracker = CassetteTracker(command="c2m run", profile="research", workspace_root=root)
+    assert tracker.poll_once() is True
+
+    snap = tracker.snapshot()
+    assert snap.levels.pages == 1
+    assert snap.levels.elements == 2
+    assert snap.levels.pairs == 1
+    assert snap.levels.accepted == 1
+    assert snap.can_show_rows is True
+    assert any("한국어_가이드.pdf" in doc.name for doc in snap.docs)
+    assert snap.live_page is not None
+    assert snap.live_page.page_no == 3
+
+
+# ---------------------------------------------------------------------------
+# 4. Env matrix: deck_mode, reel_style, can_cassette_deck, can_live_deck
+# ---------------------------------------------------------------------------
+
+
+def test_deck_mode_reel_style_and_can_cassette_deck_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.delenv("COLUMNS", raising=False)
+    monkeypatch.delenv("LINES", raising=False)
+
+    assert deck_mode({}) == "auto"
+    assert deck_mode({"C2M_DECK": "cassette"}) == "cassette"
+    assert deck_mode({"C2M_DECK": "compact"}) == "compact"
+    assert deck_mode({"C2M_DECK": "live"}) == "live"
+    assert deck_mode({"C2M_DECK": "static"}) == "static"
+    assert deck_mode({"C2M_DECK": "plain"}) == "plain"
+    assert deck_mode({"C2M_DECK": "off"}) == "off"
+    assert deck_mode({"C2M_DECK": "unknown-value"}) == "auto"
+
+    assert reel_style({}) == "braille"
+    assert reel_style({"C2M_DECK_REELS": "braille"}) == "braille"
+    assert reel_style({"C2M_DECK_REELS": "blocks"}) == "blocks"
+    assert reel_style({"C2M_DECK_REELS": "quadrants"}) == "blocks"
+    assert reel_style({"C2M_DECK_REELS": "other"}) == "braille"
+
+    def make_console(
+        width: int, height: int, *, tty: bool = True, dumb: bool = False, encoding: str = "utf-8"
+    ) -> Console:
+        buf = io.TextIOWrapper(io.BytesIO(), encoding=encoding)
+        console = Console(
+            file=buf,
+            width=width,
+            height=height,
+            force_terminal=tty,
+            color_system=None if dumb else "truecolor",
+        )
+        if dumb:
+            monkeypatch.setattr(console, "_environ", {"TERM": "dumb"})
+        return console
+
+    full_tty = make_console(160, 45)
+    min_tty = make_console(140, 40)
+    narrow_tty = make_console(139, 45)
+    short_tty = make_console(160, 39)
+    pipe_console = make_console(160, 45, tty=False)
+    dumb_console = make_console(160, 45, dumb=True)
+    ascii_console = make_console(160, 45, encoding="ascii")
+
+    assert can_cassette_deck(full_tty, env={}) is True
+    assert can_cassette_deck(min_tty, env={}) is True
+    assert can_cassette_deck(full_tty, env={"C2M_DECK": "cassette"}) is True
+    assert can_cassette_deck(full_tty, env={"C2M_DECK": "live"}) is True
+
+    for disabled in ("off", "plain", "static", "compact"):
+        assert can_cassette_deck(full_tty, env={"C2M_DECK": disabled}) is False
+
+    assert can_cassette_deck(full_tty, env={"CI": "1"}) is False
+    assert can_cassette_deck(full_tty, env={"CI": "1", "C2M_DECK": "cassette"}) is True
+    assert can_cassette_deck(full_tty, env={"CI": "1", "C2M_DECK": "live"}) is True
+    assert can_cassette_deck(narrow_tty, env={}) is False
+    assert can_cassette_deck(short_tty, env={}) is False
+    assert can_cassette_deck(pipe_console, env={"C2M_DECK": "cassette"}) is False
+    assert can_cassette_deck(dumb_console, env={"C2M_DECK": "cassette"}) is False
+    assert can_cassette_deck(ascii_console, env={"C2M_DECK": "cassette"}) is False
+
+    # Compact fallback still permits live_progress
+    assert can_live_deck(full_tty, env={"C2M_DECK": "compact"}) is True
+    assert can_live_deck(full_tty, env={"CI": "1", "C2M_DECK": "compact"}) is True
+
+
+# ---------------------------------------------------------------------------
+# 5. Real PTY end-to-end cassette_progress tests
+# ---------------------------------------------------------------------------
+
+
+def _speed_up_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(deck_session, "ACT1_DURATION", 0.05)
+    monkeypatch.setattr(deck_session, "ACT2_DURATION", 0.05)
+    monkeypatch.setattr(deck_session, "SETTLE_HOLD_DURATION", 0.02)
+    monkeypatch.setattr(deck_terminal, "CASSETTE_TO_SHOW_DURATION", 0.05)
+
+
+def test_cassette_progress_pty_lifecycle_preserves_stdin_termios_and_restores_tty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    _speed_up_session(monkeypatch)
+    termios_snapshots: list[list[object]] = []
+
+    def action(console: Console, _master: int, slave: int) -> None:
+        before = termios.tcgetattr(slave)
+        termios_snapshots.append(before)
+        with cassette_progress(console, command="c2m make --profile research", env={}) as tracker:
+            during = termios.tcgetattr(slave)
+            termios_snapshots.append(during)
+            tracker.on_stage_event(StageEvent(kind="stage_start", stage="parse", done=0, total=4))
+            tracker("parse", 2, 4)
+            time.sleep(0.12)
+            tracker.on_stage_event(StageEvent(kind="stage_done", stage="parse", done=4, total=4))
+
+    raw = _run_in_pty(160, 45, action)
+    assert len(termios_snapshots) == 2
+    assert termios_snapshots[0] == termios_snapshots[1]
+
+    assert raw.startswith(tty_io.ALT_ENTER + tty_io.HIDE_CURSOR)
+    assert raw.endswith(tty_io.ALT_EXIT + tty_io.RESTORE_TTY)
+    assert raw.count(tty_io.ALT_ENTER) == 1
+    assert raw.count(tty_io.ALT_EXIT) == 1
+
+    plain = _ANSI_ALL.sub("", raw)
+    assert "CHAOS" in plain or "SIGNAL DECK" in plain
+    assert "J-CARD" in plain
+    assert "LOCKED" in plain
+
+
+def test_cassette_progress_pty_exception_and_interrupt_skip_post_show_and_restore_tty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    _speed_up_session(monkeypatch)
+    post_show_calls = 0
+
+    def post_show() -> SessionBrowseRequest | None:
+        nonlocal post_show_calls
+        post_show_calls += 1
+        return None
+
+    def run_interrupt(console: Console) -> None:
+        with cassette_progress(console, command="c2m run", post_show=post_show, skip_opening=True, env={}):
+            time.sleep(0.08)
+            raise KeyboardInterrupt
+
+    def action_interrupt(console: Console, _master: int, _slave: int) -> None:
+        with pytest.raises(KeyboardInterrupt):
+            run_interrupt(console)
+
+    raw_int = _run_in_pty(160, 45, action_interrupt)
+    assert post_show_calls == 0
+    assert tty_io.ALT_ENTER in raw_int
+    assert raw_int.endswith(tty_io.ALT_EXIT + tty_io.RESTORE_TTY)
+
+    def action_soft_interrupt(console: Console, _master: int, _slave: int) -> None:
+        with cassette_progress(
+            console, command="c2m run", post_show=post_show, skip_opening=True, env={}
+        ) as tracker:
+            assert tracker.on_interrupt() is True
+            time.sleep(0.08)
+
+    raw_soft = _run_in_pty(160, 45, action_soft_interrupt)
+    assert post_show_calls == 0
+    assert raw_soft.endswith(tty_io.ALT_EXIT + tty_io.RESTORE_TTY)
+
+
+def test_cassette_progress_pty_resize_shrink_falls_back_to_compact_and_resumes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    _speed_up_session(monkeypatch)
+
+    def action(console: Console, _master: int, slave: int) -> None:
+        with cassette_progress(console, command="c2m run", skip_opening=True, env={}) as tracker:
+            tracker("parse", 1, 8)
+            time.sleep(0.10)
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 118, 0, 0))
+            tracker("parse", 3, 8)
+            time.sleep(0.14)
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 45, 160, 0, 0))
+            tracker("parse", 6, 8)
+            time.sleep(0.14)
+
+    raw = _run_in_pty(160, 45, action)
+    assert tty_io.ALT_ENTER in raw
+    assert tty_io.CLEAR_SCREEN in raw
+    assert raw.endswith(tty_io.ALT_EXIT + tty_io.RESTORE_TTY)
+    plain = _ANSI_ALL.sub("", raw)
+    assert "ACTIVE STAGE" in plain
+    assert "J-CARD" in plain
+
+
+def test_cassette_progress_pty_act4_post_show_handoff_in_same_alt_screen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    _speed_up_session(monkeypatch)
+    snap1 = _sample_snapshot(row_id="1111222233334444", page_no=3)
+    snap2 = _sample_snapshot(row_id="5555666677778888", page_no=9)
+    by_id = {snap1.row_full: snap1, snap2.row_full: snap2}
+    post_show_called = 0
+
+    def build_post_show() -> SessionBrowseRequest:
+        nonlocal post_show_called
+        post_show_called += 1
+        return SessionBrowseRequest(
+            load_ids=lambda _table: (snap1.row_full, snap2.row_full),
+            load_snapshot=by_id.__getitem__,
+            render_page=None,
+            render_crop=None,
+            initial_id=snap1.row_full,
+            inline_images=False,
+        )
+
+    def action(console: Console, _master: int, _slave: int) -> None:
+        monkeypatch.setattr("chaos_to_model.cli.deck.terminal._keys_fd", console.file.fileno)
+        monkeypatch.setattr(os, "tcgetpgrp", _same_pgrp)
+        with cassette_progress(
+            console,
+            command="c2m make --profile research",
+            post_show=build_post_show,
+            skip_opening=True,
+            env={},
+        ) as tracker:
+            tracker("parse", 4, 4)
+            time.sleep(0.08)
+
+    raw = _run_in_pty(160, 45, action, feed=b"q", feed_delay=0.22)
+    assert post_show_called == 1
+    assert raw.count(tty_io.ALT_ENTER) == 1
+    assert raw.count(tty_io.ALT_EXIT) == 1
+    assert raw.endswith(tty_io.ALT_EXIT + tty_io.RESTORE_TTY)
+
+    plain = _ANSI_ALL.sub("", raw)
+    assert "1111222233334444" in plain
+    assert "LINEAGE" in plain
+    assert "SIGNAL DECK" in plain
+
+
+def test_render_progress_routes_between_cassette_and_compact_in_pty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.delenv("CI", raising=False)
+    _speed_up_session(monkeypatch)
+
+    monkeypatch.setenv("C2M_DECK", "auto")
+    monkeypatch.setenv("C2M_OPENING", "off")
+    yielded_types: list[type[object]] = []
+
+    def run_cassette(console: Console, _master: int, _slave: int) -> None:
+        monkeypatch.setattr(render, "err", console)
+        with render.progress(command="c2m run") as on_progress:
+            yielded_types.append(type(on_progress))
+            on_progress("parse", 1, 4)
+            time.sleep(0.08)
+
+    raw_cas = _run_in_pty(160, 45, run_cassette)
+    assert yielded_types == [CassetteTracker]
+    assert tty_io.ALT_ENTER in raw_cas
+    assert tty_io.ALT_EXIT in raw_cas
+
+    monkeypatch.setenv("C2M_DECK", "compact")
+
+    def run_compact(console: Console, _master: int, _slave: int) -> None:
+        monkeypatch.setattr(render, "err", console)
+        with render.progress(command="c2m run") as on_progress:
+            on_progress("parse", 1, 4)
+            time.sleep(0.10)
+
+    raw_compact = _run_in_pty(160, 45, run_compact)
+    assert tty_io.ALT_ENTER not in raw_compact
+    assert "SIGNAL DECK" in _ANSI_ALL.sub("", raw_compact)
+
+
+def test_cassette_progress_pty_blits_kitty_live_page_once_and_clears_on_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    _speed_up_session(monkeypatch)
+    png_bytes = png_of(
+        PageImage(
+            width=8, height=8, rgb=bytes([60, 140, 220] * 64), page_width=8.0, page_height=8.0, dpi=72.0
+        )
+    )
+    sample_state = _sample_cassette_state(inline_images=True, can_render_png=True)
+
+    def fake_snapshot(*, inline_images: bool = False, reel_style: ReelStyle = "braille") -> CassetteState:
+        _ = (inline_images, reel_style)
+        return sample_state
+
+    def fake_live_page_png(_width_px: int | None = None, _height_px: int | None = None) -> bytes:
+        return png_bytes
+
+    def action(console: Console, _master: int, _slave: int) -> None:
+        with cassette_progress(
+            console,
+            command="c2m run",
+            skip_opening=True,
+            env={"KITTY_WINDOW_ID": "1"},
+        ) as tracker:
+            monkeypatch.setattr(tracker, "snapshot", fake_snapshot)
+            monkeypatch.setattr(tracker, "live_page_png", fake_live_page_png)
+            time.sleep(0.20)
+
+    raw = _run_in_pty(160, 45, action)
+    assert raw.count("\x1b_Ga=T,f=100,i=1,") == 1
+    assert "\x1b_Ga=d,d=A,q=2\x1b\\" in raw
+    assert raw.endswith(tty_io.ALT_EXIT + tty_io.RESTORE_TTY)
+
+
+# ---------------------------------------------------------------------------
+# 6. CLI `c2m make --show / --no-show` wiring
+# ---------------------------------------------------------------------------
+
+
+def test_cli_make_help_and_show_flags(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    help_res = _CLI.invoke(app, ["make", "--help"])
+    assert help_res.exit_code == 0
+    assert "--show" in help_res.output
+    assert "--no-show" in help_res.output
+
+    root = tmp_path / "ws"
+    Workspace.init(root)
+
+    seen_post_show: list[object] = []
+    real_progress = render.progress
+
+    def spy_progress(**kwargs: Any) -> Any:
+        seen_post_show.append(kwargs.get("post_show"))
+        return real_progress(**kwargs)
+
+    stub_report = MakeReport(
+        root=root,
+        profile="quick",
+        created=False,
+        steps=(),
+        status=Status(
+            documents=0,
+            accepted=0,
+            quarantined={},
+            assets={},
+            opted_out_assets=0,
+            needs_review=0,
+            stages=(),
+            outstanding={},
+            failures={},
+            throughput=(),
+        ),
+    )
+
+    def fake_make(*_args: object, **_kwargs: object) -> MakeReport:
+        return stub_report
+
+    monkeypatch.setattr(render, "progress", spy_progress)
+    monkeypatch.setattr("chaos_to_model.make.make", fake_make)
+
+    res_no_show = _CLI.invoke(app, ["-w", str(root), "make", "--no-show"])
+    assert res_no_show.exit_code == 0, res_no_show.output
+    assert seen_post_show[-1] is None
+
+    res_default = _CLI.invoke(app, ["-w", str(root), "make"])
+    assert res_default.exit_code == 0, res_default.output
+    assert callable(seen_post_show[-1])
+
+    res_show = _CLI.invoke(app, ["-w", str(root), "make", "--show"])
+    assert res_show.exit_code == 0, res_show.output
+    assert callable(seen_post_show[-1])
+
+
+# ---------------------------------------------------------------------------
+# 7. Adversarial hardening regression suite (A1-A10, B1-B7)
+# ---------------------------------------------------------------------------
+
+_ABS_CURSOR_RE = re.compile(r"\x1b\[(\d+);(\d+)H")
+
+
+def _assert_all_rows_exact_cell_width(canvas: cv.DeckCanvas) -> None:
+    _assert_cjk_pairs_intact(canvas)
+    for row in range(canvas.height):
+        base = row * canvas.width
+        emitted = "".join(
+            canvas.ch[base + col] for col in range(canvas.width) if not canvas.wide_trail[base + col]
+        )
+        assert cell_len(emitted) == canvas.width, (
+            f"row={row} width={canvas.width} got cell_len={cell_len(emitted)}: {emitted!r}"
+        )
+
+
+def _assert_panel_borders_intact(canvas: cv.DeckCanvas, rect: tuple[int, int, int, int]) -> None:
+    rx, ry, rw, rh = rect
+    w = canvas.width
+    assert canvas.ch[ry * w + rx] == "╭"
+    assert canvas.ch[ry * w + rx + rw - 1] == "╮"
+    assert canvas.ch[(ry + rh - 1) * w + rx] == "╰"
+    assert canvas.ch[(ry + rh - 1) * w + rx + rw - 1] == "╯"
+    for row in range(ry + 1, ry + rh - 1):
+        assert canvas.ch[row * w + rx] == "│"
+        assert canvas.ch[row * w + rx + rw - 1] == "│"
+
+
+def _assert_abs_cursor_within_bounds(segment: str, cols: int, rows: int) -> None:
+    matches = list(_ABS_CURSOR_RE.finditer(segment))
+    assert matches, f"expected cursor writes for {cols}x{rows}, got empty segment"
+    for idx, match in enumerate(matches):
+        row = int(match.group(1))
+        col = int(match.group(2))
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(segment)
+        visible = _ANSI_ALL.sub("", segment[match.end() : end])
+        assert 1 <= row <= rows, f"row {row} > {rows} in {cols}x{rows}"
+        assert 1 <= col <= cols, f"col {col} > {cols} in {cols}x{rows}"
+        assert col - 1 + cell_len(visible) <= cols, (
+            f"write past right edge col={col} len={cell_len(visible)} > {cols} text={visible!r}"
+        )
+
+
+def _empty_make_report(root: Path, *, exit_code: int = 0) -> MakeReport:
+    return MakeReport(
+        root=root,
+        profile="quick",
+        created=False,
+        steps=(),
+        status=Status(
+            documents=0,
+            accepted=0,
+            quarantined={},
+            assets={},
+            opted_out_assets=0,
+            needs_review=0,
+            stages=(),
+            outstanding={},
+            failures={},
+            throughput=(),
+        ),
+        stopped="step failed" if exit_code != 0 else None,
+    )
+
+
+def _seed_elements_only_workspace(root: Path) -> tuple[Workspace, str, str]:
+    ws = Workspace.init(root)
+    tables = TableStore(root)
+    objects = ObjectStore(root)
+    png_bytes = png_of(
+        PageImage(
+            width=16, height=12, rgb=bytes([40, 120, 200] * 192), page_width=16.0, page_height=12.0, dpi=72.0
+        )
+    )
+    asset_sha = objects.put_bytes(png_bytes)
+    lineage = Lineage(sources=(), steps=())
+    parse_row = make_object(
+        ParseRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        doc_sha256=_DOC_SHA,
+        route="standard",
+        reader="base",
+        page_range=None,
+        status="success",
+        errors=(),
+        docling_json="{}",
+        page_summaries=(),
+        duration_s=0.1,
+    )
+    doc_row = make_object(
+        DocumentRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        doc_sha256=_DOC_SHA,
+        media_type="pdf",
+        size=2048,
+        triage=Triage(verdict="accepted", reason=None, detail=None),
+        page_count=10,
+        pdf_permissions=None,
+    )
+    file_row = make_object(
+        FileRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        path="raw/upgrade_doc.pdf",
+        size=2048,
+        mtime_ns="1",
+        doc_sha256=_DOC_SHA,
+        edition_sha256=None,
+    )
+    page_row = make_object(
+        PageRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        doc_sha256=_DOC_SHA,
+        page_no=3,
+        width_pt=500.0,
+        height_pt=700.0,
+        rotation=0,
+        features=PageFeatures(
+            char_count=120,
+            text_area_ratio=0.4,
+            image_area_ratio=0.3,
+            image_count=1,
+            replacement_char_ratio=0.0,
+            script_hist=(),
+            invisible_chars=0,
+            offpage_chars=0,
+            tiny_font_chars=0,
+        ),
+        flags=(),
+        route="standard",
+        route_reason="born-digital",
+    )
+    el_pic = make_object(
+        ElementRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        parse_id=parse_row.id,
+        doc_sha256=_DOC_SHA,
+        page_no=3,
+        seq=1,
+        self_ref="#/pictures/1",
+        parent_ref=None,
+        label="picture",
+        content_layer="body",
+        text="Figure 1. Alpine frog",
+        level=None,
+        html=None,
+        latex=None,
+        bbox=BBox(l=60.0, t=80.0, r=240.0, b=220.0),
+        bbox_precision="element",
+        char_span=None,
+        picture_ref=None,
+    )
+    el_txt = make_object(
+        ElementRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        parse_id=parse_row.id,
+        doc_sha256=_DOC_SHA,
+        page_no=3,
+        seq=2,
+        self_ref="#/texts/2",
+        parent_ref=None,
+        label="text",
+        content_layer="body",
+        text="Found above 1200 meters in mountain streams.",
+        level=None,
+        html=None,
+        latex=None,
+        bbox=BBox(l=60.0, t=260.0, r=420.0, b=310.0),
+        bbox_precision="element",
+        char_span=(0, 44),
+        picture_ref=None,
+    )
+    asset_row = make_object(
+        AssetRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        doc_sha256=_DOC_SHA,
+        parse_id=parse_row.id,
+        anchor="#/pictures/1",
+        role=AssetRole.FIGURE,
+        asset_sha256=asset_sha,
+        parent_page_sha256=None,
+        mime_type="image/png",
+        width=16,
+        height=12,
+        byte_size=len(png_bytes),
+        page_no=3,
+        raw_bbox=NormBBox(l=0.12, t=0.11, r=0.48, b=0.31),
+        crop_bbox=NormBBox(l=0.12, t=0.11, r=0.48, b=0.31),
+        page_width_pt=500.0,
+        page_height_pt=700.0,
+        render_dpi=72,
+        caption_text="Figure 1. Alpine frog",
+        citing_element_refs=("#/texts/2",),
+        structured_html=None,
+        structured_latex=None,
+        structured_table_md=None,
+        svg_source=None,
+        phash64="0" * 16,
+        entropy=4.0,
+        blur_variance=100.0,
+        aspect_ratio=1.33,
+        c2pa_mining_policy="allowed",
+        effective_rights="allowed",
+    )
+    tables.insert_if_absent("documents", [doc_row])
+    tables.insert_if_absent("files", [file_row])
+    tables.insert_if_absent("pages", [page_row])
+    tables.insert_if_absent("parses", [parse_row])
+    tables.insert_if_absent("elements", [el_pic, el_txt])
+    tables.insert_if_absent("assets", [asset_row])
+    now = utcnow()
+    tables.upsert_heads(
+        [
+            HeadRow(entity="document", key=_DOC_SHA, producer=_PRODUCER, run_id="r1", updated_at=now),
+            HeadRow(entity="pages", key=_DOC_SHA, producer=_PRODUCER, run_id="r1", updated_at=now),
+            HeadRow(entity="parse", key=_DOC_SHA, producer=_PRODUCER, run_id="r1", updated_at=now),
+            HeadRow(entity="elements", key=parse_row.id, producer=_PRODUCER, run_id="r1", updated_at=now),
+            HeadRow(entity="asset", key=_DOC_SHA, producer=_PRODUCER, run_id="r1", updated_at=now),
+        ]
+    )
+    return ws, asset_sha, el_txt.id
+
+
+def _append_qa_pair_for_page3(root: Path, asset_sha: str) -> QaPairRow:
+    tables = TableStore(root)
+    lineage = Lineage(sources=(), steps=())
+    ctx_row = make_object(
+        ContextRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        doc_sha256=_DOC_SHA,
+        profile="research",
+        policy="default",
+        composition=_PRODUCER,
+        annotations=Annotations(language=_PRODUCER, pii=_PRODUCER, quality=_PRODUCER),
+        context_no=1,
+        text="Found above 1200 meters in mountain streams.",
+        text_sha256="c" * 64,
+        chars=44,
+        language="en",
+        block_ids=(),
+        block_starts=(),
+        pages=(3,),
+        redactions=0,
+        asset_ids=(asset_sha,),
+    )
+    pair_row = make_object(
+        QaPairRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        recipe="cross_modal_bridge",
+        context_id=ctx_row.id,
+        doc_sha256=_DOC_SHA,
+        sample=0,
+        facets=(),
+        question="Where is the pictured frog found?",
+        answer="It is found above 1200 meters in mountain streams.",
+        short_answer="above 1200 meters",
+        evidence=(Evidence(quote="above 1200 meters in mountain streams", start=6, end=43),),
+        language="en",
+        generator_model="stub/gen",
+        revision="r1",
+        prompt_id="p1",
+        seed=7,
+        generation_id="g1",
+        finish_reason="stop",
+        checks=(Check(name="finished", passed=True, detail=None),),
+        accepted=True,
+    )
+    tables.insert_if_absent("contexts", [ctx_row])
+    tables.insert_if_absent("qa_pairs", [pair_row])
+    now = utcnow()
+    tables.upsert_heads(
+        [
+            HeadRow(entity="composition", key=_DOC_SHA, producer=_PRODUCER, run_id="r2", updated_at=now),
+            HeadRow(entity="language", key=_DOC_SHA, producer=_PRODUCER, run_id="r2", updated_at=now),
+            HeadRow(entity="pii", key=_DOC_SHA, producer=_PRODUCER, run_id="r2", updated_at=now),
+            HeadRow(entity="quality", key=_DOC_SHA, producer=_PRODUCER, run_id="r2", updated_at=now),
+            HeadRow(
+                entity="contexts",
+                key=f"{ctx_row.profile}:{_DOC_SHA}",
+                producer=_PRODUCER,
+                run_id="r2",
+                updated_at=now,
+            ),
+            HeadRow(
+                entity="synthesis",
+                key=f"{pair_row.recipe}:{ctx_row.id}",
+                producer=_PRODUCER,
+                run_id="r2",
+                updated_at=now,
+            ),
+        ]
+    )
+    return pair_row
+
+
+def test_a1_sigint_during_close_thread_join_still_emits_alt_exit_and_restore(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    _speed_up_session(monkeypatch)
+    real_join = threading.Thread.join
+
+    def sigint_on_render_join(self: threading.Thread, timeout: float | None = None) -> None:
+        if self.name == "c2m-cassette-render":
+            raise KeyboardInterrupt
+        real_join(self, timeout=timeout)
+
+    def raise_sigint(*_args: object, **_kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    def action_render_join(console: Console, _master: int, _slave: int) -> None:
+        session = CassetteSession(console, SessionConfig(command="c2m run", skip_opening=True, env={}))
+        session.__enter__()
+        monkeypatch.setattr(threading.Thread, "join", sigint_on_render_join)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                session.close()
+        finally:
+            monkeypatch.setattr(threading.Thread, "join", real_join)
+
+    raw_render = _run_in_pty(160, 45, action_render_join)
+    assert raw_render.startswith(tty_io.ALT_ENTER + tty_io.HIDE_CURSOR)
+    assert raw_render.count(tty_io.ALT_EXIT) == 1
+    assert raw_render.endswith(tty_io.ALT_EXIT + tty_io.RESTORE_TTY)
+
+    def action_poll_join(console: Console, _master: int, _slave: int) -> None:
+        session = CassetteSession(console, SessionConfig(command="c2m run", skip_opening=True, env={}))
+        session.__enter__()
+        monkeypatch.setattr(session.tracker, "stop_polling", raise_sigint)
+        with pytest.raises(KeyboardInterrupt):
+            session.close()
+
+    raw_poll = _run_in_pty(160, 45, action_poll_join)
+    assert raw_poll.startswith(tty_io.ALT_ENTER + tty_io.HIDE_CURSOR)
+    assert raw_poll.count(tty_io.ALT_EXIT) == 1
+    assert raw_poll.endswith(tty_io.ALT_EXIT + tty_io.RESTORE_TTY)
+
+
+def test_a2_ctrl_c_in_act4_exits_cleanly_without_130(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setenv("C2M_DECK", "cassette")
+    monkeypatch.setenv("C2M_OPENING", "off")
+    _speed_up_session(monkeypatch)
+    monkeypatch.setattr(deck_terminal, "_BROWSE_KEY_TIMEOUT_S", 0.02)
+
+    root = tmp_path / "ws"
+    _seed_workspace(root)
+    stub_report = _empty_make_report(root)
+    exit_codes: list[int] = []
+    sent_in_browse = [False]
+    real_key_ready = tty_io.key_ready
+
+    def sigint_on_first_key_wait(keys: int, wait: float) -> bool:
+        if not sent_in_browse[0] and wait > 0.0:
+            sent_in_browse[0] = True
+            os.kill(os.getpid(), signal.SIGINT)
+            return False
+        return real_key_ready(keys, wait)
+
+    def fake_make(*_args: object, **_kwargs: object) -> MakeReport:
+        return stub_report
+
+    monkeypatch.setattr("chaos_to_model.make.make", fake_make)
+    monkeypatch.setattr(tty_io, "key_ready", sigint_on_first_key_wait)
+
+    def action(console: Console, _master: int, _slave: int) -> None:
+        monkeypatch.setattr(render, "err", console)
+        monkeypatch.setattr(deck_terminal, "_keys_fd", console.file.fileno)
+        monkeypatch.setattr(os, "tcgetpgrp", _same_pgrp)
+        res = _CLI.invoke(app, ["-w", str(root), "make"])
+        exit_codes.append(res.exit_code)
+
+    raw = _run_in_pty(160, 45, action)
+    assert sent_in_browse == [True]
+    assert exit_codes == [0]
+    assert raw.count(tty_io.ALT_ENTER) == 1
+    assert raw.count(tty_io.ALT_EXIT) == 1
+    assert raw.endswith(tty_io.ALT_EXIT + tty_io.RESTORE_TTY)
+
+
+def test_a3_idle_act4_skips_redraw_clear_kitty_media_and_exits_on_eof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    _speed_up_session(monkeypatch)
+    monkeypatch.setattr(deck_terminal, "_BROWSE_KEY_TIMEOUT_S", 0.02)
+
+    snap = _sample_snapshot()
+    tiny_png = png_of(
+        PageImage(
+            width=8, height=8, rgb=bytes([20, 140, 220] * 64), page_width=8.0, page_height=8.0, dpi=72.0
+        )
+    )
+    render_calls = 0
+    media_calls = 0
+    real_render_show = deck_terminal.render_show
+
+    def spy_render_show(*args: Any, **kwargs: Any) -> cv.DeckCanvas:
+        nonlocal render_calls
+        render_calls += 1
+        return real_render_show(*args, **kwargs)
+
+    def spy_media(_snap: DeckSnapshot, _kind: Literal["page", "crop"], _w: int, _h: int) -> bytes:
+        nonlocal media_calls
+        media_calls += 1
+        return tiny_png
+
+    monkeypatch.setattr(deck_terminal, "render_show", spy_render_show)
+    keys_master, keys_slave = pty.openpty()
+
+    def close_stdin_after_idle() -> None:
+        time.sleep(0.14)
+        os.close(keys_master)
+
+    closer = threading.Thread(target=close_stdin_after_idle, daemon=True)
+
+    def action(console: Console, _master: int, _slave: int) -> None:
+        monkeypatch.setattr(deck_terminal, "_keys_fd", lambda: keys_slave)
+        monkeypatch.setattr(os, "tcgetpgrp", _same_pgrp)
+        closer.start()
+        deck_terminal.browse_show(
+            deck_terminal.BrowseRequest(
+                snapshot=snap,
+                console=console,
+                row_ids=(snap.row_full,),
+                load_snapshot=lambda _rid: snap,
+                still=False,
+                images=True,
+                media=spy_media,
+            ),
+            env={"KITTY_WINDOW_ID": "1"},
+            alt_screen=True,
+        )
+
+    try:
+        raw = _run_in_pty(160, 45, action)
+    finally:
+        closer.join(timeout=2)
+        os.close(keys_slave)
+
+    assert render_calls == 1
+    assert media_calls == 1
+    assert raw.count("\x1b_Ga=d,d=A,q=2\x1b\\") == 2
+
+
+def test_a4_live_resize_small_viewports_never_overflow_and_clear_screen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    _speed_up_session(monkeypatch)
+    monkeypatch.setattr(deck_terminal, "_BROWSE_KEY_TIMEOUT_S", 0.02)
+    sizes = ((80, 24), (90, 24), (80, 12))
+
+    # Act 3: live 20fps cassette_progress resized through 80x24 -> 90x24 -> 80x12
+    def act3_action(console: Console, _master: int, slave: int) -> None:
+        with cassette_progress(console, command="c2m run", skip_opening=True, env={}) as tracker:
+            tracker("parse", 2, 8)
+            time.sleep(0.08)
+            for cols, rows in sizes:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+                time.sleep(0.09)
+
+    raw_act3 = _run_in_pty(160, 45, act3_action)
+    after_enter = raw_act3.split(tty_io.ALT_ENTER, 1)[1]
+    act3_parts = after_enter.split(tty_io.CLEAR_SCREEN)
+    assert len(act3_parts) == len(sizes) + 2
+    for idx, (cols, rows) in enumerate(sizes):
+        seg = act3_parts[idx + 2]
+        if idx == len(sizes) - 1:
+            seg = seg.split(tty_io.ALT_EXIT)[0]
+        _assert_abs_cursor_within_bounds(seg, cols, rows)
+
+    # Act 4: live browse_show(alt_screen=True) resized through 80x24 -> 90x24 -> 80x12
+    snap = _sample_snapshot()
+
+    def resize_and_quit(master: int, slave: int) -> None:
+        time.sleep(0.08)
+        for cols, rows in sizes:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            time.sleep(0.08)
+        os.write(master, b"q")
+
+    def act4_action(console: Console, master: int, slave: int) -> None:
+        monkeypatch.setattr(deck_terminal, "_keys_fd", console.file.fileno)
+        monkeypatch.setattr(os, "tcgetpgrp", _same_pgrp)
+        driver = threading.Thread(target=resize_and_quit, args=(master, slave), daemon=True)
+        driver.start()
+        try:
+            deck_terminal.browse_show(
+                deck_terminal.BrowseRequest(
+                    snapshot=snap,
+                    console=console,
+                    row_ids=(snap.row_full,),
+                    load_snapshot=lambda _rid: snap,
+                ),
+                env={},
+                alt_screen=True,
+            )
+        finally:
+            driver.join(timeout=3)
+
+    raw_act4 = _run_in_pty(160, 45, act4_action)
+    act4_parts = raw_act4.split(tty_io.CLEAR_SCREEN)
+    assert len(act4_parts) >= len(sizes) + 2
+    for idx, (cols, rows) in enumerate(sizes):
+        seg = act4_parts[idx + 2]
+        _assert_abs_cursor_within_bounds(seg, cols, rows)
+
+
+def test_a5_logging_and_stderr_buffered_in_act3_and_replayed_after_alt_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    _speed_up_session(monkeypatch)
+    log_marker = "act3-buffered-warning-marker"
+    raw_marker = "act3-buffered-stderr-marker"
+    restored_checks: list[bool] = []
+
+    def action(console: Console, _master: int, _slave: int) -> None:
+        monkeypatch.setattr(sys, "stderr", console.file)
+        logger = logging.getLogger("chaos_to_model.test.a5_stderr_capture")
+        logger.propagate = False
+        handler = logging.StreamHandler(console.file)
+        logger.addHandler(handler)
+        try:
+            with cassette_progress(console, command="c2m run", skip_opening=True, env={}) as tracker:
+                tracker("parse", 1, 4)
+                logger.warning("%s", log_marker)
+                sys.stderr.write(f"{raw_marker}\n")
+                time.sleep(0.08)
+            restored_checks.append(sys.stderr is console.file)
+            restored_checks.append(handler.stream is console.file)
+        finally:
+            logger.removeHandler(handler)
+
+    raw = _run_in_pty(160, 45, action)
+    assert restored_checks == [True, True]
+    enter_end = raw.index(tty_io.ALT_ENTER) + len(tty_io.ALT_ENTER)
+    exit_start = raw.index(tty_io.ALT_EXIT)
+    inside_alt = raw[enter_end:exit_start]
+    after_alt = raw[exit_start + len(tty_io.ALT_EXIT + tty_io.RESTORE_TTY) :]
+
+    assert "\n" not in inside_alt
+    assert log_marker not in inside_alt
+    assert raw_marker not in inside_alt
+    assert log_marker in after_alt
+    assert raw_marker in after_alt
+
+
+def test_a6_partial_workspace_poll_once_returns_false_without_creating_lance_tables(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "partial_ws"
+    tables_dir = root / "tables"
+    tables_dir.mkdir(parents=True)
+    (root / "c2m.toml").write_text("", encoding="utf-8")
+
+    tracker = CassetteTracker(command="c2m make", workspace_root=root)
+    assert tracker.poll_once() is False
+    assert list(tables_dir.iterdir()) == []
+
+    # Even with one table directory present, a partial workspace must not create missing .lance tables
+    (tables_dir / "documents.lance").mkdir()
+    assert tracker.poll_once() is False
+    assert [entry.name for entry in tables_dir.iterdir()] == ["documents.lance"]
+
+
+def test_a7_sigterm_during_act3_restores_tty_before_terminating() -> None:
+    child_code = (
+        "import sys, time\n"
+        "from rich.console import Console\n"
+        "from chaos_to_model.cli.deck.session import cassette_progress\n"
+        "console = Console(file=sys.stdout, force_terminal=True, soft_wrap=True)\n"
+        "with cassette_progress(console, command='c2m run', skip_opening=True, env={}) as tracker:\n"
+        "    tracker('parse', 1, 4)\n"
+        "    time.sleep(10.0)\n"
+    )
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 45, 160, 0, 0))
+    received = bytearray()
+    env = {**os.environ, "TERM": "xterm-256color"}
+    env.pop("CI", None)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child_code],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=env,
+        close_fds=True,
+    )
+    os.close(slave)
+    try:
+        deadline = time.monotonic() + 5.0
+        sent = False
+        while time.monotonic() < deadline:
+            if select.select([master], [], [], 0.05)[0]:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                received.extend(chunk)
+                decoded = received.decode("utf-8", errors="replace")
+                if not sent and tty_io.ALT_ENTER in decoded and "J-CARD" in _ANSI_ALL.sub("", decoded):
+                    os.kill(proc.pid, signal.SIGTERM)
+                    sent = True
+            elif sent and proc.poll() is not None:
+                break
+        rc = proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2)
+        os.close(master)
+
+    raw = received.decode("utf-8", errors="replace")
+    assert rc == -signal.SIGTERM
+    assert tty_io.ALT_ENTER in raw
+    assert raw.endswith(tty_io.ALT_EXIT + tty_io.RESTORE_TTY)
+
+
+def test_a8_failed_or_tripped_runner_notifies_mark_failed_and_aux_stages_preserve_failed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "ws"
+    Workspace.init(root)
+
+    trackers: list[CassetteTracker] = []
+
+    def spy_progress(**kwargs: Any) -> Any:
+        tracker = CassetteTracker(command=str(kwargs.get("command", "c2m")))
+        trackers.append(tracker)
+
+        class _Ctx:
+            def __enter__(self) -> CassetteTracker:
+                return tracker
+
+            def __exit__(self, *_exc: object) -> Literal[False]:
+                return False
+
+        return _Ctx()
+
+    monkeypatch.setattr(render, "progress", spy_progress)
+
+    def failed_run(_self: Workspace, **_kwargs: Any) -> RunReport:
+        return RunReport(
+            run_id="r-fail",
+            stages=(StageReport("parse", 2, 0, 2, 0, 0, tripped=False, duration_s=0.1),),
+            interrupted=False,
+        )
+
+    def tripped_ingest(_self: Workspace, *_args: Any, **_kwargs: Any) -> RunReport:
+        return RunReport(
+            run_id="r-trip",
+            stages=(StageReport("ingest", 1, 0, 1, 1, 0, tripped=True, duration_s=0.1),),
+            interrupted=False,
+        )
+
+    def failed_synth(_self: Workspace, **_kwargs: Any) -> RunReport:
+        return RunReport(
+            run_id="r-synth",
+            stages=(StageReport("synthesize", 3, 0, 1, 0, 0, tripped=False, duration_s=0.1),),
+            interrupted=False,
+        )
+
+    monkeypatch.setattr(Workspace, "run", failed_run)
+    monkeypatch.setattr(Workspace, "ingest", tripped_ingest)
+    monkeypatch.setattr(Workspace, "synthesize", failed_synth)
+
+    res_run = _CLI.invoke(app, ["-w", str(root), "run"])
+    assert res_run.exit_code == 1
+    assert trackers[-1].snapshot().mode == "error"
+    assert "parse (2 failed)" in trackers[-1].snapshot().status_detail
+
+    res_ingest = _CLI.invoke(app, ["-w", str(root), "ingest"])
+    assert res_ingest.exit_code == 1
+    assert trackers[-1].snapshot().mode == "error"
+    assert "ingest tripped" in trackers[-1].snapshot().status_detail
+
+    res_synth = _CLI.invoke(app, ["-w", str(root), "synthesize"])
+    assert res_synth.exit_code == 1
+    assert trackers[-1].snapshot().mode == "error"
+    assert "synthesize (1 failed)" in trackers[-1].snapshot().status_detail
+
+    # Auxiliary stages sharing a rail index must not overwrite "failed" back to "done"
+    tracker = CassetteTracker(command="c2m run")
+    tracker.on_stage_event(StageEvent("stage_start", stage="flatten", done=0, total=2))
+    tracker.on_stage_event(StageEvent("stage_done", stage="flatten", done=2, total=2, failed=2))
+    assert tracker.snapshot().stages[5].status == "failed"
+
+    for aux in ("assets", "figures"):
+        tracker(aux, 0, 2)
+        tracker.on_stage_event(StageEvent("stage_start", stage=aux, done=0, total=2))
+        tracker(aux, 2, 2)
+        tracker.on_stage_event(StageEvent("stage_done", stage=aux, done=2, total=2, failed=0))
+
+    assert tracker.snapshot().stages[5].status == "failed"
+    assert tracker.snapshot().stages[5].failed == 2
+
+    tracker.on_stage_event(StageEvent("stage_start", stage="synthesize", done=0, total=1))
+    tracker.on_stage_event(StageEvent("stage_done", stage="synthesize", done=1, total=1, failed=1))
+    tracker("questions", 1, 1)
+    tracker.on_stage_event(StageEvent("stage_done", stage="questions", done=1, total=1, failed=0))
+    assert tracker.snapshot().stages[14].status == "failed"
+
+
+def test_a9_page_upgrade_from_elements_to_qa_pairs_invalidates_png_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "ws"
+    _ws, asset_sha, _el_id = _seed_elements_only_workspace(root)
+    png_el = png_of(
+        PageImage(width=8, height=8, rgb=bytes([20, 80, 160] * 64), page_width=8.0, page_height=8.0, dpi=72.0)
+    )
+    png_qa = png_of(
+        PageImage(width=8, height=8, rgb=bytes([220, 80, 40] * 64), page_width=8.0, page_height=8.0, dpi=72.0)
+    )
+    raster_calls: list[tuple[str, str, tuple[str, ...]]] = []
+
+    def fake_render_live_png(_ctx: Any, snapshot: DeckSnapshot, _px: tuple[int, int]) -> bytes:
+        active_refs = tuple(el.ref for el in snapshot.elements if el.active)
+        raster_calls.append((snapshot.table, snapshot.row_id, active_refs))
+        return png_qa if snapshot.table == "qa_pairs" else png_el
+
+    monkeypatch.setattr(deck_telemetry, "_render_live_png", fake_render_live_png)
+    tracker = CassetteTracker(command="c2m run", workspace_root=root)
+    tracker.set_inline_images(enabled=True)
+    assert tracker.poll_once() is True
+    first_lp = tracker.snapshot().live_page
+    assert first_lp is not None
+    assert first_lp.snapshot is not None
+    assert first_lp.snapshot.table == "elements"
+    assert first_lp.page_no == 3
+    assert tracker.live_page_png() == png_el
+    assert len(raster_calls) == 1
+    assert raster_calls[0][0] == "elements"
+    assert raster_calls[0][2] == ("#/texts/2",)
+
+    _append_qa_pair_for_page3(root, asset_sha)
+    assert tracker.poll_once() is True
+    second_lp = tracker.snapshot().live_page
+    assert second_lp is not None
+    assert second_lp.snapshot is not None
+    assert second_lp.snapshot.table == "qa_pairs"
+    assert second_lp.page_no == 3
+    assert tracker.live_page_png() == png_qa
+    assert len(raster_calls) == 2
+    assert raster_calls[1][0] == "qa_pairs"
+    assert raster_calls[1][1] != raster_calls[0][1]
+    assert "#/pictures/1" in raster_calls[1][2]
+
+
+def test_a9_page_upgrade_from_elements_to_qa_pairs_reblits_kitty_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    _speed_up_session(monkeypatch)
+    png_el = png_of(
+        PageImage(width=8, height=8, rgb=bytes([20, 80, 160] * 64), page_width=8.0, page_height=8.0, dpi=72.0)
+    )
+    png_qa = png_of(
+        PageImage(width=8, height=8, rgb=bytes([220, 80, 40] * 64), page_width=8.0, page_height=8.0, dpi=72.0)
+    )
+    base_state = _sample_cassette_state(inline_images=True, can_render_png=True)
+    assert base_state.live_page is not None
+    assert base_state.live_page.snapshot is not None
+    inactive_elements = tuple(
+        dataclasses.replace(el, active=False) for el in base_state.live_page.snapshot.elements
+    )
+    el_snap = dataclasses.replace(
+        base_state.live_page.snapshot,
+        table="elements",
+        row_id="elem000011112222",
+        elements=inactive_elements,
+    )
+    el_state = dataclasses.replace(
+        base_state,
+        live_page=dataclasses.replace(base_state.live_page, active_ids=(), snapshot=el_snap),
+    )
+    current_state: list[CassetteState] = [el_state]
+    current_png: list[bytes] = [png_el]
+
+    def fake_snapshot(*, inline_images: bool = False, reel_style: ReelStyle = "braille") -> CassetteState:
+        _ = (inline_images, reel_style)
+        return current_state[0]
+
+    def fake_png(_w: int | None = None, _h: int | None = None) -> bytes:
+        return current_png[0]
+
+    def action(console: Console, _master: int, _slave: int) -> None:
+        with cassette_progress(
+            console,
+            command="c2m run",
+            skip_opening=True,
+            env={"KITTY_WINDOW_ID": "1"},
+        ) as tracker:
+            monkeypatch.setattr(tracker, "snapshot", fake_snapshot)
+            monkeypatch.setattr(tracker, "live_page_png", fake_png)
+            time.sleep(0.10)
+            current_state[0] = base_state
+            current_png[0] = png_qa
+            time.sleep(0.12)
+
+    raw = _run_in_pty(160, 45, action)
+    assert raw.count("\x1b_Ga=T,f=100,i=1,") == 2
+    assert raw.count("\x1b_Ga=d,d=A,q=2\x1b\\") == 2
+
+
+def test_a10_make_missing_path_fails_before_alt_screen_and_piped_stdin_skips_post_show(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    progress_calls = 0
+
+    def spy_progress(**_kwargs: Any) -> Any:
+        nonlocal progress_calls
+        progress_calls += 1
+        raise AssertionError("progress must not be entered for missing input paths")
+
+    monkeypatch.setattr(render, "progress", spy_progress)
+    missing = tmp_path / "does_not_exist.pdf"
+    res = _CLI.invoke(app, ["make", str(missing)])
+    assert res.exit_code == 2
+    assert progress_calls == 0
+
+    # Piped stdin with real PTY output skips invoking post_show()
+    monkeypatch.setenv("TERM", "xterm-256color")
+    _speed_up_session(monkeypatch)
+    post_show_calls = 0
+
+    def post_show() -> SessionBrowseRequest | None:
+        nonlocal post_show_calls
+        post_show_calls += 1
+        return None
+
+    r_fd, w_fd = os.pipe()
+    try:
+
+        def action(console: Console, _master: int, _slave: int) -> None:
+            monkeypatch.setattr(deck_terminal, "_keys_fd", lambda: r_fd)
+            with cassette_progress(
+                console,
+                command="c2m make",
+                post_show=post_show,
+                skip_opening=True,
+                env={},
+            ) as tracker:
+                tracker("parse", 2, 2)
+                time.sleep(0.06)
+
+        raw = _run_in_pty(160, 45, action)
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)
+
+    assert post_show_calls == 0
+    assert raw.count(tty_io.ALT_ENTER) == 1
+    assert raw.endswith(tty_io.ALT_EXIT + tty_io.RESTORE_TTY)
+
+
+def test_b1_zero_viewport_mismatches_between_cassette_and_show_alt_screen() -> None:
+    cassette_size: Callable[[int, int], tuple[int, int]] = vars(deck_session)["_cassette_canvas_size"]
+    target_size_for: Callable[..., tuple[int, int]] = vars(deck_terminal)["_target_size_for"]
+    viewports = [(c, r) for c in range(140, 161) for r in range(40, 46)]
+    assert len(viewports) == 126
+    viewports.extend(((180, 42), (150, 50)))
+
+    for cols, rows in viewports:
+        cas_size = cassette_size(cols, rows)
+        show_size = target_size_for(cols, rows, reserve_rows=0)
+        assert cas_size == show_size, f"mismatch at {cols}x{rows}: {cas_size} != {show_size}"
+
+    state = _sample_cassette_state(mode="done")
+    snap = _sample_snapshot()
+    for cols, rows in ((140, 40), (150, 42), (160, 42), (150, 45), (160, 45), (180, 42), (150, 50)):
+        w, h = cassette_size(cols, rows)
+        cas_cv = render_cassette(state, width=w, height=h)
+        show_cv = render_show(snap, at=None, options=RenderOptions(width=w, height=h))
+        assert (cas_cv.width, cas_cv.height) == (show_cv.width, show_cv.height) == (w, h)
+
+
+def test_b2_paint_opening_frame_preserves_cjk_caption_and_right_border() -> None:
+    caption = "c2m make 日本語テスト.pdf"
+    sc = opening_scene.scene(opening_scene.Layout.FULL, seed=42, caption=caption)
+    frame = opening_scene.frame(sc, None)
+    canvas = cv.DeckCanvas(140, 40, fill_bg=pal.BG)
+    ox, oy = 20, 10
+    cv.paint_opening_frame(canvas, frame, x=ox, y=oy)
+
+    _assert_all_rows_exact_cell_width(canvas)
+    assert caption in canvas.text()
+
+    bottom_row = oy + sc.height - 1
+    right_corners = [
+        col for col in range(ox, ox + sc.width) if canvas.ch[bottom_row * canvas.width + col] == "┛"
+    ]
+    assert len(right_corners) == 1
+    right_border_col = right_corners[0]
+
+    caption_rows = [
+        row
+        for row in range(oy, oy + sc.height)
+        if caption
+        in "".join(
+            canvas.ch[row * canvas.width + col]
+            for col in range(canvas.width)
+            if not canvas.wide_trail[row * canvas.width + col]
+        )
+    ]
+    assert len(caption_rows) == 1
+    assert canvas.ch[caption_rows[0] * canvas.width + right_border_col] == "┃"
+
+
+def test_b3_canvas_fill_oob_right_and_zero_width_on_wide_glyphs_safe() -> None:
+    canvas = cv.DeckCanvas(10, 3, fill_bg=pal.BG)
+    canvas.put(2, 1, "日本語AB")
+    before = (
+        list(canvas.ch),
+        list(canvas.wide_lead),
+        list(canvas.wide_trail),
+    )
+
+    # OOB right and zero/negative-width fills on lead and trail cells must be safe no-ops
+    canvas.fill(10, 1, 5, 1, "X")
+    canvas.fill(15, 0, 4, 3, "X")
+    canvas.fill(2, 1, 0, 1, "X")
+    canvas.fill(3, 1, 0, 1, "X")
+    canvas.fill(4, 1, -2, 1, "X")
+    canvas.fill(3, 1, 2, 0, "X")
+
+    assert (canvas.ch, canvas.wide_lead, canvas.wide_trail) == before
+    _assert_all_rows_exact_cell_width(canvas)
+
+    # Partial fills intersecting wide glyph boundaries clean up both halves
+    canvas.fill(3, 1, 2, 1, "Z")
+    _assert_all_rows_exact_cell_width(canvas)
+    canvas.fill(5, 1, 2, 1, "Y")
+    _assert_all_rows_exact_cell_width(canvas)
+
+
+def test_b4_nonfinite_floats_never_crash_and_negative_rate_keeps_forward_spin() -> None:
+    base = _sample_cassette_state(mode="play")
+    assert base.live_page is not None
+    nan = float("nan")
+    pos_inf = float("inf")
+    neg_inf = float("-inf")
+
+    for bad_now, bad_start, bad_rate, bad_wind, bad_flip, mode in (
+        (nan, nan, nan, nan, nan, "play"),
+        (pos_inf, neg_inf, pos_inf, pos_inf, pos_inf, "flip"),
+        (neg_inf, pos_inf, neg_inf, neg_inf, neg_inf, "flip"),
+    ):
+        bad_elements = tuple(
+            dataclasses.replace(el, left=bad_now, top=bad_start, right=bad_rate, bottom=bad_wind)
+            for el in base.live_page.elements
+        )
+        bad_lp = dataclasses.replace(
+            base.live_page,
+            width_pt=bad_now,
+            height_pt=bad_start,
+            elements=bad_elements,
+        )
+        bad_stages = tuple(dataclasses.replace(st, duration_s=bad_rate) for st in base.stages)
+        bad_state = dataclasses.replace(
+            base,
+            mode=mode,
+            started_at=bad_start,
+            now=bad_now,
+            recent_rate=bad_rate,
+            wind_frac=bad_wind,
+            flip_progress=bad_flip,
+            stages=bad_stages,
+            live_page=bad_lp,
+        )
+        canvas = render_cassette(bad_state, width=CASSETTE_MIN_W, height=CASSETTE_MIN_H)
+        _assert_all_rows_exact_cell_width(canvas)
+
+    # Negative recent_rate clamps to 0.0 and never reverses reel spin
+    zero_state = dataclasses.replace(base, mode="play", recent_rate=0.0, now=1020.0)
+    neg_state = dataclasses.replace(base, mode="play", recent_rate=-50.0, now=1020.0)
+    later_zero = dataclasses.replace(zero_state, now=1020.4)
+    later_neg = dataclasses.replace(neg_state, now=1020.4)
+    later_rew = dataclasses.replace(zero_state, mode="rew", now=1020.4)
+
+    cv_zero = render_cassette(zero_state, width=CASSETTE_FULL_W, height=CASSETTE_FULL_H)
+    cv_neg = render_cassette(neg_state, width=CASSETTE_FULL_W, height=CASSETTE_FULL_H)
+    cv_later_zero = render_cassette(later_zero, width=CASSETTE_FULL_W, height=CASSETTE_FULL_H)
+    cv_later_neg = render_cassette(later_neg, width=CASSETTE_FULL_W, height=CASSETTE_FULL_H)
+    cv_later_rew = render_cassette(later_rew, width=CASSETTE_FULL_W, height=CASSETTE_FULL_H)
+
+    assert cv_neg.ch == cv_zero.ch
+    assert cv_later_neg.ch == cv_later_zero.ch
+    layout = build_cassette_layout(CASSETTE_FULL_W, CASSETTE_FULL_H)
+    assert _canvas_region_text(cv_later_neg, layout.reel_l) != _canvas_region_text(cv_neg, layout.reel_l)
+    assert _canvas_region_text(cv_later_neg, layout.reel_l) != _canvas_region_text(
+        cv_later_rew, layout.reel_l
+    )
+
+
+@pytest.mark.parametrize(
+    ("width", "height"),
+    [(CASSETTE_MIN_W, CASSETTE_MIN_H), (CASSETTE_FULL_W, CASSETTE_FULL_H)],
+    ids=["min-140x40", "full-160x45"],
+)
+def test_b5_nfd_combining_zwj_emoji_and_ansi_keep_exact_row_cell_widths(
+    width: int,
+    height: int,
+) -> None:
+    base = _sample_cassette_state()
+    assert base.live_page is not None
+    nfd_name = "cafe\u0301_か\u3099.pdf"
+    zwj_name = "team_👨‍👩‍👧‍👦_👩\u200d💻.pdf"
+    ansi_name = "\x1b[31mred\x1b[0m\x07\r\n\t\x1b]0;title\x07clean.pdf"
+
+    tricky = dataclasses.replace(
+        base,
+        command=f"c2m make {nfd_name} {zwj_name} {ansi_name}",
+        active_doc=nfd_name,
+        status_detail=f"{ansi_name} · {zwj_name} · {nfd_name}",
+        docs=(
+            CassetteDoc(nfd_name, 12, "pdf", "ja", "active"),
+            CassetteDoc(zwj_name, 8, "pdf", "en", "done"),
+            CassetteDoc(ansi_name, 4, "pdf", "en", "pending"),
+        ),
+        live_page=dataclasses.replace(base.live_page, doc_name=nfd_name),
+        ticker=(CassetteTickerEntry("12:00:01", "PAR", f"{nfd_name} {zwj_name} {ansi_name}", "info"),),
+    )
+
+    canvas = render_cassette(tricky, width=width, height=height)
+    _assert_all_rows_exact_cell_width(canvas)
+    for forbidden in ("\x1b", "\x07", "\r", "\n"):
+        assert forbidden not in canvas.ch
+    assert "café_が" in canvas.text()
+
+
+@pytest.mark.parametrize(
+    ("width", "height"),
+    [(CASSETTE_MIN_W, CASSETTE_MIN_H), (CASSETTE_FULL_W, CASSETTE_FULL_H)],
+    ids=["min-140x40", "full-160x45"],
+)
+def test_b6_huge_page_counts_and_stage_counters_preserve_digits_and_borders(
+    width: int,
+    height: int,
+) -> None:
+    base = _sample_cassette_state()
+    assert base.live_page is not None
+    huge_stages = tuple(
+        CassetteStage(
+            index=idx,
+            code=code,
+            name=name,
+            side=side,
+            done=999_999_999,
+            total=999_999_999,
+            cached=999_999_999,
+            failed=999_999_999 if idx == 6 else 0,
+            duration_s=123_456.7,
+            status="active" if idx == 5 else ("failed" if idx == 6 else "done"),
+        )
+        for idx, (code, name, side) in enumerate(STAGE_SPECS)
+    )
+    huge_state = dataclasses.replace(
+        base,
+        active_done=999_999_999,
+        active_total=999_999_999,
+        docs=(
+            CassetteDoc("huge_corpus.pdf", 123_456_789, "pdf", "en", "active"),
+            CassetteDoc("archive.pdf", 999_999_999_999, "pdf", "ja", "done"),
+        ),
+        stages=huge_stages,
+        levels=CassetteLevels(
+            pages=123_456_789,
+            screens=999_999_999,
+            blocks=999_999_999,
+            elements=999_999_999,
+            pairs=999_999_999,
+            accepted=999_999_999,
+        ),
+        live_page=dataclasses.replace(base.live_page, page_no=123_456_789, total_pages=123_456_789),
+    )
+
+    layout = build_cassette_layout(width, height)
+    canvas = render_cassette(huge_state, width=width, height=height)
+    _assert_all_rows_exact_cell_width(canvas)
+    for rect in (
+        layout.manifest,
+        layout.jcard,
+        layout.tuner,
+        layout.deck,
+        layout.lcd,
+        layout.levels,
+        layout.live_page,
+        layout.ticker,
+    ):
+        _assert_panel_borders_intact(canvas, rect)
+
+    text = canvas.text()
+    assert "123M" in text
+    assert "999M/999M" in text
+
+
+@pytest.mark.parametrize(
+    ("width", "height"),
+    [(CASSETTE_MIN_W, CASSETTE_MIN_H), (CASSETTE_FULL_W, CASSETTE_FULL_H)],
+    ids=["min-140x40", "full-160x45"],
+)
+def test_b7_elapsed_clocks_above_999h59m_saturate_monotonically(
+    width: int,
+    height: int,
+) -> None:
+    layout = build_cassette_layout(width, height)
+    cap_s = 999 * 3600 + 59 * 60
+    cap_cv = render_cassette(_sample_cassette_state(elapsed_s=float(cap_s)), width=width, height=height)
+    cap_lcd = _canvas_region_text(cap_cv, layout.lcd)
+
+    for elapsed_s in (9_999_999.0, 10_000_860.0):
+        canvas = render_cassette(_sample_cassette_state(elapsed_s=elapsed_s), width=width, height=height)
+        _assert_all_rows_exact_cell_width(canvas)
+        _assert_panel_borders_intact(canvas, layout.lcd)
+        _assert_panel_borders_intact(canvas, layout.jcard)
+        lines = canvas.text().splitlines()
+        assert "T+ 999:59" in lines[0]
+        assert "999:59" in _canvas_region_text(canvas, layout.jcard)
+        lcd_region = _canvas_region_text(canvas, layout.lcd)
+        assert "100h+" in lcd_region
+        assert "HR" in lcd_region
+        assert "59m" in lcd_region
+        assert lcd_region == cap_lcd

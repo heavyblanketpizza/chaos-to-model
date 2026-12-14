@@ -17,6 +17,7 @@ from rich.table import Table
 from chaos_to_model.core.judging import CORRECTNESS, CRITERIA
 
 if TYPE_CHECKING:
+    from chaos_to_model.cli.deck.session import PostShowFactory
     from chaos_to_model.core.judging import Agreement, Gate
     from chaos_to_model.core.proxy import ArmComparison, Estimate
     from chaos_to_model.editions import WriteResult
@@ -59,12 +60,32 @@ def _noop_progress(_stage: str, _done: int, _total: int) -> None:
 
 
 @contextmanager
-def progress(*, command: str = "c2m pipeline") -> Generator[Callable[[str, int, int], None]]:
+def progress(  # noqa: PLR0913
+    *,
+    command: str = "c2m pipeline",
+    workspace_root: Path | None = None,
+    input_paths: Sequence[Path] = (),
+    profile: str = "",
+    sandbox: bool = True,
+    post_show: PostShowFactory | None = None,
+) -> Generator[Callable[[str, int, int], None]]:
     if not err.is_terminal or err.is_dumb_terminal:
         yield _noop_progress
         return
     from chaos_to_model.cli import deck  # noqa: PLC0415
 
+    if deck.can_cassette_deck(err):
+        with deck.cassette_progress(
+            err,
+            command=command,
+            workspace_root=workspace_root,
+            input_paths=input_paths,
+            profile=profile,
+            sandbox=sandbox,
+            post_show=post_show,
+        ) as tracker:
+            yield tracker
+        return
     if deck.can_live_deck(err):
         with deck.live_progress(err, command=command) as deck_update:
             yield deck_update

@@ -35,6 +35,16 @@ BODY = 0xA9B1D6
 CYAN2 = 0x94D7FF
 NEON = 0xFF2E97
 NEON_HOT = 0xFF6EC0
+SHELL = 0x24283B
+SHELL_HI = 0x394B70
+BLUE0 = 0x3D59A1
+BORDER = 0x414868
+HUB_DIM = 0x545C7E
+CAS_VOID = 0x0D0D13
+TAPE = 0x7B6343
+TAPE_HI = 0xBA935B
+TRAP = 0x2E3853
+RIM = 0x1C1D2A
 KEEP = -1
 
 WARM_RAMP = (GOLD, ORANGE, CORAL, NEON)
@@ -66,8 +76,11 @@ TILE_17_COLS: tuple[int, ...] = (
 __all__ = [
     "BG",
     "BLUE",
+    "BLUE0",
     "BODY",
+    "BORDER",
     "CASCADE_HOP_COLORS",
+    "CAS_VOID",
     "COOL_RAMP",
     "CORAL",
     "CYAN",
@@ -79,6 +92,7 @@ __all__ = [
     "GREEN",
     "GUTTER",
     "HOP_COLORS",
+    "HUB_DIM",
     "ICE",
     "IRIS",
     "KEEP",
@@ -90,12 +104,18 @@ __all__ = [
     "ORANGE",
     "PANEL",
     "PLAIN",
+    "RIM",
     "SEL",
+    "SHELL",
+    "SHELL_HI",
     "SLATE",
     "STORM",
+    "TAPE",
+    "TAPE_HI",
     "TEAL",
     "TILE_17_COLS",
     "TRACE_RAMP",
+    "TRAP",
     "VOID",
     "VU_RAMP",
     "WARM_RAMP",

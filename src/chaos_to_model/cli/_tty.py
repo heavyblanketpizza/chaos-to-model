@@ -30,6 +30,9 @@ SHOW_CURSOR = "\x1b[?25h"
 PLAIN = "\x1b[0m"
 HOLD = "\x1b[?2026h"
 RELEASE = "\x1b[?2026l"
+ALT_ENTER = "\x1b[?1049h\x1b[2J\x1b[H"
+ALT_EXIT = "\x1b[?1049l"
+CLEAR_SCREEN = "\x1b[2J\x1b[H"
 RESTORE_TTY = RELEASE + PLAIN + SHOW_CURSOR
 
 

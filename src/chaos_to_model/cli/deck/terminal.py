@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import signal
 import termios
 import threading
 import time
@@ -15,7 +16,9 @@ from typing import IO, TYPE_CHECKING, Literal
 from chaos_to_model.adapters.deck_media import clear_kitty, encode_iterm2, encode_kitty
 from chaos_to_model.cli import _tty as tty_io
 from chaos_to_model.cli.deck import canvas as cv
+from chaos_to_model.cli.deck import palette as pal
 from chaos_to_model.cli.deck._layout import build_layout
+from chaos_to_model.cli.deck.cassette_model import ReelStyle
 from chaos_to_model.cli.deck.live_scene import (
     LIVE_HEIGHT,
     LIVE_MIN_H,
@@ -34,8 +37,12 @@ from chaos_to_model.cli.deck.show_scene import (
 )
 from chaos_to_model.cli.deck.transition import (
     BROWSE_CASCADE_DURATION,
+    CASSETTE_TO_SHOW_DURATION,
     OPEN_CASCADE_DURATION,
+    TransitionPlan,
+    cassette_to_show_plan,
     ledger_tile_cascade,
+    run_transition,
 )
 
 if TYPE_CHECKING:
@@ -44,6 +51,7 @@ if TYPE_CHECKING:
     from chaos_to_model.inspection.deck import DeckSnapshot
 
 type InlineProtocol = Literal["kitty", "iterm", "none"]
+type InitialTransition = Literal["open", "cassette", "none"]
 type MediaLoader = Callable[[DeckSnapshot, Literal["page", "crop"], int, int], bytes | None]
 
 _TICK = 1.0 / 30.0
@@ -55,9 +63,34 @@ _ESC_SEQ_WAIT_S = 0.02
 _PROMPT_RESERVE_ROWS = 1
 _DECK_ENV = "C2M_DECK"
 _IMAGES_ENV = "C2M_INLINE_IMAGES"
+_REELS_ENV = "C2M_DECK_REELS"
+_DECK_MODES: Mapping[str, str] = {
+    "off": "off",
+    "0": "off",
+    "false": "off",
+    "no": "off",
+    "plain": "plain",
+    "text": "plain",
+    "static": "static",
+    "still": "static",
+    "cassette": "cassette",
+    "compact": "compact",
+    "live": "live",
+    "on": "live",
+    "1": "live",
+    "true": "live",
+    "yes": "live",
+}
 _CELL_PX_W = 10
 _CELL_PX_H = 21
 _RATE_WINDOW_S = 3.0
+_KEY_EOF = "<EOF>"
+_QUIT_KEYS = frozenset(("q", "Q", "\x1b", "\x03"))
+_BROWSE_TOO_SMALL_MSG = f"Resize terminal >= {NARROW_MIN_W}x{NARROW_MIN_H} to view Signal Deck (q to quit)"
+_TOO_SMALL_BOX_MIN_W = 12
+_TOO_SMALL_BOX_MIN_H = 5
+_TOO_SMALL_PAD_X = 4
+_TOO_SMALL_MAX_PAD_Y = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,18 +119,34 @@ class BrowseRequest:
 
 
 def deck_mode(env: Mapping[str, str] | None = None) -> str:
-    """Return normalized `C2M_DECK` preference (`auto`, `live`, `static`, `plain`, or `off`)."""
+    """Return normalized `C2M_DECK` mode (`auto`, `cassette`, `compact`, `live`, `static`, `plain`, `off`)."""
     source = os.environ if env is None else env
     raw = source.get(_DECK_ENV, "auto").strip().lower()
-    if raw in ("off", "0", "false", "no"):
-        return "off"
-    if raw in ("plain", "text"):
-        return "plain"
-    if raw in ("static", "still"):
-        return "static"
-    if raw in ("live", "on", "1", "true", "yes"):
-        return "live"
-    return "auto"
+    return _DECK_MODES.get(raw, "auto")
+
+
+def reel_style(env: Mapping[str, str] | None = None) -> ReelStyle:
+    """Return the Cassette Deck reel rendering style (`braille` by default, or `blocks`)."""
+    source = os.environ if env is None else env
+    raw = source.get(_REELS_ENV, "braille").strip().lower()
+    if raw in ("blocks", "quadrants"):
+        return "blocks"
+    return "braille"
+
+
+def alt_offsets(cols: int, rows: int, width: int, height: int) -> tuple[int, int]:
+    """Return 1-based `(row_offset, col_offset)` centering a `(width, height)` canvas in `(cols, rows)`."""
+    return max(1, (rows - height) // 2 + 1), max(1, (cols - width) // 2 + 1)
+
+
+def can_browse_interactive(
+    console: Console,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return whether stdin and `console` form a foreground TTY suitable for interactive browsing."""
+    keys = _keys_fd()
+    return keys is not None and tty_io.is_foreground_tty(console, keys, env=env)
 
 
 def inline_protocol(
@@ -161,12 +210,12 @@ def can_live_deck(
         return False
     if not console.is_terminal or console.is_dumb_terminal:
         return False
-    if source.get("CI") and mode != "live":
+    if source.get("CI") and mode not in ("live", "compact", "cassette"):
         return False
     if "utf" not in (console.encoding or "").lower():
         return False
     width, height = viewport_size(console)
-    if mode == "live":
+    if mode in ("live", "compact"):
         return width >= LIVE_MIN_W and height >= LIVE_HEIGHT + _PROMPT_RESERVE_ROWS
     return width >= LIVE_MIN_W and height >= LIVE_MIN_H
 
@@ -214,10 +263,17 @@ def show_still(
         out = console.file
         out.write("\n" * picture.height)
         out.write(f"{tty_io.HOLD}{cv.strokes(None, picture, pen)}{tty_io.RELEASE}")
-        _place_inline_images(out, picture, snapshot, media=media, protocol=protocol)
+        _place_inline_images(out, picture, snapshot, _InlineTarget(media=media, protocol=protocol))
         out.flush()
         return
     console.print(cv.still(picture), soft_wrap=True)
+
+
+@dataclass(frozen=True, slots=True)
+class _InlineTarget:
+    media: MediaLoader | None
+    protocol: InlineProtocol
+    abs_offset: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,7 +323,9 @@ def play_show(
                 if shown is None:
                     resized = tty_io.RESIZED in caught
                 elif use_inline:
-                    _place_inline_images(out, shown, request.snapshot, media=request.media, protocol=proto)
+                    _place_inline_images(
+                        out, shown, request.snapshot, _InlineTarget(media=request.media, protocol=proto)
+                    )
             finally:
                 out.write(tty_io.RESTORE_TTY)
                 out.flush()
@@ -293,6 +351,10 @@ class _BrowseState:
     proto: InlineProtocol
     inline_on: bool
     sweep_ltr: bool | None = None
+    entry_transition: InitialTransition | None = None
+    row_offset: int = 1
+    col_offset: int = 1
+    viewport: tuple[int, int] = (0, 0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,6 +364,15 @@ class _BrowseRuntime:
     media: MediaLoader | None
     keys: int
     caught: list[int]
+    alt_screen: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _TransitionRun:
+    plan: TransitionPlan | None
+    duration: float
+    ltr: bool
+    clear_inline: bool
 
 
 def _static_browse_fallback(request: BrowseRequest, *, env: Mapping[str, str] | None) -> None:
@@ -321,55 +392,200 @@ def browse_show(
     request: BrowseRequest,
     *,
     env: Mapping[str, str] | None = None,
+    initial_canvas: cv.DeckCanvas | None = None,
+    initial_transition: InitialTransition = "open",
+    alt_screen: bool = False,
 ) -> None:
     """Run the interactive Signal Deck browser (`j/k` rows, `i` inline/ssh, `e` inspect, `q` quit)."""
     keys = _keys_fd()
     if request.still or keys is None or not tty_io.is_foreground_tty(request.console, keys, env=env):
-        _static_browse_fallback(request, env=env)
+        if not alt_screen:
+            _static_browse_fallback(request, env=env)
         return
 
     state = _init_browse(request, env=env)
+    state.entry_transition = initial_transition if initial_canvas is not None else None
     out = request.console.file
     pen = cv.pen_for(request.console)
     rendered = False
     try:
         with tty_io.held_signals() as caught, tty_io.cbreak_keys(keys):
-            runtime = _BrowseRuntime(out=out, pen=pen, media=request.media, keys=keys, caught=caught)
-            fit_w, fit_h = _target_size(request.console)
-            out.write(tty_io.HIDE_CURSOR + "\n" * fit_h)
-            shown: cv.DeckCanvas | None = None
+            runtime = _BrowseRuntime(
+                out=out, pen=pen, media=request.media, keys=keys, caught=caught, alt_screen=alt_screen
+            )
             try:
-                while not _stopped_by_signal(caught):
-                    if _consume_resize(caught):
-                        _clear_region(out, shown.height if shown is not None else fit_h)
-                        fit_w, fit_h = _target_size(request.console)
-                        out.write("\n" * fit_h)
-                        shown = None
-                        state.sweep_ltr = None
-                    opts = RenderOptions(
-                        width=fit_w,
-                        height=fit_h,
-                        inline_images=state.inline_on and state.proto != "none" and request.media is not None,
-                        interactive=True,
-                    )
-                    shown = _paint_browse_frame(runtime, shown, state, opts=opts)
-                    rendered = True
-                    state.sweep_ltr = None
-                    key = _read_key(keys, timeout=_BROWSE_KEY_TIMEOUT_S)
-                    if key is None:
-                        continue
-                    if key in ("q", "Q", "\x1b", "\x03"):
-                        break
-                    if _handle_browse_key(
-                        key, state, request.load_snapshot, on_inspect=request.on_inspect, env=env
-                    ):
-                        shown = None
+                rendered = _run_browse_loop(request, runtime, state, initial_canvas=initial_canvas, env=env)
             finally:
-                _teardown_browse(out, state.proto)
+                if alt_screen:
+                    caught[:] = [sig for sig in caught if sig != signal.SIGINT]
+                _teardown_browse(out, state.proto, alt_screen=alt_screen)
     except (OSError, termios.error):
-        if not rendered:
+        if not rendered and not alt_screen:
             with suppress(OSError):
                 _static_browse_fallback(request, env=env)
+
+
+def _browse_render_options(
+    fit_w: int,
+    fit_h: int,
+    state: _BrowseState,
+    *,
+    has_media: bool,
+) -> RenderOptions:
+    return RenderOptions(
+        width=fit_w,
+        height=fit_h,
+        inline_images=state.inline_on and state.proto != "none" and has_media,
+        interactive=True,
+    )
+
+
+def _run_browse_loop(
+    request: BrowseRequest,
+    runtime: _BrowseRuntime,
+    state: _BrowseState,
+    *,
+    initial_canvas: cv.DeckCanvas | None,
+    env: Mapping[str, str] | None,
+) -> bool:
+    fit_w, fit_h, shown = _prepare_browse_screen(
+        request.console, runtime, state, initial_canvas=initial_canvas
+    )
+    rendered = False
+    dirty = True
+    last_size = state.viewport
+    while not _stopped_by_signal(runtime.caught):
+        cur_size = viewport_size(request.console)
+        if _consume_resize(runtime.caught) or cur_size != last_size:
+            last_size = cur_size
+            fit_w, fit_h = _handle_browse_resize(
+                request.console,
+                runtime,
+                state,
+                prev_height=shown.height if shown is not None else fit_h,
+                size=cur_size,
+            )
+            shown = None
+            dirty = True
+        if dirty:
+            opts = _browse_render_options(fit_w, fit_h, state, has_media=request.media is not None)
+            shown = _paint_browse_frame(runtime, shown, state, opts=opts)
+            rendered = True
+            state.sweep_ltr = None
+            state.entry_transition = None
+            dirty = False
+        key = _read_key(runtime.keys, timeout=_BROWSE_KEY_TIMEOUT_S)
+        if key is None:
+            continue
+        if key == _KEY_EOF or key in _QUIT_KEYS:
+            break
+        changed, reset_shown = _handle_browse_key(
+            key, state, request.load_snapshot, on_inspect=request.on_inspect, env=env
+        )
+        if reset_shown:
+            shown = None
+        if changed:
+            dirty = True
+    return rendered
+
+
+def _is_too_small_for_browse(cols: int, rows: int) -> bool:
+    return cols < NARROW_MIN_W or rows < NARROW_MIN_H
+
+
+def _render_browse_too_small(width: int, height: int) -> cv.DeckCanvas:
+    w, h = max(1, width), max(1, height)
+    scr = cv.DeckCanvas(w, h, fill_bg=pal.BG)
+    if w >= _TOO_SMALL_BOX_MIN_W and h >= _TOO_SMALL_BOX_MIN_H:
+        inner_w = max(1, w - _TOO_SMALL_PAD_X)
+        lines = cv.wrap_cjk(_BROWSE_TOO_SMALL_MSG, inner_w, max(1, h - _TOO_SMALL_MAX_PAD_Y))
+        box_h = min(h, len(lines) + 2)
+        max_line_w = max((cv.cell_w(line) for line in lines), default=1)
+        box_w = min(w, max_line_w + _TOO_SMALL_PAD_X)
+        bx = (w - box_w) // 2
+        by = (h - box_h) // 2
+        scr.box(bx, by, box_w, box_h, border=pal.BORDER, bg=pal.DEEP)
+        for idx, line in enumerate(lines):
+            lx = bx + max(1, (box_w - cv.cell_w(line)) // 2)
+            scr.put(lx, by + 1 + idx, line, pal.GOLD, pal.DEEP, bold=idx == 0)
+        return scr
+    lines = cv.wrap_cjk(_BROWSE_TOO_SMALL_MSG, w, h)
+    start_y = max(0, (h - len(lines)) // 2)
+    for idx, line in enumerate(lines):
+        lx = max(0, (w - cv.cell_w(line)) // 2)
+        scr.put(lx, start_y + idx, cv.fit(line, w), pal.GOLD, pal.BG, bold=idx == 0)
+    return scr
+
+
+def _prepare_browse_screen(
+    console: Console,
+    runtime: _BrowseRuntime,
+    state: _BrowseState,
+    *,
+    initial_canvas: cv.DeckCanvas | None,
+) -> tuple[int, int, cv.DeckCanvas | None]:
+    fit_w, fit_h = _browse_viewport(console, state, alt_screen=runtime.alt_screen)
+    too_small = runtime.alt_screen and _is_too_small_for_browse(*state.viewport)
+    matches = (
+        not too_small
+        and initial_canvas is not None
+        and initial_canvas.width == fit_w
+        and initial_canvas.height == fit_h
+    )
+    if runtime.alt_screen:
+        if matches:
+            return fit_w, fit_h, initial_canvas
+        runtime.out.write(tty_io.CLEAR_SCREEN)
+        state.entry_transition = None
+        return fit_w, fit_h, None
+    runtime.out.write(tty_io.HIDE_CURSOR + "\n" * fit_h)
+    if matches:
+        return fit_w, fit_h, initial_canvas
+    state.entry_transition = None
+    return fit_w, fit_h, None
+
+
+def _handle_browse_resize(
+    console: Console,
+    runtime: _BrowseRuntime,
+    state: _BrowseState,
+    *,
+    prev_height: int,
+    size: tuple[int, int] | None = None,
+) -> tuple[int, int]:
+    if runtime.alt_screen:
+        if state.proto == "kitty":
+            runtime.out.write(clear_kitty())
+        runtime.out.write(tty_io.CLEAR_SCREEN)
+    else:
+        _clear_region(runtime.out, prev_height)
+    fit_w, fit_h = _browse_viewport(console, state, alt_screen=runtime.alt_screen, size=size)
+    if not runtime.alt_screen:
+        runtime.out.write("\n" * fit_h)
+    state.sweep_ltr = None
+    state.entry_transition = None
+    return fit_w, fit_h
+
+
+def _browse_viewport(
+    console: Console,
+    state: _BrowseState,
+    *,
+    alt_screen: bool,
+    size: tuple[int, int] | None = None,
+) -> tuple[int, int]:
+    cols, rows = viewport_size(console) if size is None else size
+    state.viewport = (cols, rows)
+    if alt_screen and _is_too_small_for_browse(cols, rows):
+        state.row_offset, state.col_offset = 1, 1
+        return max(1, cols), max(1, rows)
+    reserve = 0 if alt_screen else _PROMPT_RESERVE_ROWS
+    fit_w, fit_h = _target_size_for(cols, rows, reserve_rows=reserve)
+    if alt_screen:
+        state.row_offset, state.col_offset = alt_offsets(cols, rows, fit_w, fit_h)
+    else:
+        state.row_offset, state.col_offset = 1, 1
+    return fit_w, fit_h
 
 
 def _init_browse(
@@ -397,20 +613,20 @@ def _init_browse(
     )
 
 
-def _fit_bounds(cols: int, rows: int) -> tuple[int, int]:
+def _fit_bounds(cols: int, rows: int, *, reserve_rows: int = _PROMPT_RESERVE_ROWS) -> tuple[int, int]:
     return (
         max(NARROW_MIN_W, min(FULL_MIN_W, cols)),
-        max(NARROW_MIN_H, min(FULL_MIN_H, rows - _PROMPT_RESERVE_ROWS)),
+        max(NARROW_MIN_H, min(FULL_MIN_H, rows - reserve_rows)),
     )
 
 
-def _target_size_for(cols: int, rows: int) -> tuple[int, int]:
-    layout = build_layout(*_fit_bounds(cols, rows))
+def _target_size_for(cols: int, rows: int, *, reserve_rows: int = _PROMPT_RESERVE_ROWS) -> tuple[int, int]:
+    layout = build_layout(*_fit_bounds(cols, rows, reserve_rows=reserve_rows))
     return layout.width, layout.height
 
 
-def _target_size(console: Console) -> tuple[int, int]:
-    return _target_size_for(*viewport_size(console))
+def _target_size(console: Console, *, reserve_rows: int = _PROMPT_RESERVE_ROWS) -> tuple[int, int]:
+    return _target_size_for(*viewport_size(console), reserve_rows=reserve_rows)
 
 
 def _consume_resize(caught: list[int]) -> bool:
@@ -429,13 +645,23 @@ def _clear_region(out: IO[str], height: int) -> None:
         out.write(f"\x1b[{height}A\r\x1b[0J")
 
 
-def _cascade_browse_canvas(
+def _stroke_diff(
+    runtime: _BrowseRuntime,
+    old: cv.DeckCanvas | None,
+    new: cv.DeckCanvas,
+    state: _BrowseState,
+) -> str:
+    if runtime.alt_screen:
+        return cv.strokes_abs(old, new, runtime.pen, row_offset=state.row_offset, col_offset=state.col_offset)
+    return cv.strokes(old, new, runtime.pen)
+
+
+def _animate_browse_canvas(
     runtime: _BrowseRuntime,
     shown: cv.DeckCanvas,
     target: cv.DeckCanvas,
-    *,
-    ltr: bool,
-    clear_inline: bool,
+    state: _BrowseState,
+    spec: _TransitionRun,
 ) -> tuple[cv.DeckCanvas, bool]:
     began = due = time.monotonic()
     current = shown
@@ -444,19 +670,52 @@ def _cascade_browse_canvas(
         if tty_io.key_ready(runtime.keys, 0.0):
             break
         elapsed = time.monotonic() - began
-        progress = (elapsed + _TICK) / BROWSE_CASCADE_DURATION
+        progress = (elapsed + _TICK) / spec.duration
         if progress >= 1.0:
             break
-        blended = ledger_tile_cascade(shown, target, progress, ltr=ltr)
-        prefix = clear_kitty() if not cleared and clear_inline else ""
+        if spec.plan is not None:
+            blended = run_transition(shown, target, progress, spec.plan, ltr=spec.ltr)
+        else:
+            blended = ledger_tile_cascade(shown, target, progress, ltr=spec.ltr)
+        prefix = clear_kitty() if not cleared and spec.clear_inline else ""
         cleared = True
-        runtime.out.write(f"{tty_io.HOLD}{prefix}{cv.strokes(current, blended, runtime.pen)}{tty_io.RELEASE}")
+        diff = _stroke_diff(runtime, current, blended, state)
+        runtime.out.write(f"{tty_io.HOLD}{prefix}{diff}{tty_io.RELEASE}")
         runtime.out.flush()
         current = blended
         due = max(due + _TICK, time.monotonic() - _TICK)
         if tty_io.key_ready(runtime.keys, due - time.monotonic()):
             break
     return current, cleared
+
+
+def _run_browse_transition(
+    runtime: _BrowseRuntime,
+    shown: cv.DeckCanvas | None,
+    target: cv.DeckCanvas,
+    state: _BrowseState,
+    *,
+    clear_inline: bool,
+) -> tuple[cv.DeckCanvas | None, bool]:
+    if shown is None or shown.width != target.width or shown.height != target.height:
+        return shown, False
+    if state.entry_transition == "cassette":
+        if CASSETTE_TO_SHOW_DURATION <= 0.0:
+            return shown, False
+        plan = cassette_to_show_plan(target.width, target.height)
+        spec = _TransitionRun(
+            plan=plan, duration=CASSETTE_TO_SHOW_DURATION, ltr=True, clear_inline=clear_inline
+        )
+        return _animate_browse_canvas(runtime, shown, target, state, spec)
+    if state.entry_transition == "open" and OPEN_CASCADE_DURATION > 0.0:
+        spec = _TransitionRun(plan=None, duration=OPEN_CASCADE_DURATION, ltr=True, clear_inline=clear_inline)
+        return _animate_browse_canvas(runtime, shown, target, state, spec)
+    if state.sweep_ltr is not None and BROWSE_CASCADE_DURATION > 0.0:
+        spec = _TransitionRun(
+            plan=None, duration=BROWSE_CASCADE_DURATION, ltr=state.sweep_ltr, clear_inline=clear_inline
+        )
+        return _animate_browse_canvas(runtime, shown, target, state, spec)
+    return shown, False
 
 
 def _paint_browse_frame(
@@ -466,24 +725,27 @@ def _paint_browse_frame(
     *,
     opts: RenderOptions,
 ) -> cv.DeckCanvas:
+    if runtime.alt_screen and _is_too_small_for_browse(*state.viewport):
+        picture = _render_browse_too_small(opts.width, opts.height)
+        prefix = clear_kitty() if state.proto == "kitty" else ""
+        diff = _stroke_diff(runtime, shown, picture, state)
+        runtime.out.write(f"{tty_io.HOLD}{prefix}{diff}{tty_io.RELEASE}")
+        runtime.out.flush()
+        return picture
     picture = render_show(state.snap, at=None, options=opts)
     clear_inline = state.proto == "kitty"
-    current = shown
-    cleared = False
-    if (
-        state.sweep_ltr is not None
-        and shown is not None
-        and shown.width == picture.width
-        and shown.height == picture.height
-        and BROWSE_CASCADE_DURATION > 0.0
-    ):
-        current, cleared = _cascade_browse_canvas(
-            runtime, shown, picture, ltr=state.sweep_ltr, clear_inline=clear_inline
-        )
+    current, cleared = _run_browse_transition(runtime, shown, picture, state, clear_inline=clear_inline)
     prefix = clear_kitty() if clear_inline and not cleared else ""
-    runtime.out.write(f"{tty_io.HOLD}{prefix}{cv.strokes(current, picture, runtime.pen)}{tty_io.RELEASE}")
+    diff = _stroke_diff(runtime, current, picture, state)
+    runtime.out.write(f"{tty_io.HOLD}{prefix}{diff}{tty_io.RELEASE}")
     if opts.inline_images:
-        _place_inline_images(runtime.out, picture, state.snap, media=runtime.media, protocol=state.proto)
+        abs_offset = (state.row_offset, state.col_offset) if runtime.alt_screen else None
+        _place_inline_images(
+            runtime.out,
+            picture,
+            state.snap,
+            _InlineTarget(media=runtime.media, protocol=state.proto, abs_offset=abs_offset),
+        )
     runtime.out.flush()
     return picture
 
@@ -495,7 +757,7 @@ def _handle_browse_key(
     *,
     on_inspect: Callable[[DeckSnapshot], str | None] | None,
     env: Mapping[str, str] | None,
-) -> bool:
+) -> tuple[bool, bool]:
     state.sweep_ltr = None
     if key in ("j", "n", "DOWN", "RIGHT") and len(state.ids) > 1:
         state.pos = (state.pos + 1) % len(state.ids)
@@ -503,31 +765,31 @@ def _handle_browse_key(
             load_snapshot(state.ids[state.pos]), row_index=state.pos, row_total=len(state.ids)
         )
         state.sweep_ltr = True
-        return False
+        return True, False
     if key in ("k", "p", "UP", "LEFT") and len(state.ids) > 1:
         state.pos = (state.pos - 1) % len(state.ids)
         state.snap = replace(
             load_snapshot(state.ids[state.pos]), row_index=state.pos, row_total=len(state.ids)
         )
         state.sweep_ltr = False
-        return False
+        return True, False
     if key in ("i", "I"):
         if state.proto == "none":
             state.proto = inline_protocol(env, force=True)
         state.inline_on = not state.inline_on
-        return True
+        return True, True
     if key in ("e", "E", "o", "O") and on_inspect is not None:
         with suppress(Exception):
             on_inspect(state.snap)
-    return False
+    return False, False
 
 
-def _teardown_browse(out: IO[str], proto: InlineProtocol) -> None:
+def _teardown_browse(out: IO[str], proto: InlineProtocol, *, alt_screen: bool) -> None:
     if proto == "kitty":
         with suppress(OSError):
             out.write(clear_kitty())
     with suppress(OSError):
-        out.write(tty_io.RESTORE_TTY)
+        out.write(tty_io.RELEASE + tty_io.PLAIN if alt_screen else tty_io.RESTORE_TTY)
         out.flush()
 
 
@@ -673,29 +935,42 @@ def _place_inline_images(
     out: IO[str],
     canvas: cv.DeckCanvas,
     snapshot: DeckSnapshot,
-    *,
-    media: MediaLoader | None,
-    protocol: InlineProtocol,
+    target: _InlineTarget,
 ) -> None:
-    if media is None or protocol == "none" or not canvas.slots:
+    if target.media is None or target.protocol == "none" or not canvas.slots:
         return
     for idx, slot in enumerate(canvas.slots, start=1):
-        png = media(snapshot, slot.kind, slot.width * _CELL_PX_W, slot.height * _CELL_PX_H)
+        png = target.media(snapshot, slot.kind, slot.width * _CELL_PX_W, slot.height * _CELL_PX_H)
         if not png:
             continue
         seq = (
             encode_kitty(png, cols=slot.width, rows=slot.height, image_id=idx)
-            if protocol == "kitty"
+            if target.protocol == "kitty"
             else encode_iterm2(png, cols=slot.width, rows=slot.height)
         )
         if not seq:
             continue
-        dy = canvas.height - slot.row
-        out.write(f"\x1b[{dy}A\x1b[{slot.col + 1}G{seq}\x1b[{dy}B\r")
+        if target.abs_offset is not None:
+            row_off, col_off = target.abs_offset
+            out.write(f"\x1b[{row_off + slot.row};{col_off + slot.col}H{seq}")
+        else:
+            dy = canvas.height - slot.row
+            out.write(f"\x1b[{dy}A\x1b[{slot.col + 1}G{seq}\x1b[{dy}B\r")
 
 
 def _keys_fd() -> int | None:
     return tty_io.stdin_fd()
+
+
+def _read_escape_key(keys: int) -> str:
+    if not tty_io.key_ready(keys, _ESC_SEQ_WAIT_S):
+        return "\x1b"
+    try:
+        rest = os.read(keys, 2)
+    except OSError:
+        return "\x1b"
+    arrows = {b"[A": "UP", b"[B": "DOWN", b"[C": "RIGHT", b"[D": "LEFT"}
+    return arrows.get(rest, "\x1b")
 
 
 def _read_key(keys: int, *, timeout: float) -> str | None:
@@ -704,13 +979,9 @@ def _read_key(keys: int, *, timeout: float) -> str | None:
     try:
         first = os.read(keys, 1)
     except OSError:
-        return None
+        return _KEY_EOF
     if not first:
-        return None
+        return _KEY_EOF
     if first == b"\x1b":
-        if tty_io.key_ready(keys, _ESC_SEQ_WAIT_S):
-            rest = os.read(keys, 2)
-            arrows = {b"[A": "UP", b"[B": "DOWN", b"[C": "RIGHT", b"[D": "LEFT"}
-            return arrows.get(rest, "\x1b")
-        return "\x1b"
-    return first.decode("utf-8", errors="ignore")
+        return _read_escape_key(keys)
+    return first.decode("utf-8", errors="ignore") or None
