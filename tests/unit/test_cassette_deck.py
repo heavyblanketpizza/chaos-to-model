@@ -548,6 +548,7 @@ def _seed_workspace(root: Path) -> tuple[Workspace, QaPairRow]:
 
 def _watch_pty(master: int, received: bytearray, done: threading.Event) -> None:
     while True:
+        was_done = done.is_set()
         if select.select([master], [], [], 0.02)[0]:
             try:
                 chunk = os.read(master, 65536)
@@ -556,7 +557,7 @@ def _watch_pty(master: int, received: bytearray, done: threading.Event) -> None:
             if not chunk:
                 return
             received.extend(chunk)
-        elif done.is_set():
+        elif was_done:
             return
 
 
@@ -595,10 +596,10 @@ def _run_in_pty(
     finally:
         if writer is not None:
             writer.join(timeout=5)
+        os.close(slave)
         done.set()
         watcher.join(timeout=5)
         os.close(master)
-        os.close(slave)
     return received.decode("utf-8", errors="replace")
 
 
@@ -1410,8 +1411,9 @@ def test_cassette_progress_pty_blits_kitty_live_page_once_and_clears_on_exit(
 def test_cli_make_help_and_show_flags(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     help_res = _CLI.invoke(app, ["make", "--help"])
     assert help_res.exit_code == 0
-    assert "--show" in help_res.output
-    assert "--no-show" in help_res.output
+    plain_help = _ANSI_ALL.sub("", help_res.output)
+    assert "--show" in plain_help
+    assert "--no-show" in plain_help
 
     root = tmp_path / "ws"
     Workspace.init(root)
@@ -2071,6 +2073,7 @@ def test_a7_sigterm_during_act3_restores_tty_before_terminating() -> None:
         deadline = time.monotonic() + 5.0
         sent = False
         while time.monotonic() < deadline:
+            exited = sent and proc.poll() is not None
             if select.select([master], [], [], 0.05)[0]:
                 try:
                     chunk = os.read(master, 65536)
@@ -2083,7 +2086,7 @@ def test_a7_sigterm_during_act3_restores_tty_before_terminating() -> None:
                 if not sent and tty_io.ALT_ENTER in decoded and "J-CARD" in _ANSI_ALL.sub("", decoded):
                     os.kill(proc.pid, signal.SIGTERM)
                     sent = True
-            elif sent and proc.poll() is not None:
+            elif exited:
                 break
         rc = proc.wait(timeout=5)
     finally:

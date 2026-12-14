@@ -295,6 +295,7 @@ def _run_in_pty(
 
     def watch() -> None:
         while True:
+            was_done = done.is_set()
             if select.select([master], [], [], 0.02)[0]:
                 try:
                     chunk = os.read(master, 65536)
@@ -303,7 +304,7 @@ def _run_in_pty(
                 if not chunk:
                     return
                 received.extend(chunk)
-            elif done.is_set():
+            elif was_done:
                 return
 
     def feeder() -> None:
@@ -326,10 +327,10 @@ def _run_in_pty(
             stream.flush()
     finally:
         writer.join(timeout=5)
+        os.close(slave)
         done.set()
         watcher.join(timeout=5)
         os.close(master)
-        os.close(slave)
     return received.decode("utf-8", errors="replace")
 
 
@@ -1090,6 +1091,7 @@ def test_interactive_browse_show_runs_ledger_tile_cascade_when_unhurried(
 
     def watch() -> None:
         while True:
+            was_done = done.is_set()
             if select.select([master], [], [], 0.02)[0]:
                 try:
                     chunk = os.read(master, 65536)
@@ -1098,7 +1100,7 @@ def test_interactive_browse_show_runs_ledger_tile_cascade_when_unhurried(
                 if not chunk:
                     return
                 received.extend(chunk)
-            elif done.is_set():
+            elif was_done:
                 return
 
     def feeder() -> None:
@@ -1120,10 +1122,10 @@ def test_interactive_browse_show_runs_ledger_tile_cascade_when_unhurried(
             stream.flush()
     finally:
         writer.join(timeout=5)
+        os.close(slave)
         done.set()
         watcher.join(timeout=5)
         os.close(master)
-        os.close(slave)
 
     raw = received.decode("utf-8", errors="replace")
     assert raw.count("\x1b[?2026h") >= 5
