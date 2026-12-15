@@ -6,6 +6,7 @@ import logging
 import os
 import signal
 import sys
+import termios
 import threading
 import time
 from collections import deque
@@ -21,6 +22,12 @@ from chaos_to_model.adapters.deck_media import clear_kitty, encode_iterm2, encod
 from chaos_to_model.cli import _tty as tty_io
 from chaos_to_model.cli.deck import canvas as cv
 from chaos_to_model.cli.deck import palette as pal
+from chaos_to_model.cli.deck.boot_scene import (
+    BootRuntimeInfo,
+    BootScreenState,
+    default_boot_checks,
+    render_opening_boot,
+)
 from chaos_to_model.cli.deck.cassette_model import (
     CASSETTE_FULL_H,
     CASSETTE_FULL_W,
@@ -29,29 +36,37 @@ from chaos_to_model.cli.deck.cassette_model import (
     CassetteState,
     Rect,
     ReelStyle,
+    TransportMode,
 )
 from chaos_to_model.cli.deck.cassette_scene import render_cassette
+from chaos_to_model.cli.deck.fft_engine import RtaFftState
 from chaos_to_model.cli.deck.live_scene import LIVE_HEIGHT, LIVE_MIN_W, LiveDeckState, render_live
 from chaos_to_model.cli.deck.telemetry import CassetteTracker
 from chaos_to_model.cli.deck.terminal import (
-    BrowseRequest as TerminalBrowseRequest,
-)
-from chaos_to_model.cli.deck.terminal import (
+    KEY_EOF,
+    InitialTransition,
     InlineProtocol,
     MediaLoader,
     alt_offsets,
     browse_show,
+    browse_verify,
     can_browse_interactive,
     deck_mode,
     inline_protocol,
+    keys_fd,
+    read_key,
     reel_style,
     viewport_size,
+)
+from chaos_to_model.cli.deck.terminal import (
+    BrowseRequest as TerminalBrowseRequest,
 )
 from chaos_to_model.cli.deck.transition import (
     OPENING_TO_CASSETTE_DURATION,
     opening_to_cassette_plan,
     run_transition,
 )
+from chaos_to_model.cli.deck.verify_scene import VerifyState
 from chaos_to_model.cli.opening import scene as opening_scene
 
 if TYPE_CHECKING:
@@ -63,15 +78,28 @@ type _Geom = tuple[int, int, int, int, int, int]
 type _ImageKey = tuple[str, int, str, tuple[str, ...], int, int, int, int]
 type _ModeKind = Literal["none", "cassette", "compact", "mini"]
 type PostShowFactory = Callable[[], BrowseRequest | TerminalBrowseRequest | None]
+type PostVerifyFactory = Callable[[], VerifyState | None]
 type _SignalHandler = Callable[[int, FrameType | None], object] | int | signal.Handlers | None
 
-ACT1_DURATION = 1.2
+ACT1_DURATION = 3.2
+_ACT1_BANNER_LOCK_FRAC = 0.36
 ACT2_DURATION = OPENING_TO_CASSETTE_DURATION
-SETTLE_HOLD_DURATION = 0.65
+SETTLE_HOLD_DURATION = 0.20
 
 _ACT1_TICK = 1.0 / 30.0
 _ACT2_TICK = 1.0 / 30.0
 _LIVE_TICK = 0.05
+_FLIP_TICK = 1.0 / 60.0
+_SETTLE_KEY_TIMEOUT_S = 0.25
+_INSPECT_KEYS = frozenset(("i", "I", "e", "E", "\r", "\n"))
+_VERIFY_KEYS = frozenset(("v", "V"))
+_SETTLED_QUIT_KEYS = frozenset(("q", "Q", "\x1b", "\x03"))
+_FFT_RATE_NORM = 12.0
+_ACT_STANDBY = 0.15
+_ACT_DONE = 0.50
+_ACT_BASE = 0.58
+_ACT_RATE_SPAN = 0.42
+_ACT_MIN = 0.20
 _JOIN_TIMEOUT_S = 1.5
 _CLOSE_LOCK_TIMEOUT_S = 0.3
 _OPENING_ENV = "C2M_OPENING"
@@ -285,6 +313,7 @@ class BrowseRequest:
     initial_id: str | None = None
     inline_images: bool | None = None
     on_inspect: Callable[[DeckSnapshot], str | None] | None = None
+    load_verify: PostVerifyFactory | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,6 +326,7 @@ class SessionConfig:
     profile: str = ""
     sandbox: bool = True
     post_show: PostShowFactory | None = None
+    post_verify: PostVerifyFactory | None = None
     skip_opening: bool = False
     env: Mapping[str, str] | None = None
 
@@ -359,12 +389,24 @@ def _build_media_loader(req: BrowseRequest) -> MediaLoader | None:
     return _load
 
 
+def _cassette_activity(state: CassetteState) -> float:
+    if state.mode == "standby":
+        return _ACT_STANDBY
+    if state.mode == "done":
+        return _ACT_DONE
+    rate_u = cv.clamp(state.recent_rate / _FFT_RATE_NORM)
+    return cv.clamp(_ACT_BASE + _ACT_RATE_SPAN * rate_u, _ACT_MIN, 1.0)
+
+
 def _materialize_browse_request(
     raw: BrowseRequest | TerminalBrowseRequest,
     console: Console,
+    *,
+    default_verify: PostVerifyFactory | None = None,
 ) -> TerminalBrowseRequest | None:
     if isinstance(raw, TerminalBrowseRequest):
-        return replace(raw, console=console, still=False)
+        load_verify = raw.load_verify if raw.load_verify is not None else default_verify
+        return replace(raw, console=console, still=False, load_verify=load_verify)
     target_id = _resolve_initial_id(raw)
     if target_id is None:
         return None
@@ -372,6 +414,7 @@ def _materialize_browse_request(
     row_ids = tuple(raw.load_ids(snapshot.table))
     if not row_ids:
         row_ids = (snapshot.row_full or snapshot.row_id,)
+    load_verify = raw.load_verify if raw.load_verify is not None else default_verify
     return TerminalBrowseRequest(
         snapshot=snapshot,
         console=console,
@@ -381,6 +424,7 @@ def _materialize_browse_request(
         images=raw.inline_images,
         media=_build_media_loader(raw),
         on_inspect=raw.on_inspect,
+        load_verify=load_verify,
     )
 
 
@@ -427,6 +471,7 @@ class CassetteSession:
         self._use_inline = self._proto != "none"
         self._reel_style: ReelStyle = reel_style(cfg.env)
         self._pen = cv.pen_for(console)
+        self._rta = RtaFftState(initial_mode="standby")
         self._tracker = CassetteTracker(
             command=cfg.command,
             profile=cfg.profile,
@@ -623,6 +668,28 @@ class CassetteSession:
             out.flush()
             self._alt_entered = True
 
+    def _build_boot_state(self) -> BootScreenState:
+        snap = self._tracker.snapshot(inline_images=self._use_inline, reel_style=self._reel_style)
+        checks = default_boot_checks(
+            BootRuntimeInfo(
+                sandbox=self._config.sandbox,
+                read_model=snap.read_model,
+                gen_model=snap.gen_model,
+                judge_model=snap.judge_model,
+                workspace_label=snap.workspace_label,
+                profile=snap.profile,
+                signer_fp=snap.signer_fp,
+            )
+        )
+        n_docs = len(snap.docs) or len(self._config.input_paths)
+        doc_part = f"{n_docs} inputs · " if n_docs > 0 else ""
+        tape_note = f"spooling manifest · {doc_part}arming deck"
+        return BootScreenState(
+            command=self._config.command,
+            checks=checks,
+            tape_note=tape_note,
+        )
+
     def _run_act1(self) -> tuple[cv.DeckCanvas | None, Rect | None, _Geom | None]:
         if _should_skip_opening(self._config):
             return None, None, None
@@ -636,9 +703,7 @@ class CassetteSession:
         opening_sc = opening_scene.scene(
             opening_scene.Layout.FULL, time.time_ns(), caption=self._config.command
         )
-        bx = max(0, (w - opening_sc.width) // 2)
-        by = max(0, (h - opening_sc.height) // 2)
-        banner_rect: Rect = (bx, by, opening_sc.width, opening_sc.height)
+        boot_state = self._build_boot_state()
 
         began = due = time.monotonic()
         prev: cv.DeckCanvas | None = None
@@ -648,10 +713,20 @@ class CassetteSession:
                 return None, None, None
             elapsed = time.monotonic() - began
             last = ACT1_DURATION <= 0.0 or elapsed >= ACT1_DURATION
-            at = None if last else (elapsed / ACT1_DURATION) * opening_sc.end
+            progress = 1.0 if last else cv.clamp(elapsed / ACT1_DURATION)
+            at = (
+                None
+                if last or progress >= _ACT1_BANNER_LOCK_FRAC
+                else (progress / _ACT1_BANNER_LOCK_FRAC) * opening_sc.end
+            )
             picture = opening_scene.frame(opening_sc, at)
-            canvas = cv.DeckCanvas(w, h, fill_bg=pal.BG)
-            cv.paint_opening_frame(canvas, picture, x=bx, y=by)
+            canvas, banner_rect = render_opening_boot(
+                picture,
+                boot_state,
+                width=w,
+                height=h,
+                progress=progress,
+            )
             self._write_abs_frame(prev, canvas, row_offset=row_off, col_offset=col_off)
             prev = canvas
             if last:
@@ -676,7 +751,8 @@ class CassetteSession:
         geom: _Geom = (cols, rows, w, h, row_off, col_off)
 
         state = self._tracker.snapshot(inline_images=self._use_inline, reel_style=self._reel_style)
-        target = render_cassette(state, width=w, height=h)
+        fft_snap = self._rta.step(state.now, mode=state.mode, activity=_cassette_activity(state))
+        target = render_cassette(replace(state, fft_snapshot=fft_snap), width=w, height=h)
 
         if opening_canvas is None or banner_rect is None or opening_geom != geom or ACT2_DURATION <= 0.0:
             with self._draw_lock:
@@ -730,22 +806,25 @@ class CassetteSession:
             worker.join(timeout=_JOIN_TIMEOUT_S)
 
     def _render_loop(self) -> None:
-        while not self._stop_evt.wait(_LIVE_TICK):
-            self._paint_live_tick()
+        tick = _LIVE_TICK
+        while not self._stop_evt.wait(tick):
+            mode = self._paint_live_tick()
+            tick = _FLIP_TICK if mode == "flip" else _LIVE_TICK
 
-    def _paint_live_tick(self) -> None:
+    def _paint_live_tick(self) -> TransportMode | None:
         with self._draw_lock:
             if not self._alt_entered:
-                return
+                return None
             cols, rows = viewport_size(self._console)
             if cols >= CASSETTE_MIN_W and rows >= CASSETTE_MIN_H:
-                self._paint_cassette_locked(cols, rows)
-            elif cols >= LIVE_MIN_W and rows >= LIVE_HEIGHT:
+                return self._paint_cassette_locked(cols, rows)
+            if cols >= LIVE_MIN_W and rows >= LIVE_HEIGHT:
                 self._paint_compact_locked(cols, rows)
             else:
                 self._paint_mini_locked(cols, rows)
+            return None
 
-    def _paint_cassette_locked(self, cols: int, rows: int) -> None:
+    def _paint_cassette_locked(self, cols: int, rows: int) -> TransportMode:
         w, h = _cassette_canvas_size(cols, rows)
         row_off, col_off = alt_offsets(cols, rows, w, h)
         geom: _Geom = (cols, rows, w, h, row_off, col_off)
@@ -756,11 +835,13 @@ class CassetteSession:
             self._mode_kind = "cassette"
             self._geom = geom
         state = self._tracker.snapshot(inline_images=self._use_inline, reel_style=self._reel_style)
-        picture = render_cassette(state, width=w, height=h)
+        fft_snap = self._rta.step(state.now, mode=state.mode, activity=_cassette_activity(state))
+        picture = render_cassette(replace(state, fft_snapshot=fft_snap), width=w, height=h)
         self._write_abs_frame_locked(self._shown, picture, row_offset=row_off, col_offset=col_off)
         self._sync_live_page_image_locked(picture, state, row_offset=row_off, col_offset=col_off)
         self._shown = picture
         self._last_cassette_canvas = picture
+        return state.mode
 
     def _paint_compact_locked(self, cols: int, rows: int) -> None:
         picture = render_live(self._tracker.live_state(), width=cols)
@@ -890,31 +971,200 @@ class CassetteSession:
         self._paint_live_tick()
         self._maybe_run_act4()
 
+    def _wait_for_settled_action(
+        self,
+        console: Console,
+        *,
+        can_inspect: bool = True,
+        can_verify: bool = False,
+    ) -> Literal["inspect", "verify", "quit"]:
+        keys = keys_fd()
+        if keys is None:
+            return "quit"
+        last_size = viewport_size(console)
+        try:
+            with tty_io.held_signals() as caught, tty_io.cbreak_keys(keys):
+                try:
+                    while not any(sig != tty_io.RESIZED for sig in caught):
+                        cur_size = viewport_size(console)
+                        if tty_io.RESIZED in caught or cur_size != last_size:
+                            caught[:] = [sig for sig in caught if sig != tty_io.RESIZED]
+                            last_size = cur_size
+                            self._paint_live_tick()
+                        key = read_key(keys, timeout=_SETTLE_KEY_TIMEOUT_S)
+                        if key is None:
+                            continue
+                        if can_inspect and key in _INSPECT_KEYS:
+                            return "inspect"
+                        if can_verify and key in _VERIFY_KEYS:
+                            return "verify"
+                        if key == KEY_EOF or key in _SETTLED_QUIT_KEYS:
+                            return "quit"
+                finally:
+                    caught[:] = [sig for sig in caught if sig != signal.SIGINT]
+        except (OSError, termios.error):
+            return "quit"
+        return "quit"
+
+    def _repaint_settled_cassette(self) -> None:
+        with self._draw_lock:
+            self._shown = None
+            self._placed_image_key = None
+            self._write_clear_locked()
+        self._paint_live_tick()
+
+    def _prepare_post_actions(
+        self,
+        browse_console: Console,
+    ) -> tuple[TerminalBrowseRequest | None, PostVerifyFactory | None]:
+        raw_req = self._config.post_show() if self._config.post_show is not None else None
+        term_req = (
+            _materialize_browse_request(raw_req, browse_console, default_verify=self._config.post_verify)
+            if raw_req is not None
+            else None
+        )
+        raw_verify = self._config.post_verify or (term_req.load_verify if term_req is not None else None)
+        cached_verify: list[VerifyState | None] = []
+
+        def _cached_loader() -> VerifyState | None:
+            if raw_verify is None:
+                return None
+            if not cached_verify:
+                cached_verify.append(raw_verify())
+            return cached_verify[0]
+
+        snap = self._tracker.snapshot(inline_images=self._use_inline, reel_style=self._reel_style)
+        verify_loader: PostVerifyFactory | None = None
+        if raw_verify is not None and (snap.can_verify_export or _cached_loader() is not None):
+            verify_loader = _cached_loader
+        if term_req is not None:
+            term_req = replace(term_req, load_verify=verify_loader)
+        return term_req, verify_loader
+
+    def _run_settled_show(
+        self,
+        term_req: TerminalBrowseRequest,
+        *,
+        from_cassette: bool,
+        transition_shown: bool,
+    ) -> tuple[Literal["quit", "back"], bool]:
+        if from_cassette:
+            with self._draw_lock:
+                self._clear_live_image_locked()
+                initial_canvas = self._last_cassette_canvas if self._mode_kind == "cassette" else None
+        else:
+            with self._draw_lock:
+                self._write_clear_locked()
+            initial_canvas = None
+        transition: InitialTransition = (
+            "cassette" if from_cassette and not transition_shown and initial_canvas is not None else "none"
+        )
+        next_shown = transition_shown or transition == "cassette"
+        outcome = browse_show(
+            term_req,
+            env=self._env,
+            initial_canvas=initial_canvas,
+            initial_transition=transition,
+            alt_screen=True,
+            allow_back=True,
+        )
+        return outcome, next_shown
+
+    def _run_settled_verify(
+        self,
+        browse_console: Console,
+        load_verify: PostVerifyFactory,
+        *,
+        allow_show: bool,
+    ) -> Literal["quit", "back", "show"] | None:
+        verify_state = load_verify()
+        if verify_state is None:
+            return None
+        with self._draw_lock:
+            self._clear_live_image_locked()
+            initial_canvas = self._last_cassette_canvas if self._mode_kind == "cassette" else None
+        return browse_verify(
+            replace(
+                verify_state,
+                interactive=True,
+                can_return_to_cassette=True,
+                can_return_to_show=allow_show,
+            ),
+            browse_console,
+            env=self._env,
+            initial_canvas=initial_canvas,
+            alt_screen=True,
+            allow_back=True,
+            allow_show=allow_show,
+        )
+
     def _maybe_run_act4(self) -> None:
-        if self._config.post_show is None:
+        if self._config.post_show is None and self._config.post_verify is None:
             return
         browse_console = self._browse_console()
         if not can_browse_interactive(browse_console, env=self._env):
             return
         with suppress(KeyboardInterrupt):
-            raw_req = self._config.post_show()
-            if raw_req is None:
+            term_req, load_verify = self._prepare_post_actions(browse_console)
+            if term_req is None and load_verify is None:
                 return
-            term_req = _materialize_browse_request(raw_req, browse_console)
-            if term_req is None:
-                return
-            if SETTLE_HOLD_DURATION > 0.0:
-                time.sleep(SETTLE_HOLD_DURATION)
-            with self._draw_lock:
-                self._clear_live_image_locked()
-                initial_canvas = self._last_cassette_canvas if self._mode_kind == "cassette" else None
-            browse_show(
-                term_req,
-                env=self._env,
-                initial_canvas=initial_canvas,
-                initial_transition="cassette",
-                alt_screen=True,
-            )
+            snap = self._tracker.snapshot(inline_images=self._use_inline, reel_style=self._reel_style)
+            want_show = term_req is not None
+            want_verify = load_verify is not None
+            if (want_show and not snap.can_show_rows) or (want_verify and not snap.can_verify_export):
+                self._tracker.mark_settled(
+                    export_id=snap.export_id,
+                    can_show_rows=want_show or snap.can_show_rows,
+                    can_verify_export=want_verify or snap.can_verify_export,
+                )
+                self._paint_live_tick()
+            self._run_settled_loop(browse_console, term_req, load_verify)
+
+    def _run_settled_loop(
+        self,
+        browse_console: Console,
+        term_req: TerminalBrowseRequest | None,
+        load_verify: PostVerifyFactory | None,
+    ) -> None:
+        transition_shown = False
+        next_view: Literal["cassette", "show", "verify"] = "cassette"
+        from_cassette = True
+        while True:
+            if next_view == "cassette":
+                action = self._wait_for_settled_action(
+                    browse_console,
+                    can_inspect=term_req is not None,
+                    can_verify=load_verify is not None,
+                )
+                if action == "quit":
+                    return
+                from_cassette = True
+                next_view = "show" if action == "inspect" else "verify"
+            elif next_view == "show" and term_req is not None:
+                outcome, transition_shown = self._run_settled_show(
+                    term_req,
+                    from_cassette=from_cassette,
+                    transition_shown=transition_shown,
+                )
+                if outcome != "back":
+                    return
+                self._repaint_settled_cassette()
+                next_view = "cassette"
+            else:
+                v_outcome = (
+                    self._run_settled_verify(browse_console, load_verify, allow_show=term_req is not None)
+                    if load_verify is not None
+                    else None
+                )
+                if v_outcome == "quit":
+                    return
+                if v_outcome == "show" and term_req is not None:
+                    from_cassette = False
+                    next_view = "show"
+                else:
+                    if v_outcome == "back":
+                        self._repaint_settled_cassette()
+                    next_view = "cassette"
 
 
 @contextmanager
@@ -927,6 +1177,7 @@ def cassette_progress(  # noqa: PLR0913
     profile: str = "",
     sandbox: bool = True,
     post_show: PostShowFactory | None = None,
+    post_verify: PostVerifyFactory | None = None,
     skip_opening: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> Generator[CassetteTracker]:
@@ -938,6 +1189,7 @@ def cassette_progress(  # noqa: PLR0913
         profile=profile,
         sandbox=sandbox,
         post_show=post_show,
+        post_verify=post_verify,
         skip_opening=skip_opening,
         env=env,
     )
@@ -952,6 +1204,7 @@ __all__ = [
     "BrowseRequest",
     "CassetteSession",
     "PostShowFactory",
+    "PostVerifyFactory",
     "SessionConfig",
     "can_cassette_deck",
     "cassette_progress",

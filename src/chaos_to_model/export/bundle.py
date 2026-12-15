@@ -166,12 +166,111 @@ class Verification:
     signed_by: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class ExportFileEntry:
+    path: str
+    size_bytes: int
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class ExportAudit:
+    directory: Path
+    verification: Verification
+    profile: str
+    toolkit: str
+    documents: int
+    works: int
+    chars: int
+    rows_by_split: Mapping[str, int]
+    sets_by_kind: Mapping[str, int]
+    image_count: int
+    set_assets: int
+    languages: Mapping[str, int]
+    models: tuple[str, ...]
+    entries: tuple[ExportFileEntry, ...]
+    signature_present: bool
+    signature_bytes: int
+    total_bytes: int
+
+
 class _Verifiable(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     format: str = Field(pattern=r"^chaos-to-model/export/\d+$")
     files: tuple[ExportFile, ...]
     signed_by: str | None
+
+
+class _AuditShard(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    path: str
+    rows: int | None = None
+
+
+class _AuditDoc(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    work_id: str = ""
+    chars: int = 0
+
+
+class _AuditSet(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    splits: dict[str, int] = Field(default_factory=dict[str, int])
+
+
+class _AuditSets(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    sets: tuple[_AuditSet, ...] = ()
+    assets: tuple[ExportFile, ...] = ()
+
+
+class _AuditRecipe(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    generators: tuple[str, ...] = ()
+
+
+class _AuditMetadata(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    models: tuple[str, ...] = ()
+
+
+class _AuditAgreement(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    judge: str
+
+
+class _AuditJudge(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    judges: tuple[_AuditAgreement, ...] = ()
+
+
+class _AuditSummary(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    profile: str = ""
+    toolkit: str = ""
+    shards: tuple[_AuditShard, ...] = ()
+    documents: tuple[_AuditDoc, ...] = ()
+    languages: dict[str, int] = Field(default_factory=dict[str, int])
+    image_count: int = 0
+    sets: _AuditSets | None = None
+    synthesis: tuple[_AuditRecipe, ...] = ()
+    metadata: _AuditMetadata = Field(default_factory=_AuditMetadata)
+    judge: _AuditJudge | None = None
+
+
+class _Auditable(_Verifiable):
+    summary: _AuditSummary | None = None
 
 
 @dataclass(slots=True)
@@ -334,6 +433,56 @@ class Exporter:
             export_id=hashlib.sha256(manifest_bytes).hexdigest(),
             files=len(expected),
             signed_by=manifest.signed_by,
+        )
+
+    def audit(self, directory: Path, public_key: Path | None = None) -> ExportAudit:
+        verification = self.verify(directory, public_key=public_key)
+        manifest_bytes = (directory / MANIFEST).read_bytes()
+        parsed = _Auditable.model_validate_json(manifest_bytes)
+        summary = parsed.summary or _AuditSummary()
+        splits = Counter[str]()
+        for shard in summary.shards:
+            splits[shard.path.removeprefix("data/").split("-")[0]] += shard.rows or 0
+        entries = tuple(
+            ExportFileEntry(
+                path=entry.path,
+                size_bytes=(directory / entry.path).stat().st_size,
+                sha256=entry.sha256,
+            )
+            for entry in sorted(parsed.files, key=lambda item: item.path)
+        )
+        sig_path = directory / SIGNATURE
+        signature_present = sig_path.is_file()
+        signature_bytes = sig_path.stat().st_size if signature_present else 0
+        sets = summary.sets or _AuditSets()
+        judge = summary.judge or _AuditJudge()
+        models = tuple(
+            sorted(
+                {
+                    *(gen for recipe in summary.synthesis for gen in recipe.generators),
+                    *summary.metadata.models,
+                    *(agreement.judge for agreement in judge.judges),
+                }
+            )
+        )
+        return ExportAudit(
+            directory=directory,
+            verification=verification,
+            profile=summary.profile,
+            toolkit=summary.toolkit,
+            documents=len(summary.documents),
+            works=len({doc.work_id for doc in summary.documents}),
+            chars=sum(doc.chars for doc in summary.documents),
+            rows_by_split=dict(sorted(splits.items())),
+            sets_by_kind=dict(sorted((each.name, sum(each.splits.values())) for each in sets.sets)),
+            image_count=summary.image_count,
+            set_assets=len(sets.assets),
+            languages=dict(sorted(summary.languages.items())),
+            models=models,
+            entries=entries,
+            signature_present=signature_present,
+            signature_bytes=signature_bytes,
+            total_bytes=sum(entry.size_bytes for entry in entries) + len(manifest_bytes) + signature_bytes,
         )
 
     def _recheck(self, final: Path, key: Path | None, export_id: str) -> None:

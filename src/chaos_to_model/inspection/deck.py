@@ -55,6 +55,7 @@ _EPUB_BLOCK_STEP = 0.14
 _EPUB_MAX_TEXT_BOXES = 4
 _MIN_WORD_LEN = 2
 _TIMES = "\u00d7"
+PAGED_MEDIA_TYPES: frozenset[str] = frozenset({"pdf", "jpeg", "png", "tiff", "webp"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +117,8 @@ class DeckVisualProof:
     caption: str
     y_frac: float
     asset_path: Path | None = None
+    y0_frac: float | None = None
+    y1_frac: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +131,8 @@ class DeckTextProof:
     box_str: str
     precision: str
     y_frac: float
+    y0_frac: float | None = None
+    y1_frac: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -445,7 +450,7 @@ def _build_qa_snapshot(frame: _DocFrame, row: Mapping[str, Any]) -> DeckSnapshot
         page_engine=page.page_engine,
         elements=elements,
         stage_index=16 if judge.judged else (15 if has_vetting else 14),
-        can_render_page=doc.media_type == "pdf" or page_asset_path is not None,
+        can_render_page=doc.media_type in PAGED_MEDIA_TYPES or page_asset_path is not None,
         page_asset_path=page_asset_path,
     )
 
@@ -493,6 +498,7 @@ def _build_generic_snapshot(
             or row_id
         )
     )
+    row_y0, row_y1 = _y_span_from_row(row.get("bbox"), page.height_pt)
     text_proof = (
         DeckTextProof(
             ref=self_ref or f"{table}:{row_id[:8]}",
@@ -501,6 +507,8 @@ def _build_generic_snapshot(
             box_str=_format_box_from_row(row.get("bbox"), page.width_pt, page.height_pt),
             precision="element" if row.get("bbox") else "page",
             y_frac=_y_frac_from_row(row.get("bbox"), page.height_pt),
+            y0_frac=row_y0,
+            y1_frac=row_y1,
         )
         if row_text
         else None
@@ -556,7 +564,7 @@ def _build_generic_snapshot(
         page_engine=page.page_engine,
         elements=elements,
         stage_index=_STAGE_BY_TABLE.get(table, 6),
-        can_render_page=doc.media_type == "pdf" or page_asset_path is not None,
+        can_render_page=doc.media_type in PAGED_MEDIA_TYPES or page_asset_path is not None,
         page_asset_path=page_asset_path,
     )
 
@@ -877,6 +885,7 @@ def _build_visual_proof(
     size_str = f"{primary.width}{_TIMES}{primary.height} px" if primary.width and primary.height else "asset"
     caption = primary.caption or (match.text if match is not None else f"{primary.role} {primary.anchor}")
     y_frac = max(0.05, min(0.95, ((top + bottom) / 2.0) / max(1.0, height_pt)))
+    y0_frac, y1_frac = _clamp_y_span(top, bottom, height_pt)
     return DeckVisualProof(
         ref=primary.anchor,
         asset_sha256=primary.asset_sha256,
@@ -886,6 +895,8 @@ def _build_visual_proof(
         caption=caption,
         y_frac=y_frac,
         asset_path=primary.path,
+        y0_frac=y0_frac,
+        y1_frac=y1_frac,
     )
 
 
@@ -912,6 +923,7 @@ def _build_text_proof(
     if matched is not None:
         box_str = f"{matched.left:.0f},{matched.top:.0f}→{matched.right:.0f},{matched.bottom:.0f} pt"
         y_frac = max(0.05, min(0.95, ((matched.top + matched.bottom) / 2.0) / max(1.0, height_pt)))
+        y0_frac, y1_frac = _clamp_y_span(matched.top, matched.bottom, height_pt)
         return DeckTextProof(
             ref=matched.ref,
             quote=quote,
@@ -919,6 +931,8 @@ def _build_text_proof(
             box_str=box_str,
             precision="element",
             y_frac=y_frac,
+            y0_frac=y0_frac,
+            y1_frac=y1_frac,
         )
     fallback_box = f"0,0→{width_pt:.0f},{height_pt:.0f} pt"
     return DeckTextProof(
@@ -1190,12 +1204,28 @@ def _format_box_from_row(raw_bbox: object, width_pt: float, height_pt: float) ->
     return f"0,0→{width_pt:.0f},{height_pt:.0f} pt"
 
 
+def _clamp_y_span(top: float, bottom: float, height_pt: float) -> tuple[float, float]:
+    denom = max(1.0, height_pt)
+    lo = min(top, bottom)
+    hi = max(top, bottom)
+    y0 = max(0.0, min(1.0, lo / denom))
+    y1 = max(y0, min(1.0, hi / denom))
+    return y0, y1
+
+
 def _y_frac_from_row(raw_bbox: object, height_pt: float) -> float:
     bbox = _as_map(raw_bbox)
     if bbox is not None and "t" in bbox and "b" in bbox:
         mid = (float(bbox["t"]) + float(bbox["b"])) / 2.0
         return max(0.05, min(0.95, mid / max(1.0, height_pt)))
     return 0.5
+
+
+def _y_span_from_row(raw_bbox: object, height_pt: float) -> tuple[float | None, float | None]:
+    bbox = _as_map(raw_bbox)
+    if bbox is not None and "t" in bbox and "b" in bbox:
+        return _clamp_y_span(float(bbox["t"]), float(bbox["b"]), height_pt)
+    return None, None
 
 
 def _as_map(value: object) -> Mapping[str, Any] | None:

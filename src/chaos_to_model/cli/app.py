@@ -28,6 +28,8 @@ from chaos_to_model.core.rights import (
 
 if TYPE_CHECKING:
     from chaos_to_model.cli.deck.session import BrowseRequest as CassetteBrowseRequest
+    from chaos_to_model.cli.deck.session import PostVerifyFactory
+    from chaos_to_model.cli.deck.verify_scene import VerifyState
     from chaos_to_model.editions import WriteResult
     from chaos_to_model.make import MakeReport
     from chaos_to_model.pipeline.runner import RunReport
@@ -229,7 +231,13 @@ def _settings(ctx: typer.Context) -> WorkspaceConfig:
 
 @runtime_checkable
 class _SessionOutcomeSink(Protocol):
-    def mark_settled(self, export_id: str = "", *, can_show_rows: bool = False) -> None: ...
+    def mark_settled(
+        self,
+        export_id: str = "",
+        *,
+        can_show_rows: bool = False,
+        can_verify_export: bool = False,
+    ) -> None: ...
 
     def mark_failed(self, detail: str) -> None: ...
 
@@ -250,7 +258,11 @@ def _notify_make_outcome(
         return
     if _make_succeeded(report):
         export_id = report.export.export_id if report.export is not None else ""
-        on_progress.mark_settled(export_id=export_id, can_show_rows=can_show_rows)
+        on_progress.mark_settled(
+            export_id=export_id,
+            can_show_rows=can_show_rows,
+            can_verify_export=report.export is not None,
+        )
     elif report.exit_code != _INTERRUPTED:
         on_progress.mark_failed(report.stopped or "pipeline step failed")
 
@@ -281,7 +293,51 @@ def _validate_make_inputs(paths: Sequence[Path]) -> None:
         raise ConfigError(f"nothing to make a dataset of at {', '.join(missing)}")
 
 
-def _build_make_browse_request(root: Path, *, sandbox: bool) -> "CassetteBrowseRequest | None":
+def _load_workspace_verify_state(
+    workspace: "Workspace",
+    *,
+    export_dir: Path | None = None,
+    interactive: bool = False,
+    can_return_to_cassette: bool = False,
+    can_return_to_show: bool = False,
+) -> "VerifyState | None":
+    import duckdb  # noqa: PLC0415
+
+    from chaos_to_model.cli.deck.verify_scene import build_verify_state  # noqa: PLC0415
+
+    try:
+        target = export_dir or workspace.latest_export_path()
+        if target is None:
+            return None
+        audit = workspace.audit_export(target)
+        status = workspace.status()
+    except (IntegrityError, ConfigError, WorkspaceError, OSError, duckdb.Error):
+        return None
+    return build_verify_state(
+        audit,
+        status=status,
+        workspace_label=workspace.root.name,
+        interactive=interactive,
+        can_return_to_cassette=can_return_to_cassette,
+        can_return_to_show=can_return_to_show,
+    )
+
+
+def _safe_latest_export_path(workspace: "Workspace") -> Path | None:
+    import duckdb  # noqa: PLC0415
+
+    try:
+        return workspace.latest_export_path()
+    except (ConfigError, WorkspaceError, OSError, duckdb.Error):
+        return None
+
+
+def _build_make_browse_request(
+    root: Path,
+    *,
+    sandbox: bool,
+    load_verify: "PostVerifyFactory | None" = None,
+) -> "CassetteBrowseRequest | None":
     from chaos_to_model.cli.deck.session import BrowseRequest as CassetteBrowseRequest  # noqa: PLC0415
     from chaos_to_model.workspace import Workspace  # noqa: PLC0415
 
@@ -311,10 +367,16 @@ def _build_make_browse_request(root: Path, *, sandbox: bool) -> "CassetteBrowseR
         initial_id=first_id,
         inline_images=None,
         on_inspect=inspect_current,
+        load_verify=load_verify,
     )
 
 
-def _open_post_make_browser(root: Path, *, sandbox: bool) -> None:
+def _open_post_make_browser(
+    root: Path,
+    *,
+    sandbox: bool,
+    export_dir: Path | None = None,
+) -> None:
     from chaos_to_model.cli import deck  # noqa: PLC0415
     from chaos_to_model.workspace import Workspace  # noqa: PLC0415
 
@@ -338,6 +400,16 @@ def _open_post_make_browser(root: Path, *, sandbox: bool) -> None:
         typer.launch(str(written.html))
         return str(written.html)
 
+    verify_target = export_dir or _safe_latest_export_path(workspace)
+
+    def load_verify() -> "VerifyState | None":
+        return _load_workspace_verify_state(
+            workspace,
+            export_dir=verify_target,
+            interactive=True,
+            can_return_to_show=True,
+        )
+
     deck.browse_show(
         deck.BrowseRequest(
             snapshot=snapshot,
@@ -346,6 +418,7 @@ def _open_post_make_browser(root: Path, *, sandbox: bool) -> None:
             load_snapshot=workspace.deck_snapshot,
             media=media,
             on_inspect=inspect_current,
+            load_verify=load_verify if verify_target is not None else None,
         )
     )
 
@@ -776,7 +849,7 @@ def show(
         typer.Option(
             "--interactive",
             "-i",
-            help="Browse rows interactively (j/k next/prev, i inline/ssh, e inspect, q quit).",
+            help="Browse rows interactively (j/k next/prev, i inline/ssh, e inspect, v verify, q quit).",
         ),
     ] = False,
     images: Annotated[
@@ -816,6 +889,16 @@ def show(
                 typer.launch(str(written.html))
                 return str(written.html)
 
+            latest_export = _safe_latest_export_path(workspace)
+
+            def load_verify() -> "VerifyState | None":
+                return _load_workspace_verify_state(
+                    workspace,
+                    export_dir=latest_export,
+                    interactive=True,
+                    can_return_to_show=True,
+                )
+
             request: deck.ShowRequest | deck.BrowseRequest = deck.BrowseRequest(
                 snapshot=snapshot,
                 console=render.out,
@@ -825,6 +908,7 @@ def show(
                 images=images,
                 media=media,
                 on_inspect=inspect_current,
+                load_verify=load_verify if latest_export is not None else None,
             )
         else:
             request = deck.ShowRequest(
@@ -908,10 +992,29 @@ def make_(
     outcome: list[MakeReport] = []
     shown_in_session = [False]
 
+    def _post_verify() -> "VerifyState | None":
+        if not outcome or not _make_succeeded(outcome[0]) or outcome[0].export is None:
+            return None
+        from chaos_to_model.workspace import Workspace  # noqa: PLC0415
+
+        workspace = Workspace.open(outcome[0].root, sandbox=options.sandbox)
+        return _load_workspace_verify_state(
+            workspace,
+            export_dir=outcome[0].export.path,
+            interactive=True,
+            can_return_to_cassette=True,
+            can_return_to_show=show is not False,
+        )
+
     def _post_show() -> "CassetteBrowseRequest | None":
         if not outcome or not _make_succeeded(outcome[0]):
             return None
-        req = _build_make_browse_request(outcome[0].root, sandbox=options.sandbox)
+        has_export = outcome[0].export is not None
+        req = _build_make_browse_request(
+            outcome[0].root,
+            sandbox=options.sandbox,
+            load_verify=_post_verify if has_export else None,
+        )
         if req is not None:
             shown_in_session[0] = True
         return req
@@ -925,6 +1028,7 @@ def make_(
             profile=profile,
             sandbox=options.sandbox,
             post_show=None if show is False else _post_show,
+            post_verify=None if show is False else _post_verify,
         ) as on_progress:
             report = make(
                 target_root,
@@ -939,7 +1043,11 @@ def make_(
             _notify_make_outcome(on_progress, report, can_show_rows=show is not False)
     render.made(report)
     if show is True and not shown_in_session[0] and _make_succeeded(report):
-        _open_post_make_browser(report.root, sandbox=options.sandbox)
+        _open_post_make_browser(
+            report.root,
+            sandbox=options.sandbox,
+            export_dir=report.export.path if report.export is not None else None,
+        )
     raise typer.Exit(report.exit_code)
 
 
@@ -950,11 +1058,45 @@ def verify(
     public_key: Annotated[
         Path | None, typer.Option(help="The signer's public key; default: this workspace's.")
     ] = None,
+    use_deck: Annotated[
+        bool | None,
+        typer.Option(
+            "--deck/--plain",
+            help=(
+                "Show the Signal Deck Verify & Audit console "
+                "(default on terminals >= 80 cols) or classic plain text."
+            ),
+        ),
+    ] = None,
+    still: Annotated[
+        bool,
+        typer.Option(
+            "--still", help="Render the Verify & Audit console immediately at rest, without motion."
+        ),
+    ] = False,
 ) -> None:
     """Check that an export is exactly what was written and signed."""
+    from chaos_to_model.cli import deck  # noqa: PLC0415
+
     with _usage_errors(), _integrity():
-        result = _workspace(ctx).verify_export(directory, public_key=public_key)
-    render.verified(directory, result)
+        workspace = _workspace(ctx)
+        if not deck.can_show_deck(render.out, force=use_deck):
+            result = workspace.verify_export(directory, public_key=public_key)
+            render.verified(directory, result)
+            return
+        audit = workspace.audit_export(directory, public_key=public_key)
+        import duckdb  # noqa: PLC0415
+
+        try:
+            status = workspace.status()
+        except (ConfigError, WorkspaceError, OSError, duckdb.Error):
+            status = None
+        verify_state = deck.build_verify_state(
+            audit,
+            status=status,
+            workspace_label=workspace.root.name,
+        )
+        deck.play_verify(deck.VerifyRequest(state=verify_state, console=render.out, still=still))
 
 
 @app.command()

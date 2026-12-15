@@ -7,10 +7,11 @@ import signal
 import termios
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Generator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import IO, TYPE_CHECKING, Literal
 
 from chaos_to_model.adapters.deck_media import clear_kitty, encode_iterm2, encode_kitty
@@ -19,6 +20,7 @@ from chaos_to_model.cli.deck import canvas as cv
 from chaos_to_model.cli.deck import palette as pal
 from chaos_to_model.cli.deck._layout import build_layout
 from chaos_to_model.cli.deck.cassette_model import ReelStyle
+from chaos_to_model.cli.deck.fft_engine import FftSnapshot, RtaFftState
 from chaos_to_model.cli.deck.live_scene import (
     LIVE_HEIGHT,
     LIVE_MIN_H,
@@ -36,13 +38,22 @@ from chaos_to_model.cli.deck.show_scene import (
     render_show,
 )
 from chaos_to_model.cli.deck.transition import (
-    BROWSE_CASCADE_DURATION,
     CASSETTE_TO_SHOW_DURATION,
     OPEN_CASCADE_DURATION,
+    PROVENANCE_SEAL_DURATION,
     TransitionPlan,
     cassette_to_show_plan,
     ledger_tile_cascade,
+    provenance_seal_cascade_plan,
     run_transition,
+)
+from chaos_to_model.cli.deck.verify_scene import (
+    VERIFY_FULL_H,
+    VERIFY_FULL_W,
+    VERIFY_MIN_H,
+    VERIFY_MIN_W,
+    VerifyState,
+    render_verify,
 )
 
 if TYPE_CHECKING:
@@ -52,13 +63,25 @@ if TYPE_CHECKING:
 
 type InlineProtocol = Literal["kitty", "iterm", "none"]
 type InitialTransition = Literal["open", "cassette", "none"]
+type BrowseExit = Literal["quit", "back"]
+type VerifyLoader = Callable[[], VerifyState | None]
+type VerifyExit = Literal["quit", "back", "show"]
 type MediaLoader = Callable[[DeckSnapshot, Literal["page", "crop"], int, int], bytes | None]
+type _MediaCacheKey = tuple[str, Literal["page", "crop"], int, int]
+type _SlotSpec = tuple[Literal["page", "crop"], int, int]
 
-_TICK = 1.0 / 30.0
+_TICK = 1.0 / 60.0
+_SNAP_CACHE_MAX = 64
+_MEDIA_CACHE_MAX = 32
 _LIVE_TICK = 0.05
 _LIVE_GRACE_S = 0.04
 _LIVE_JOIN_TIMEOUT_S = 1.0
-_BROWSE_KEY_TIMEOUT_S = 0.25
+_BROWSE_KEY_TIMEOUT_S = 0.05
+_BROWSE_FFT_ACTIVITY = 0.72
+_TOAST_DURATION_S = 0.65
+_VERIFY_REVEAL_DURATION = 0.45
+_VERIFY_REVEAL_TICK = 1.0 / 30.0
+_VERIFY_KEY_TIMEOUT_S = 0.20
 _ESC_SEQ_WAIT_S = 0.02
 _PROMPT_RESERVE_ROWS = 1
 _DECK_ENV = "C2M_DECK"
@@ -85,7 +108,11 @@ _CELL_PX_W = 10
 _CELL_PX_H = 21
 _RATE_WINDOW_S = 3.0
 _KEY_EOF = "<EOF>"
+KEY_EOF = _KEY_EOF
 _QUIT_KEYS = frozenset(("q", "Q", "\x1b", "\x03"))
+_BACK_KEYS = frozenset(("b", "B", "\t"))
+_VERIFY_KEYS = frozenset(("v", "V"))
+_VERIFY_SHOW_KEYS = frozenset(("i", "I"))
 _BROWSE_TOO_SMALL_MSG = f"Resize terminal >= {NARROW_MIN_W}x{NARROW_MIN_H} to view Signal Deck (q to quit)"
 _TOO_SMALL_BOX_MIN_W = 12
 _TOO_SMALL_BOX_MIN_H = 5
@@ -116,6 +143,17 @@ class BrowseRequest:
     images: bool | None = None
     media: MediaLoader | None = None
     on_inspect: Callable[[DeckSnapshot], str | None] | None = None
+    load_verify: VerifyLoader | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class VerifyRequest:
+    """Parameters governing a `c2m verify` Act 6 Verify & Audit Console presentation."""
+
+    state: VerifyState
+    console: Console
+    still: bool = False
+    interactive: bool = False
 
 
 def deck_mode(env: Mapping[str, str] | None = None) -> str:
@@ -343,6 +381,330 @@ def play_show(
         show_still(request.snapshot, request.console, options=new_opts, media=request.media, protocol=proto)
 
 
+def _verify_size_for(cols: int, rows: int, *, reserve_rows: int = _PROMPT_RESERVE_ROWS) -> tuple[int, int]:
+    avail_h = max(1, rows - reserve_rows)
+    fit_w = max(VERIFY_MIN_W, min(VERIFY_FULL_W, cols)) if cols >= VERIFY_MIN_W else max(1, cols)
+    fit_h = max(VERIFY_MIN_H, min(VERIFY_FULL_H, avail_h)) if avail_h >= VERIFY_MIN_H else avail_h
+    return fit_w, fit_h
+
+
+def _verify_viewport(
+    console: Console,
+    *,
+    alt_screen: bool,
+    size: tuple[int, int] | None = None,
+) -> tuple[int, int, tuple[int, int]]:
+    cols, rows = viewport_size(console) if size is None else size
+    reserve = 0 if alt_screen else _PROMPT_RESERVE_ROWS
+    fit_w, fit_h = _verify_size_for(cols, rows, reserve_rows=reserve)
+    offsets = alt_offsets(cols, rows, fit_w, fit_h) if alt_screen else (1, 1)
+    return fit_w, fit_h, offsets
+
+
+def _verify_stroke_diff(
+    old: cv.DeckCanvas | None,
+    new: cv.DeckCanvas,
+    pen: cv.DeckPen,
+    *,
+    alt_screen: bool,
+    offsets: tuple[int, int],
+) -> str:
+    if alt_screen:
+        return cv.strokes_abs(old, new, pen, row_offset=offsets[0], col_offset=offsets[1])
+    return cv.strokes(old, new, pen)
+
+
+def verify_still(
+    state: VerifyState,
+    console: Console,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+) -> None:
+    """Print the settled Act 6 Verify & Audit Console immediately at rest."""
+    cols, rows = viewport_size(console, width=width, height=height)
+    reserve = _PROMPT_RESERVE_ROWS if console.is_terminal else 0
+    fit_w = max(1, width) if width is not None else min(VERIFY_FULL_W, cols)
+    fit_h = max(1, height) if height is not None else min(VERIFY_FULL_H, max(1, rows - reserve))
+    settled = state if state.reveal_u >= 1.0 else replace(state, reveal_u=1.0)
+    picture = render_verify(settled, width=fit_w, height=fit_h)
+    console.print(cv.still(picture), soft_wrap=True)
+
+
+def _roll_verify(
+    state: VerifyState,
+    session: _TtySession,
+    *,
+    width: int,
+    height: int,
+) -> cv.DeckCanvas | None:
+    began = due = time.monotonic()
+    shown: cv.DeckCanvas | None = None
+    hurried = tty_io.key_ready(session.keys, 0.0)
+    while True:
+        if tty_io.RESIZED in session.caught:
+            session.out.write(tty_io.HOLD)
+            _clear_region(session.out, height)
+            session.out.write(tty_io.RELEASE)
+            session.out.flush()
+            return None
+        elapsed = time.monotonic() - began
+        last = (
+            hurried
+            or bool(session.caught)
+            or _VERIFY_REVEAL_DURATION <= 0.0
+            or elapsed >= _VERIFY_REVEAL_DURATION
+        )
+        reveal_u = 1.0 if last else cv.clamp(elapsed / _VERIFY_REVEAL_DURATION)
+        picture = render_verify(replace(state, reveal_u=reveal_u), width=width, height=height)
+        diff = cv.strokes(shown, picture, session.pen)
+        if diff:
+            session.out.write(f"{tty_io.HOLD}{diff}{tty_io.RELEASE}")
+            session.out.flush()
+        if last:
+            return picture
+        shown = picture
+        due = max(due + _VERIFY_REVEAL_TICK, time.monotonic() - _VERIFY_REVEAL_TICK)
+        hurried = tty_io.key_ready(session.keys, due - time.monotonic())
+
+
+def play_verify(
+    request: VerifyRequest,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> None:
+    """Present the Act 6 Verify & Audit Console: progressive reveal on live TTYs, static otherwise."""
+    mode = deck_mode(env)
+    cols, rows = viewport_size(request.console)
+    fit_w, fit_h = _verify_size_for(cols, rows)
+    keys = _keys_fd()
+    animate = (
+        not request.still
+        and mode not in ("static", "plain", "off")
+        and tty_io.is_foreground_tty(request.console, keys, env=env)
+        and rows > fit_h
+    )
+    if not animate or keys is None:
+        verify_still(request.state, request.console, width=fit_w, height=fit_h)
+        return
+    if request.interactive:
+        browse_verify(
+            replace(request.state, interactive=True),
+            request.console,
+            env=env,
+            alt_screen=False,
+        )
+        return
+
+    out = request.console.file
+    pen = cv.pen_for(request.console)
+    resized = False
+    rendered = False
+    try:
+        with tty_io.held_signals() as caught, tty_io.cbreak_keys(keys):
+            try:
+                out.write(tty_io.HIDE_CURSOR + "\n" * fit_h)
+                out.flush()
+                session = _TtySession(out=out, pen=pen, keys=keys, caught=caught)
+                shown = _roll_verify(request.state, session, width=fit_w, height=fit_h)
+                rendered = True
+                if shown is None:
+                    resized = tty_io.RESIZED in caught
+            finally:
+                out.write(tty_io.RESTORE_TTY)
+                out.flush()
+    except (OSError, termios.error):
+        if not rendered:
+            with suppress(OSError):
+                verify_still(request.state, request.console, width=fit_w, height=fit_h)
+        return
+
+    if resized:
+        new_w, new_h = _verify_size_for(*viewport_size(request.console))
+        verify_still(request.state, request.console, width=new_w, height=new_h)
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifyLoopCtx:
+    console: Console
+    out: IO[str]
+    pen: cv.DeckPen
+    keys: int
+    caught: list[int]
+    alt_screen: bool
+    allow_back: bool
+    allow_show: bool
+    allow_motion: bool
+
+
+def _animate_verify_seal(
+    ctx: _VerifyLoopCtx,
+    initial: cv.DeckCanvas,
+    target: cv.DeckCanvas,
+    *,
+    offsets: tuple[int, int],
+) -> cv.DeckCanvas:
+    plan = provenance_seal_cascade_plan(target.width, target.height)
+    began = due = time.monotonic()
+    current = initial
+    while not _stopped_by_signal(ctx.caught) and tty_io.RESIZED not in ctx.caught:
+        if tty_io.key_ready(ctx.keys, 0.0):
+            break
+        elapsed = time.monotonic() - began
+        progress = (elapsed + _TICK) / PROVENANCE_SEAL_DURATION
+        if progress >= 1.0:
+            break
+        blended = run_transition(initial, target, progress, plan, ltr=True)
+        diff = _verify_stroke_diff(current, blended, ctx.pen, alt_screen=ctx.alt_screen, offsets=offsets)
+        if diff:
+            ctx.out.write(f"{tty_io.HOLD}{diff}{tty_io.RELEASE}")
+            ctx.out.flush()
+        current = blended
+        due = max(due + _TICK, time.monotonic() - _TICK)
+        if tty_io.key_ready(ctx.keys, due - time.monotonic()):
+            break
+    return current
+
+
+def _prepare_verify_canvas(
+    ctx: _VerifyLoopCtx,
+    settled_state: VerifyState,
+    *,
+    initial_canvas: cv.DeckCanvas | None,
+    fit: tuple[int, int],
+    offsets: tuple[int, int],
+) -> cv.DeckCanvas:
+    fit_w, fit_h = fit
+    target = render_verify(settled_state, width=fit_w, height=fit_h)
+    matches = initial_canvas is not None and initial_canvas.width == fit_w and initial_canvas.height == fit_h
+    if ctx.alt_screen:
+        if not matches:
+            ctx.out.write(tty_io.CLEAR_SCREEN)
+    elif initial_canvas is None:
+        ctx.out.write(tty_io.HIDE_CURSOR + "\n" * fit_h)
+    elif not matches:
+        _clear_region(ctx.out, initial_canvas.height)
+        ctx.out.write("\n" * fit_h)
+
+    current: cv.DeckCanvas | None = initial_canvas if matches else None
+    if matches and initial_canvas is not None and ctx.allow_motion:
+        current = _animate_verify_seal(ctx, initial_canvas, target, offsets=offsets)
+    diff = _verify_stroke_diff(current, target, ctx.pen, alt_screen=ctx.alt_screen, offsets=offsets)
+    if diff:
+        ctx.out.write(f"{tty_io.HOLD}{diff}{tty_io.RELEASE}")
+        ctx.out.flush()
+    return target
+
+
+def _run_verify_loop(
+    ctx: _VerifyLoopCtx,
+    settled_state: VerifyState,
+    *,
+    initial_canvas: cv.DeckCanvas | None,
+) -> tuple[VerifyExit, int]:
+    last_size = viewport_size(ctx.console)
+    fit_w, fit_h, offsets = _verify_viewport(ctx.console, alt_screen=ctx.alt_screen, size=last_size)
+    shown = _prepare_verify_canvas(
+        ctx,
+        settled_state,
+        initial_canvas=initial_canvas,
+        fit=(fit_w, fit_h),
+        offsets=offsets,
+    )
+    while not _stopped_by_signal(ctx.caught):
+        cur_size = viewport_size(ctx.console)
+        if _consume_resize(ctx.caught) or cur_size != last_size:
+            last_size = cur_size
+            if ctx.alt_screen:
+                ctx.out.write(tty_io.CLEAR_SCREEN)
+            else:
+                _clear_region(ctx.out, shown.height)
+            fit_w, fit_h, offsets = _verify_viewport(ctx.console, alt_screen=ctx.alt_screen, size=cur_size)
+            if not ctx.alt_screen:
+                ctx.out.write("\n" * fit_h)
+            shown = render_verify(settled_state, width=fit_w, height=fit_h)
+            diff = _verify_stroke_diff(None, shown, ctx.pen, alt_screen=ctx.alt_screen, offsets=offsets)
+            if diff:
+                ctx.out.write(f"{tty_io.HOLD}{diff}{tty_io.RELEASE}")
+                ctx.out.flush()
+        key = _read_key(ctx.keys, timeout=_VERIFY_KEY_TIMEOUT_S)
+        if key is None:
+            continue
+        if key == _KEY_EOF or key in _QUIT_KEYS:
+            return "quit", shown.height
+        if ctx.allow_back and key in _BACK_KEYS:
+            return "back", shown.height
+        if ctx.allow_show and key in _VERIFY_SHOW_KEYS:
+            return "show", shown.height
+    return "quit", shown.height
+
+
+def browse_verify(  # noqa: PLR0913
+    state: VerifyState,
+    console: Console,
+    *,
+    env: Mapping[str, str] | None = None,
+    initial_canvas: cv.DeckCanvas | None = None,
+    alt_screen: bool = True,
+    allow_back: bool = False,
+    allow_show: bool = False,
+) -> VerifyExit:
+    """Run the interactive Act 6 Verify & Audit Console (`b` deck, `i` show, `q` quit)."""
+    keys = _keys_fd()
+    if keys is None or not tty_io.is_foreground_tty(console, keys, env=env):
+        if not alt_screen:
+            verify_still(state, console)
+        return "quit"
+
+    settled_state = replace(
+        state,
+        interactive=True,
+        can_return_to_cassette=allow_back,
+        can_return_to_show=allow_show,
+        reveal_u=1.0,
+    )
+    mode = deck_mode(env)
+    allow_motion = mode not in ("static", "plain", "off") and PROVENANCE_SEAL_DURATION > 0.0
+    out = console.file
+    pen = cv.pen_for(console)
+    rendered = False
+    outcome: VerifyExit = "quit"
+    drawn_h = 0
+    try:
+        with tty_io.held_signals() as caught, tty_io.cbreak_keys(keys):
+            ctx = _VerifyLoopCtx(
+                console=console,
+                out=out,
+                pen=pen,
+                keys=keys,
+                caught=caught,
+                alt_screen=alt_screen,
+                allow_back=allow_back,
+                allow_show=allow_show,
+                allow_motion=allow_motion,
+            )
+            try:
+                outcome, drawn_h = _run_verify_loop(ctx, settled_state, initial_canvas=initial_canvas)
+                rendered = True
+            finally:
+                if alt_screen:
+                    caught[:] = [sig for sig in caught if sig != signal.SIGINT]
+                with suppress(OSError):
+                    if not alt_screen and outcome == "show" and drawn_h > 0:
+                        _clear_region(out, drawn_h)
+                        out.write(tty_io.RELEASE + tty_io.PLAIN)
+                    elif alt_screen:
+                        out.write(tty_io.RELEASE + tty_io.PLAIN)
+                    else:
+                        out.write(tty_io.RESTORE_TTY)
+                    out.flush()
+    except (OSError, termios.error):
+        if not rendered and not alt_screen:
+            with suppress(OSError):
+                verify_still(settled_state, console)
+    return outcome
+
+
 @dataclass(slots=True)
 class _BrowseState:
     ids: list[str]
@@ -350,11 +712,194 @@ class _BrowseState:
     snap: DeckSnapshot
     proto: InlineProtocol
     inline_on: bool
-    sweep_ltr: bool | None = None
     entry_transition: InitialTransition | None = None
     row_offset: int = 1
     col_offset: int = 1
     viewport: tuple[int, int] = (0, 0)
+    rta: RtaFftState = field(default_factory=lambda: RtaFftState(initial_mode="play"))
+    clock_t0: float = field(default_factory=time.monotonic)
+    toast_text: str = ""
+    toast_until: float = 0.0
+
+
+def _put_lru[K, V](cache: OrderedDict[K, V], key: K, value: V, max_items: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > max_items:
+        cache.popitem(last=False)
+
+
+class _BrowseCache:
+    """Thread-safe bounded LRU snapshot/media cache with single-worker neighbor prefetch."""
+
+    def __init__(
+        self,
+        initial_id: str,
+        initial_snap: DeckSnapshot,
+        load_snapshot: Callable[[str], DeckSnapshot],
+        media: MediaLoader | None,
+    ) -> None:
+        self._load_snapshot = load_snapshot
+        self._media = media
+        self._lock = threading.Lock()
+        self._closed = threading.Event()
+        self._snaps: OrderedDict[str, DeckSnapshot] = OrderedDict()
+        self._media_pngs: OrderedDict[_MediaCacheKey, bytes | None] = OrderedDict()
+        self._inflight_snaps: dict[str, Future[DeckSnapshot]] = {}
+        self._inflight_media: dict[_MediaCacheKey, Future[bytes | None]] = {}
+        self._pending_prefetch: set[tuple[str, tuple[_SlotSpec, ...]]] = set()
+        self._pool: ThreadPoolExecutor | None = None
+
+        self._snaps[initial_id] = initial_snap
+        if initial_snap.row_full and initial_snap.row_full != initial_id:
+            self._snaps[initial_snap.row_full] = initial_snap
+
+    def get_snapshot(self, row_id: str) -> DeckSnapshot:
+        with self._lock:
+            cached = self._snaps.get(row_id)
+            if cached is not None:
+                self._snaps.move_to_end(row_id)
+                return cached
+            existing = self._inflight_snaps.get(row_id)
+            if existing is None:
+                inflight: Future[DeckSnapshot] = Future()
+                self._inflight_snaps[row_id] = inflight
+                owner = True
+            else:
+                inflight = existing
+                owner = False
+        if not owner:
+            return inflight.result()
+        try:
+            loaded = self._load_snapshot(row_id)
+        except BaseException as exc:
+            with self._lock:
+                self._inflight_snaps.pop(row_id, None)
+            inflight.set_exception(exc)
+            raise
+        with self._lock:
+            _put_lru(self._snaps, row_id, loaded, _SNAP_CACHE_MAX)
+            self._inflight_snaps.pop(row_id, None)
+        inflight.set_result(loaded)
+        return loaded
+
+    def get_media(
+        self,
+        snap: DeckSnapshot,
+        kind: Literal["page", "crop"],
+        max_w: int,
+        max_h: int,
+    ) -> bytes | None:
+        if self._media is None:
+            return None
+        row_key = snap.row_full or snap.row_id
+        key: _MediaCacheKey = (row_key, kind, max_w, max_h)
+        with self._lock:
+            if key in self._media_pngs:
+                self._media_pngs.move_to_end(key)
+                return self._media_pngs[key]
+            existing = self._inflight_media.get(key)
+            if existing is None:
+                inflight: Future[bytes | None] = Future()
+                self._inflight_media[key] = inflight
+                owner = True
+            else:
+                inflight = existing
+                owner = False
+        if not owner:
+            return inflight.result()
+        try:
+            png = self._media(snap, kind, max_w, max_h)
+        except BaseException as exc:
+            with self._lock:
+                self._inflight_media.pop(key, None)
+            inflight.set_exception(exc)
+            raise
+        with self._lock:
+            _put_lru(self._media_pngs, key, png, _MEDIA_CACHE_MAX)
+            self._inflight_media.pop(key, None)
+        inflight.set_result(png)
+        return png
+
+    def prefetch_neighbors(
+        self,
+        ids: Sequence[str],
+        pos: int,
+        slot_specs: tuple[_SlotSpec, ...],
+    ) -> None:
+        if self._closed.is_set() or len(ids) <= 1:
+            return
+        targets: list[str] = []
+        for offset in (1, -1):
+            idx = (pos + offset) % len(ids)
+            if idx != pos and ids[idx] not in targets:
+                targets.append(ids[idx])
+        if not targets:
+            return
+        with self._lock:
+            if self._closed.is_set():
+                return
+            to_submit = [rid for rid in targets if self._needs_prefetch_locked(rid, slot_specs)]
+            if not to_submit:
+                return
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="c2m-deck-prefetch")
+            pool = self._pool
+            for rid in to_submit:
+                self._pending_prefetch.add((rid, slot_specs))
+        for rid in to_submit:
+            with suppress(RuntimeError):
+                pool.submit(self._prefetch_one, rid, slot_specs)
+
+    def _needs_prefetch_locked(self, rid: str, slot_specs: tuple[_SlotSpec, ...]) -> bool:
+        if (rid, slot_specs) in self._pending_prefetch:
+            return False
+        if rid not in self._snaps and rid not in self._inflight_snaps:
+            return True
+        if self._media is None or not slot_specs:
+            return False
+        cached = self._snaps.get(rid)
+        row_key = (cached.row_full or cached.row_id) if cached is not None else rid
+        return any(
+            (cached is None or _slot_renderable(cached, kind))
+            and (row_key, kind, bw, bh) not in self._media_pngs
+            and (row_key, kind, bw, bh) not in self._inflight_media
+            for kind, bw, bh in slot_specs
+        )
+
+    def _prefetch_one(self, rid: str, slot_specs: tuple[_SlotSpec, ...]) -> None:
+        token = (rid, slot_specs)
+        try:
+            if self._closed.is_set():
+                return
+            snap = self.get_snapshot(rid)
+            if self._closed.is_set() or self._media is None or not slot_specs:
+                return
+            for kind, box_w, box_h in slot_specs:
+                if self._closed.is_set():
+                    return
+                if not _slot_renderable(snap, kind):
+                    continue
+                self.get_media(snap, kind, box_w, box_h)
+        except Exception:  # noqa: BLE001
+            return
+        finally:
+            with self._lock:
+                self._pending_prefetch.discard(token)
+
+    def close(self) -> None:
+        self._closed.set()
+        with self._lock:
+            pool = self._pool
+            self._pool = None
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _slot_renderable(snap: DeckSnapshot, kind: Literal["page", "crop"]) -> bool:
+    if kind == "page":
+        return snap.can_render_page
+    return snap.visual_proof is not None and snap.visual_proof.asset_path is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -364,7 +909,9 @@ class _BrowseRuntime:
     media: MediaLoader | None
     keys: int
     caught: list[int]
+    cache: _BrowseCache
     alt_screen: bool = False
+    allow_back: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,33 +935,45 @@ def _static_browse_fallback(request: BrowseRequest, *, env: Mapping[str, str] | 
     )
 
 
-def browse_show(
+def browse_show(  # noqa: PLR0913
     request: BrowseRequest,
     *,
     env: Mapping[str, str] | None = None,
     initial_canvas: cv.DeckCanvas | None = None,
     initial_transition: InitialTransition = "open",
     alt_screen: bool = False,
-) -> None:
+    allow_back: bool = False,
+) -> BrowseExit:
     """Run the interactive Signal Deck browser (`j/k` rows, `i` inline/ssh, `e` inspect, `q` quit)."""
     keys = _keys_fd()
     if request.still or keys is None or not tty_io.is_foreground_tty(request.console, keys, env=env):
         if not alt_screen:
             _static_browse_fallback(request, env=env)
-        return
+        return "quit"
 
     state = _init_browse(request, env=env)
     state.entry_transition = initial_transition if initial_canvas is not None else None
     out = request.console.file
     pen = cv.pen_for(request.console)
+    cache = _BrowseCache(state.ids[state.pos], state.snap, request.load_snapshot, request.media)
     rendered = False
+    exit_reason: BrowseExit = "quit"
     try:
         with tty_io.held_signals() as caught, tty_io.cbreak_keys(keys):
             runtime = _BrowseRuntime(
-                out=out, pen=pen, media=request.media, keys=keys, caught=caught, alt_screen=alt_screen
+                out=out,
+                pen=pen,
+                media=cache.get_media if request.media is not None else None,
+                keys=keys,
+                caught=caught,
+                cache=cache,
+                alt_screen=alt_screen,
+                allow_back=allow_back,
             )
             try:
-                rendered = _run_browse_loop(request, runtime, state, initial_canvas=initial_canvas, env=env)
+                rendered, exit_reason = _run_browse_loop(
+                    request, runtime, state, initial_canvas=initial_canvas, env=env
+                )
             finally:
                 if alt_screen:
                     caught[:] = [sig for sig in caught if sig != signal.SIGINT]
@@ -423,21 +982,161 @@ def browse_show(
         if not rendered and not alt_screen:
             with suppress(OSError):
                 _static_browse_fallback(request, env=env)
+    finally:
+        cache.close()
+    return exit_reason
 
 
-def _browse_render_options(
+def _browse_render_options(  # noqa: PLR0913
     fit_w: int,
     fit_h: int,
     state: _BrowseState,
     *,
     has_media: bool,
+    allow_back: bool = False,
+    can_verify: bool = False,
+    fft_snapshot: FftSnapshot | None = None,
+    live_clock: float | None = None,
+    toast_text: str = "",
 ) -> RenderOptions:
     return RenderOptions(
         width=fit_w,
         height=fit_h,
         inline_images=state.inline_on and state.proto != "none" and has_media,
         interactive=True,
+        can_return_to_cassette=allow_back,
+        can_verify_export=can_verify,
+        fft_snapshot=fft_snapshot,
+        live_clock=live_clock,
+        toast_text=toast_text,
     )
+
+
+def _step_browse_live_options(
+    request: BrowseRequest,
+    runtime: _BrowseRuntime,
+    state: _BrowseState,
+    *,
+    fit: tuple[int, int],
+) -> RenderOptions:
+    now = time.monotonic()
+    if state.toast_text and now >= state.toast_until:
+        state.toast_text = ""
+    elapsed = max(0.0, now - state.clock_t0)
+    fft_snap = state.rta.step(elapsed, mode="play", activity=_BROWSE_FFT_ACTIVITY)
+    return _browse_render_options(
+        fit[0],
+        fit[1],
+        state,
+        has_media=request.media is not None,
+        allow_back=runtime.allow_back,
+        can_verify=request.load_verify is not None,
+        fft_snapshot=fft_snap,
+        live_clock=elapsed,
+        toast_text=state.toast_text,
+    )
+
+
+def _tick_browse_live(
+    request: BrowseRequest,
+    runtime: _BrowseRuntime,
+    state: _BrowseState,
+    shown: cv.DeckCanvas | None,
+    *,
+    fit: tuple[int, int],
+) -> cv.DeckCanvas | None:
+    if shown is None or (runtime.alt_screen and _is_too_small_for_browse(*state.viewport)):
+        return shown
+    opts = _step_browse_live_options(request, runtime, state, fit=fit)
+    next_pic = render_show(state.snap, at=None, options=opts)
+    if next_pic.width != shown.width or next_pic.height != shown.height:
+        return shown
+    diff = _stroke_diff(runtime, shown, next_pic, state)
+    if diff:
+        runtime.out.write(diff)
+        runtime.out.flush()
+    return next_pic
+
+
+def _open_verify_from_browse(
+    request: BrowseRequest,
+    runtime: _BrowseRuntime,
+    state: _BrowseState,
+    shown: cv.DeckCanvas | None,
+    *,
+    env: Mapping[str, str] | None,
+) -> VerifyExit | None:
+    if request.load_verify is None:
+        return None
+    verify_state = request.load_verify()
+    if verify_state is None:
+        return None
+    if state.proto == "kitty":
+        runtime.out.write(clear_kitty())
+        runtime.out.flush()
+    return browse_verify(
+        replace(
+            verify_state,
+            interactive=True,
+            can_return_to_cassette=runtime.allow_back,
+            can_return_to_show=True,
+        ),
+        request.console,
+        env=env,
+        initial_canvas=shown,
+        alt_screen=runtime.alt_screen,
+        allow_back=runtime.allow_back,
+        allow_show=True,
+    )
+
+
+def _restore_browse_after_verify(
+    console: Console,
+    runtime: _BrowseRuntime,
+    state: _BrowseState,
+) -> tuple[tuple[int, int], tuple[int, int]]:
+    cur_size = viewport_size(console)
+    fit = _browse_viewport(console, state, alt_screen=runtime.alt_screen, size=cur_size)
+    if runtime.alt_screen:
+        runtime.out.write(tty_io.CLEAR_SCREEN)
+    else:
+        runtime.out.write(tty_io.HIDE_CURSOR + "\n" * fit[1])
+    runtime.out.flush()
+    state.entry_transition = None
+    return cur_size, fit
+
+
+def _slot_specs_for(picture: cv.DeckCanvas, *, inline_images: bool) -> tuple[_SlotSpec, ...]:
+    if not inline_images or not picture.slots:
+        return ()
+    return tuple((slot.kind, slot.width * _CELL_PX_W, slot.height * _CELL_PX_H) for slot in picture.slots)
+
+
+def _paint_browse_dirty(
+    request: BrowseRequest,
+    runtime: _BrowseRuntime,
+    state: _BrowseState,
+    shown: cv.DeckCanvas | None,
+    *,
+    fit: tuple[int, int],
+) -> cv.DeckCanvas:
+    opts = _step_browse_live_options(request, runtime, state, fit=fit)
+    next_shown = _paint_browse_frame(runtime, shown, state, opts=opts)
+    state.entry_transition = None
+    runtime.cache.prefetch_neighbors(
+        state.ids,
+        state.pos,
+        _slot_specs_for(next_shown, inline_images=opts.inline_images),
+    )
+    return next_shown
+
+
+def _browse_exit_for_key(key: str, *, allow_back: bool) -> BrowseExit | None:
+    if key == _KEY_EOF or key in _QUIT_KEYS:
+        return "quit"
+    if allow_back and key in _BACK_KEYS:
+        return "back"
+    return None
 
 
 def _run_browse_loop(
@@ -447,7 +1146,7 @@ def _run_browse_loop(
     *,
     initial_canvas: cv.DeckCanvas | None,
     env: Mapping[str, str] | None,
-) -> bool:
+) -> tuple[bool, BrowseExit]:
     fit_w, fit_h, shown = _prepare_browse_screen(
         request.console, runtime, state, initial_canvas=initial_canvas
     )
@@ -468,25 +1167,31 @@ def _run_browse_loop(
             shown = None
             dirty = True
         if dirty:
-            opts = _browse_render_options(fit_w, fit_h, state, has_media=request.media is not None)
-            shown = _paint_browse_frame(runtime, shown, state, opts=opts)
+            shown = _paint_browse_dirty(request, runtime, state, shown, fit=(fit_w, fit_h))
             rendered = True
-            state.sweep_ltr = None
-            state.entry_transition = None
             dirty = False
         key = _read_key(runtime.keys, timeout=_BROWSE_KEY_TIMEOUT_S)
         if key is None:
+            shown = _tick_browse_live(request, runtime, state, shown, fit=(fit_w, fit_h))
             continue
-        if key == _KEY_EOF or key in _QUIT_KEYS:
-            break
+        exit_action = _browse_exit_for_key(key, allow_back=runtime.allow_back)
+        if exit_action is not None:
+            return rendered, exit_action
+        if key in _VERIFY_KEYS:
+            outcome = _open_verify_from_browse(request, runtime, state, shown, env=env)
+            if outcome in ("quit", "back"):
+                return rendered, outcome
+            if outcome == "show":
+                last_size, (fit_w, fit_h) = _restore_browse_after_verify(request.console, runtime, state)
+                shown = None
+                dirty = True
+            continue
         changed, reset_shown = _handle_browse_key(
-            key, state, request.load_snapshot, on_inspect=request.on_inspect, env=env
+            key, state, runtime.cache.get_snapshot, on_inspect=request.on_inspect, env=env
         )
-        if reset_shown:
-            shown = None
-        if changed:
-            dirty = True
-    return rendered
+        shown = None if reset_shown else shown
+        dirty = dirty or changed
+    return rendered, "quit"
 
 
 def _is_too_small_for_browse(cols: int, rows: int) -> bool:
@@ -562,7 +1267,6 @@ def _handle_browse_resize(
     fit_w, fit_h = _browse_viewport(console, state, alt_screen=runtime.alt_screen, size=size)
     if not runtime.alt_screen:
         runtime.out.write("\n" * fit_h)
-    state.sweep_ltr = None
     state.entry_transition = None
     return fit_w, fit_h
 
@@ -710,11 +1414,6 @@ def _run_browse_transition(
     if state.entry_transition == "open" and OPEN_CASCADE_DURATION > 0.0:
         spec = _TransitionRun(plan=None, duration=OPEN_CASCADE_DURATION, ltr=True, clear_inline=clear_inline)
         return _animate_browse_canvas(runtime, shown, target, state, spec)
-    if state.sweep_ltr is not None and BROWSE_CASCADE_DURATION > 0.0:
-        spec = _TransitionRun(
-            plan=None, duration=BROWSE_CASCADE_DURATION, ltr=state.sweep_ltr, clear_inline=clear_inline
-        )
-        return _animate_browse_canvas(runtime, shown, target, state, spec)
     return shown, False
 
 
@@ -758,25 +1457,28 @@ def _handle_browse_key(
     on_inspect: Callable[[DeckSnapshot], str | None] | None,
     env: Mapping[str, str] | None,
 ) -> tuple[bool, bool]:
-    state.sweep_ltr = None
     if key in ("j", "n", "DOWN", "RIGHT") and len(state.ids) > 1:
         state.pos = (state.pos + 1) % len(state.ids)
         state.snap = replace(
             load_snapshot(state.ids[state.pos]), row_index=state.pos, row_total=len(state.ids)
         )
-        state.sweep_ltr = True
+        state.toast_text = f"j next · p.{state.snap.page_no:03d}"
+        state.toast_until = time.monotonic() + _TOAST_DURATION_S
         return True, False
     if key in ("k", "p", "UP", "LEFT") and len(state.ids) > 1:
         state.pos = (state.pos - 1) % len(state.ids)
         state.snap = replace(
             load_snapshot(state.ids[state.pos]), row_index=state.pos, row_total=len(state.ids)
         )
-        state.sweep_ltr = False
+        state.toast_text = f"k prev · p.{state.snap.page_no:03d}"
+        state.toast_until = time.monotonic() + _TOAST_DURATION_S
         return True, False
     if key in ("i", "I"):
         if state.proto == "none":
             state.proto = inline_protocol(env, force=True)
         state.inline_on = not state.inline_on
+        state.toast_text = "i inline PNG" if state.inline_on else "i SSH wireframe"
+        state.toast_until = time.monotonic() + _TOAST_DURATION_S
         return True, True
     if key in ("e", "E", "o", "O") and on_inspect is not None:
         with suppress(Exception):
@@ -956,6 +1658,16 @@ def _place_inline_images(
         else:
             dy = canvas.height - slot.row
             out.write(f"\x1b[{dy}A\x1b[{slot.col + 1}G{seq}\x1b[{dy}B\r")
+
+
+def keys_fd() -> int | None:
+    """Return the active TTY file descriptor for interactive Signal Deck keyboard polling."""
+    return _keys_fd()
+
+
+def read_key(keys: int, *, timeout: float) -> str | None:
+    """Read one key or escape-decoded arrow from `keys` within `timeout` seconds."""
+    return _read_key(keys, timeout=timeout)
 
 
 def _keys_fd() -> int | None:

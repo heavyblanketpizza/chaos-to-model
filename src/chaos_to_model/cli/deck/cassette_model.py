@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from chaos_to_model.cli.deck.fft_engine import FftSnapshot
+
 if TYPE_CHECKING:
     from chaos_to_model.inspection.deck import DeckElement, DeckSnapshot
 
@@ -182,6 +184,13 @@ class CassetteState:
     reel_style: ReelStyle = "braille"
     can_show_rows: bool = False
     export_id: str = ""
+    angle_l: float | None = None
+    angle_r: float | None = None
+    fft_snapshot: FftSnapshot | None = None
+    prev_mode: TransportMode | None = None
+    mode_age: float = 1.0
+    can_verify_export: bool = False
+    signer_fp: str = ""
 
 
 @dataclass(frozen=True, slots=True)

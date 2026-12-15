@@ -6,14 +6,15 @@ import platform
 import re
 import shutil
 import sys
-from contextlib import closing
+import threading
+from contextlib import closing, suppress
 from dataclasses import dataclass, field, replace
 from datetime import date
 from functools import partial
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import urlsplit
 
 from chaos_to_model.config import (
@@ -43,6 +44,7 @@ from chaos_to_model.store.rows import (
     ReviewRow,
     RightsRow,
     SensitivityDecisionRow,
+    TableName,
     make_event,
     utcnow,
 )
@@ -61,7 +63,7 @@ if TYPE_CHECKING:
     from chaos_to_model.core.metadata import MetadataField
     from chaos_to_model.core.model import Frozen
     from chaos_to_model.editions import WriteResult
-    from chaos_to_model.export.bundle import ExportResult, Verification
+    from chaos_to_model.export.bundle import ExportAudit, ExportResult, Verification
     from chaos_to_model.inspection import DeckSnapshot, InspectedDocument, InspectedPage
     from chaos_to_model.inspection.write import Progress
     from chaos_to_model.library import Library
@@ -91,6 +93,8 @@ INSPECT_DIR = "inspect"
 PAGE_DPI = 150.0
 DOCUMENT_DPI = 100.0
 MAX_SIDE = 5000
+_DECK_PAGE_MAX_SIDE = 1200
+_RASTER_MEDIA_TYPES: frozenset[str] = frozenset({"jpeg", "png", "tiff", "webp"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,6 +280,11 @@ class Workspace:
         self.root = root
         self.config = config
         self._tables = TableStore(root)
+        self._objects = ObjectStore(root)
+        self._deck_lock = threading.Lock()
+        self._deck_con: duckdb.DuckDBPyConnection | None = None
+        self._deck_sig: tuple[tuple[int, int], ...] | None = None
+        self._last_deck_table: TableName | None = None
 
     @classmethod
     def init(cls, path: Path | str, *, sandbox: bool = True) -> Workspace:
@@ -601,6 +610,37 @@ class Workspace:
         key = None if public_key is None else Path(public_key).expanduser()
         return Exporter(self.root, self.config).verify(Path(path).expanduser(), key)
 
+    def audit_export(self, path: Path, *, public_key: Path | None = None) -> ExportAudit:
+        from chaos_to_model.export.bundle import Exporter  # noqa: PLC0415
+
+        key = None if public_key is None else Path(public_key).expanduser()
+        return Exporter(self.root, self.config).audit(Path(path).expanduser(), key)
+
+    def latest_export_path(self) -> Path | None:
+        from chaos_to_model.export.bundle import MANIFEST, STAGING_PREFIX  # noqa: PLC0415
+
+        for (raw_path,) in connect(self._tables).execute(_EXPORT_PATHS).fetchall():
+            if not raw_path:
+                continue
+            candidate = Path(str(raw_path)).expanduser()
+            if not candidate.is_absolute():
+                candidate = self.root / candidate
+            if candidate.is_dir() and (candidate / MANIFEST).is_file():
+                return candidate
+        exports_root = self.root / "exports"
+        if not exports_root.is_dir():
+            return None
+        manifests = [
+            path
+            for path in exports_root.rglob(MANIFEST)
+            if path.is_file()
+            and not any(part.startswith(STAGING_PREFIX) for part in path.relative_to(exports_root).parts)
+        ]
+        if not manifests:
+            return None
+        newest = max(manifests, key=lambda path: (path.stat().st_mtime_ns, str(path)))
+        return newest.parent
+
     def proxy(self, exports: Sequence[Path], *, on_progress: ProgressCallback | None = None) -> ProxyReport:
         from chaos_to_model.proxy import Proxy, ProxyReport, compare  # noqa: PLC0415
 
@@ -681,35 +721,64 @@ class Workspace:
         )
 
     def show(self, ident: str) -> ShowResult:
+        return self._show_internal(ident)
+
+    def _show_internal(
+        self,
+        ident: str,
+        *,
+        table_hint: str | None = None,
+        con: duckdb.DuckDBPyConnection | None = None,
+        include_metadata: bool = True,
+    ) -> ShowResult:
         literal = quote(ident)
-        for name, model in TABLES.items():
-            if name == "heads":
-                continue
+        ordered: list[TableName] = []
+        if table_hint is not None and table_hint in TABLES and table_hint != "heads":
+            ordered.append(cast("TableName", table_hint))
+        ordered.extend(name for name in TABLES if name != "heads" and name not in ordered)
+        for name in ordered:
+            model = TABLES[name]
             column = "doc_sha256" if name == "documents" else "id"
             matches = self._tables.dataset(name).to_table(filter=f"{column} = {literal}").to_pylist()
-            if name == "documents":
-                current = connect(self._tables).execute(_CURRENT_DOCUMENT, [ident]).fetchall()
+            if name == "documents" and matches:
+                active_con = connect(self._tables) if con is None else con
+                current = active_con.execute(_CURRENT_DOCUMENT, [ident]).fetchall()
                 matches = [row for row in matches if (row["id"],) in current] or matches
             if matches:
-                return self._shown(name, model.model_validate(matches[-1]))
+                return self._shown(
+                    name,
+                    model.model_validate(matches[-1]),
+                    con=con,
+                    include_metadata=include_metadata,
+                )
         if len(ident) >= _MIN_PREFIX:
-            found = self._match_document_prefix(ident)
+            found = self._match_document_prefix(ident, con=con)
             if len(found) > 1:
                 raise ConfigError(f"{ident!r} matches {len(found)} documents; give more characters")
             if found:
-                return self.show(found[0])
+                return self._show_internal(
+                    found[0],
+                    table_hint="documents",
+                    con=con,
+                    include_metadata=include_metadata,
+                )
         if len(ident) >= _MIN_ROW_PREFIX:
-            matched_id = self._expand_row_id(ident)
+            matched_id = self._expand_row_id(ident, con=con)
             if matched_id is not None:
-                return self.show(matched_id)
+                return self._show_internal(
+                    matched_id,
+                    table_hint=table_hint,
+                    con=con,
+                    include_metadata=include_metadata,
+                )
         raise WorkspaceError(f"no row has id or doc_sha256 {ident}")
 
-    def _expand_row_id(self, prefix: str) -> str | None:
-        con = connect(self._tables)
+    def _expand_row_id(self, prefix: str, *, con: duckdb.DuckDBPyConnection | None = None) -> str | None:
+        active_con = connect(self._tables) if con is None else con
         pattern = prefix.lower() + "%"
         found: list[str] = []
         for query in _ROW_PREFIX_QUERIES:
-            rows = con.execute(query, [pattern]).fetchall()
+            rows = active_con.execute(query, [pattern]).fetchall()
             for (row_id,) in rows:
                 sid = str(row_id)
                 if sid not in found:
@@ -718,40 +787,105 @@ class Workspace:
                 raise WorkspaceError(f"{prefix!r} matches multiple rows; give more characters")
         return found[0] if found else None
 
-    def deck_snapshot(self, ident: str) -> DeckSnapshot:
+    def _tables_signature(self) -> tuple[tuple[int, int], ...]:
+        sig: list[tuple[int, int]] = []
+        for name in TABLES:
+            versions = self._tables.path(name) / "_versions"
+            try:
+                st = versions.stat()
+                count = sum(1 for _ in versions.iterdir())
+            except OSError:
+                sig.append((0, 0))
+            else:
+                sig.append((st.st_mtime_ns, count))
+        return tuple(sig)
+
+    def _deck_connection_locked(self) -> duckdb.DuckDBPyConnection:
+        sig = self._tables_signature()
+        if self._deck_con is None or self._deck_sig != sig:
+            old = self._deck_con
+            self._deck_con = connect(self._tables)
+            self._deck_sig = sig
+            if old is not None:
+                with suppress(Exception):
+                    old.close()
+        return self._deck_con
+
+    def deck_snapshot(
+        self,
+        ident: str,
+        *,
+        table_hint: str | None = None,
+        con: duckdb.DuckDBPyConnection | None = None,
+    ) -> DeckSnapshot:
         """Build a full Grand Signal Deck Live snapshot for any workspace row or document prefix."""
         from chaos_to_model.adapters.signing import key_fingerprint, public_key_path  # noqa: PLC0415
         from chaos_to_model.inspection.deck import build_deck_snapshot  # noqa: PLC0415
 
-        shown = self.show(ident)
         signer_fp: str | None = None
         pub = public_key_path(self.config.signing.path)
         if pub.is_file():
             signer_fp = key_fingerprint(pub)
-        return build_deck_snapshot(
-            connect(self._tables),
-            ObjectStore(self.root),
-            shown,
-            signer_fingerprint=signer_fp,
-        )
+
+        if con is not None:
+            hint = table_hint or self._last_deck_table
+            shown = self._show_internal(ident, table_hint=hint, con=con, include_metadata=False)
+            if shown.table in TABLES and shown.table != "heads":
+                self._last_deck_table = cast("TableName", shown.table)
+            return build_deck_snapshot(con, self._objects, shown, signer_fingerprint=signer_fp)
+
+        with self._deck_lock:
+            active_con = self._deck_connection_locked()
+            hint = table_hint or self._last_deck_table
+            shown = self._show_internal(ident, table_hint=hint, con=active_con, include_metadata=False)
+            if shown.table in TABLES and shown.table != "heads":
+                self._last_deck_table = cast("TableName", shown.table)
+            return build_deck_snapshot(active_con, self._objects, shown, signer_fingerprint=signer_fp)
 
     def deck_row_ids(self, table: str = "qa_pairs", *, limit: int = 200) -> tuple[str, ...]:
         """Return ordered row IDs for interactive Signal Deck browsing."""
         query = _BROWSE_QUERIES.get(table)
         if query is None:
             return ()
-        con = connect(self._tables)
-        rows = con.execute(query, [max(1, limit)]).fetchall()
+        with self._deck_lock:
+            con = self._deck_connection_locked()
+            rows = con.execute(query, [max(1, limit)]).fetchall()
         return tuple(str(row[0]) for row in rows)
 
     def first_browse_row_id(self) -> str | None:
         """Return the first available browsable row ID in priority order, or None if empty."""
-        con = connect(self._tables)
-        for table in _FIRST_BROWSE_TABLES:
-            row = con.execute(_BROWSE_QUERIES[table], [1]).fetchone()
-            if row is not None:
-                return str(row[0])
+        with self._deck_lock:
+            con = self._deck_connection_locked()
+            for table in _FIRST_BROWSE_TABLES:
+                row = con.execute(_BROWSE_QUERIES[table], [1]).fetchone()
+                if row is not None:
+                    return str(row[0])
         return None
+
+    def _load_deck_page_image(self, snapshot: DeckSnapshot) -> PageImage | None:
+        from chaos_to_model.adapters.page_image import load_raster_page_image  # noqa: PLC0415
+        from chaos_to_model.pipeline.protocol import WorkerError  # noqa: PLC0415
+
+        if snapshot.media_type in _RASTER_MEDIA_TYPES:
+            try:
+                raster_path = self._objects.path_of(snapshot.doc_sha256)
+                if raster_path.is_file():
+                    return load_raster_page_image(
+                        raster_path,
+                        page_no=snapshot.page_no,
+                        max_side=_DECK_PAGE_MAX_SIDE,
+                    )
+            except (OSError, IndexError, ValueError, SyntaxError):
+                pass
+        try:
+            return self.page_image(
+                snapshot.doc_sha256,
+                snapshot.page_no,
+                dpi=110.0,
+                max_side=_DECK_PAGE_MAX_SIDE,
+            )
+        except (ConfigError, UnitError, WorkerError, WorkspaceError, OSError, ValueError, SyntaxError):
+            return None
 
     def deck_page_png(
         self,
@@ -766,13 +900,10 @@ class Workspace:
             annotate_page_png,
             frame_asset_png,
         )
-        from chaos_to_model.pipeline.protocol import WorkerError  # noqa: PLC0415
+        from chaos_to_model.inspection.deck import PAGED_MEDIA_TYPES  # noqa: PLC0415
 
-        if snapshot.media_type == "pdf" and snapshot.doc_sha256:
-            try:
-                page_img = self.page_image(snapshot.doc_sha256, snapshot.page_no, dpi=110.0, max_side=1200)
-            except (ConfigError, UnitError, WorkerError, WorkspaceError, OSError, ValueError):
-                page_img = None
+        if snapshot.media_type in PAGED_MEDIA_TYPES and snapshot.doc_sha256:
+            page_img = self._load_deck_page_image(snapshot)
             if page_img is not None:
                 boxes = tuple(
                     DeckBox(
@@ -1099,8 +1230,11 @@ class Workspace:
             return False, f"not running, and its serve command {program!r} is not found from {self.root}"
         return True, f"not running; {starter} ({' '.join(command)}) {when}, and stops it after"
 
-    def _match_document_prefix(self, prefix: str) -> list[str]:
-        rows = connect(self._tables).execute(_EXPAND, [prefix.lower() + "%"]).fetchall()
+    def _match_document_prefix(
+        self, prefix: str, *, con: duckdb.DuckDBPyConnection | None = None
+    ) -> list[str]:
+        active_con = connect(self._tables) if con is None else con
+        rows = active_con.execute(_EXPAND, [prefix.lower() + "%"]).fetchall()
         return [str(row[0]) for row in rows]
 
     def expand(self, prefix: str) -> str:
@@ -1398,7 +1532,14 @@ class Workspace:
             sandbox=sandbox,
         )
 
-    def _shown(self, table: str, row: Frozen) -> ShowResult:
+    def _shown(
+        self,
+        table: str,
+        row: Frozen,
+        *,
+        con: duckdb.DuckDBPyConnection | None = None,
+        include_metadata: bool = True,
+    ) -> ShowResult:
         lineage = row.lineage if isinstance(row, ObjectRow) else None
         doc: str | None = getattr(row, "doc_sha256", None)
         if doc is None and lineage is not None and lineage.sources:
@@ -1407,15 +1548,15 @@ class Workspace:
         rights: dict[str, Any] | None = None
         metadata: MetadataShown | None = None
         if doc is not None:
-            con = connect(self._tables)
-            paths = tuple(str(path) for (path,) in con.execute(_PATHS, [doc]).fetchall())
-            current = con.execute(_RIGHTS, [doc]).to_arrow_table().to_pylist()
+            active_con = connect(self._tables) if con is None else con
+            paths = tuple(str(path) for (path,) in active_con.execute(_PATHS, [doc]).fetchall())
+            current = active_con.execute(_RIGHTS, [doc]).to_arrow_table().to_pylist()
             if current:
                 rights = {key: None if value is None else str(value) for key, value in current[0].items()}
-            if table == "documents":
+            if include_metadata and table == "documents":
                 from chaos_to_model.metadata_ops import shown_metadata  # noqa: PLC0415
 
-                metadata = shown_metadata(con, doc, paths)
+                metadata = shown_metadata(active_con, doc, paths)
         visible = row.model_dump(mode="json", exclude=_HIDDEN_COLUMNS)
         for column in _SUMMARIZED_COLUMNS:
             value = visible.get(column)
@@ -1548,6 +1689,7 @@ _UNIT_TIMES = (
     "select stage, label, run_id, epoch(started_at), duration_s, pages from t_ledger where status = 'ok'"
 )
 _PATHS = "select distinct path from t_files where doc_sha256 = ? order by 1"
+_EXPORT_PATHS = "select path from t_exports order by created_at desc, id desc"
 _EXPAND = "select doc_sha256 from current_documents where doc_sha256 like ? limit 2"
 _CURRENT_DOCUMENT = "select id from current_documents where doc_sha256 = ?"
 _RESOLUTION = "select id, candidates from current_resolutions where doc_sha256 = ? and page_no = ?"

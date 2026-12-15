@@ -17,7 +17,7 @@ from rich.table import Table
 from chaos_to_model.core.judging import CORRECTNESS, CRITERIA
 
 if TYPE_CHECKING:
-    from chaos_to_model.cli.deck.session import PostShowFactory
+    from chaos_to_model.cli.deck.session import PostShowFactory, PostVerifyFactory
     from chaos_to_model.core.judging import Agreement, Gate
     from chaos_to_model.core.proxy import ArmComparison, Estimate
     from chaos_to_model.editions import WriteResult
@@ -68,6 +68,7 @@ def progress(  # noqa: PLR0913
     profile: str = "",
     sandbox: bool = True,
     post_show: PostShowFactory | None = None,
+    post_verify: PostVerifyFactory | None = None,
 ) -> Generator[Callable[[str, int, int], None]]:
     if not err.is_terminal or err.is_dumb_terminal:
         yield _noop_progress
@@ -83,6 +84,7 @@ def progress(  # noqa: PLR0913
             profile=profile,
             sandbox=sandbox,
             post_show=post_show,
+            post_verify=post_verify,
         ) as tracker:
             yield tracker
         return

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections import Counter, OrderedDict, deque
@@ -32,7 +33,7 @@ from chaos_to_model.cli.deck.live_scene import LiveDeckState, LiveStageState, ra
 from chaos_to_model.config import WorkspaceConfig, load_config
 from chaos_to_model.core.errors import ConfigError, UnitError, WorkspaceError
 from chaos_to_model.inspection import paged
-from chaos_to_model.inspection.deck import DeckSnapshot, build_deck_snapshot
+from chaos_to_model.inspection.deck import PAGED_MEDIA_TYPES, DeckSnapshot, build_deck_snapshot
 from chaos_to_model.pipeline.protocol import WorkerError
 from chaos_to_model.pipeline.sandbox import Sandbox
 from chaos_to_model.store.cas import ObjectStore
@@ -50,7 +51,7 @@ type _StageStatus = Literal["pending", "active", "done", "failed"]
 type _DocStatus = Literal["done", "active", "pending", "quarantined"]
 type _TickerLevel = Literal["info", "ok", "warn", "error"]
 
-FLIP_DURATION = 0.40
+FLIP_DURATION = 0.65
 DEFAULT_POLL_INTERVAL = 1.0
 MAX_TICKER_ENTRIES = 64
 MAX_PNG_CACHE = 4
@@ -58,6 +59,28 @@ MAX_PNG_CACHE = 4
 _SIDE_B_START_IDX = 13
 _FLIP_MIDPOINT = 0.5
 _FLIP_MIN_PROGRESS = 0.001
+_WIND_MIN = 0.06
+_WIND_MAX = 0.94
+_WIND_SPAN = _WIND_MAX - _WIND_MIN
+_REW_MIN_DELTA = 0.01
+_REW_DT_RATE = 0.35
+_PACK_R_MIN = 9.5
+_PACK_R_MAX = 15.25
+_PACK_SPAN_SQ = _PACK_R_MAX * _PACK_R_MAX - _PACK_R_MIN * _PACK_R_MIN
+_TAPE_BASE_VEL = 36.0
+_TAPE_RATE_GAIN = 4.0
+_TAPE_RATE_CAP = 10.0
+_INITIAL_RIGHT_PHASE = 0.45
+_MODE_SPIN_DIR: Mapping[TransportMode, float] = {
+    "standby": 0.0,
+    "play": -1.0,
+    "rec": -1.0,
+    "flip": 0.0,
+    "rew": 1.0,
+    "stopping": -0.15,
+    "done": 0.0,
+    "error": 0.0,
+}
 _RATE_WINDOW_S = 3.0
 _MAX_RATE_TICKS = 4096
 _JOIN_TIMEOUT_S = 1.5
@@ -256,6 +279,7 @@ class _PollResult:
     live_page_updated: bool
     can_show_rows: bool
     png_entry: tuple[PngCacheKey, bytes] | None
+    signer_fp: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,6 +298,17 @@ class _ReadOnlyWorkspace:
     tables: TableStore
     objects: ObjectStore
     con: duckdb.DuckDBPyConnection
+
+
+@dataclass(slots=True)
+class _ReelDynamics:
+    wind_frac: float = _WIND_MIN
+    rew_start_wind: float | None = None
+    rewound: bool = False
+    angle_l: float = 0.0
+    angle_r: float = _INITIAL_RIGHT_PHASE
+    last_snapshot_at: float | None = None
+    flip_angles_mirrored: bool = False
 
 
 class CassetteTracker:
@@ -321,12 +356,18 @@ class CassetteTracker:
         self._flipped_to_b = False
         self._flip_started_at: float | None = None
         self._side: Literal["A", "B"] = "A"
+        self._reels = _ReelDynamics()
 
         self._stopping = False
         self._settled = False
         self._failed_detail: str | None = None
         self._export_id = ""
         self._can_show_rows = False
+        self._can_verify_export = False
+        self._signer_fp = ""
+        self._last_mode: TransportMode = "standby"
+        self._prev_mode: TransportMode | None = None
+        self._mode_changed_at: float = self._started_at - 1.0
         self._status_detail = _STANDBY_DETAIL
 
         self._updates = 0
@@ -341,13 +382,14 @@ class CassetteTracker:
         self._read_model = _DEFAULT_READ_MODEL
         self._gen_model = _UNSET_MODEL
         self._judge_model = "off" if profile == "quick" else _UNSET_MODEL
+        self._init_poller_state()
 
+    def _init_poller_state(self) -> None:
         self._live_page: CassetteLivePage | None = None
         self._live_key: _LiveKey | None = None
         self._png_cache: OrderedDict[PngCacheKey, bytes] = OrderedDict()
         self._target_px: tuple[int, int] = (_DEFAULT_PAGE_PX_W, _DEFAULT_PAGE_PX_H)
         self._inline_images = False
-
         self._poll_interval = DEFAULT_POLL_INTERVAL
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
@@ -381,6 +423,7 @@ class CassetteTracker:
 
             if not self._stopping and not self._settled and self._failed_detail is None:
                 self._status_detail = f"{stage} · {done}/{total}"
+            self._sync_mode_locked(now)
             wake = finished
         if wake:
             self._wake_event.set()
@@ -401,37 +444,57 @@ class CassetteTracker:
                 wake = True
             elif event.kind == "interrupt_requested":
                 self._mark_stopping_locked()
+            self._sync_mode_locked(now)
         if wake:
             self._wake_event.set()
 
     def on_interrupt(self) -> bool:
         """Enter stopping state and claim interrupt notice rendering so `Runner` stays quiet."""
+        now = time.monotonic()
         with self._lock:
             self._mark_stopping_locked()
+            self._sync_mode_locked(now)
         return True
 
-    def mark_settled(self, export_id: str = "", *, can_show_rows: bool = False) -> None:
+    def mark_settled(
+        self,
+        export_id: str = "",
+        *,
+        can_show_rows: bool = False,
+        can_verify_export: bool = False,
+    ) -> None:
         """Mark the pipeline run cleanly settled and ready for optional Act 4 handoff."""
+        now = time.monotonic()
         with self._lock:
+            already_settled = self._settled
+            prev_export = self._export_id
             self._settled = True
             self._stopping = False
             self._failed_detail = None
+            if self._reels.rewound:
+                self._reels.wind_frac = _WIND_MIN
             if export_id:
                 self._export_id = export_id
             if can_show_rows:
                 self._can_show_rows = True
-            msg = f"EXPORT VERIFIED · {export_id}" if export_id else "Pipeline settled"
-            self._status_detail = msg
-            self._append_ticker("C2M", msg, "ok")
+            if can_verify_export:
+                self._can_verify_export = True
+            if not already_settled or (export_id and export_id != prev_export):
+                msg = f"EXPORT VERIFIED · {export_id}" if export_id else "Pipeline settled"
+                self._status_detail = msg
+                self._append_ticker("C2M", msg, "ok")
+            self._sync_mode_locked(now)
 
     def mark_failed(self, detail: str) -> None:
         """Record a terminal pipeline failure without breaking the TUI teardown path."""
         cleaned = _clean_detail(detail) or "Pipeline failed"
+        now = time.monotonic()
         with self._lock:
             self._failed_detail = cleaned
             self._settled = False
             self._status_detail = cleaned
             self._append_ticker("ERR", cleaned, "error")
+            self._sync_mode_locked(now)
 
     def set_live_page_target_px(self, width_px: int, height_px: int) -> None:
         """Tell the background poller what pixel dimensions to rasterize `LIVE PAGE` at."""
@@ -515,9 +578,26 @@ class CassetteTracker:
                 wake = True
             self._prune_ticks_locked(now)
             recent_rate = len(self._ticks) / _RATE_WINDOW_S
-            mode, side, flip_progress = self._transport_state_locked(now)
+            mode, side, flip_progress = self._sync_mode_locked(now)
             stages = tuple(self._stages)
-            wind_frac = _compute_wind_frac(stages, active_idx=self._active_stage_idx, mode=mode)
+            dt = 0.0 if self._reels.last_snapshot_at is None else now - self._reels.last_snapshot_at
+            if not math.isfinite(dt) or dt < 0.0:
+                dt = 0.0
+            self._reels.last_snapshot_at = now
+            wind_frac = self._update_wind_locked(
+                stages,
+                mode=mode,
+                side=side,
+                flip_progress=flip_progress,
+                dt=dt,
+            )
+            self._integrate_angles_locked(
+                now=now,
+                dt=dt,
+                mode=mode,
+                recent_rate=recent_rate,
+                wind_frac=wind_frac,
+            )
             raw_docs = self._workspace_docs or self._input_docs
             docs = _apply_active_doc_status(raw_docs, self._active_doc, mode)
             state = CassetteState(
@@ -550,6 +630,12 @@ class CassetteTracker:
                 reel_style=reel_style,
                 can_show_rows=self._can_show_rows,
                 export_id=self._export_id,
+                angle_l=self._reels.angle_l,
+                angle_r=self._reels.angle_r,
+                prev_mode=self._prev_mode,
+                mode_age=max(0.0, now - self._mode_changed_at),
+                can_verify_export=self._can_verify_export,
+                signer_fp=self._signer_fp,
             )
         if wake:
             self._wake_event.set()
@@ -627,6 +713,7 @@ class CassetteTracker:
             self._read_model, self._gen_model, self._judge_model = result.models
             if result.can_show_rows:
                 self._can_show_rows = True
+            self._signer_fp = result.signer_fp
             if result.live_page_updated:
                 self._live_key = result.live_key
                 self._live_page = result.live_page
@@ -750,9 +837,30 @@ class CassetteTracker:
             self._append_ticker("INT", _STOP_TICKER_MSG, "warn")
 
     def _activate_stage_index(self, idx: int, stage_name: str, *, now: float) -> None:
+        prev_stage_name = self._active_stage_name
+        was_rewind = _is_rewind_stage(prev_stage_name)
+        is_rewind = _is_rewind_stage(stage_name)
+        if is_rewind and stage_name != prev_stage_name:
+            if was_rewind:
+                self._reels.rew_start_wind = self._reels.wind_frac
+            else:
+                cur_wind = (
+                    _compute_side_wind(self._stages, active_idx=self._active_stage_idx, side=self._side)
+                    if self._has_activity
+                    else _WIND_MIN
+                )
+                self._reels.rew_start_wind = cur_wind if cur_wind > _WIND_MIN + _REW_MIN_DELTA else _WIND_MAX
+                self._reels.wind_frac = self._reels.rew_start_wind
+            self._reels.rewound = True
+        elif not is_rewind:
+            self._reels.rew_start_wind = None
+            self._reels.rewound = False
+
         self._has_activity = True
         self._active_stage_idx = idx
         self._active_stage_name = stage_name
+        if is_rewind:
+            return
         if idx < _SIDE_B_START_IDX:
             self._saw_side_a = True
             self._side = "A"
@@ -812,6 +920,19 @@ class CassetteTracker:
         elif finished:
             self._append_ticker(badge, f"{stage} complete", "ok")
 
+    def _sync_mode_locked(self, now: float) -> tuple[TransportMode, Literal["A", "B"], float]:
+        mode, side, progress = self._transport_state_locked(now)
+        if mode != self._last_mode:
+            change_at = now
+            if self._last_mode == "flip" and mode == "rec" and self._flip_started_at is not None:
+                flip_end = self._flip_started_at + FLIP_DURATION
+                if flip_end <= now:
+                    change_at = flip_end
+            self._prev_mode = self._last_mode
+            self._last_mode = mode
+            self._mode_changed_at = change_at
+        return mode, side, progress
+
     def _transport_state_locked(self, now: float) -> tuple[TransportMode, Literal["A", "B"], float]:
         mode: TransportMode
         side: Literal["A", "B"] = self._side
@@ -833,6 +954,63 @@ class CassetteTracker:
         else:
             mode = "rec" if self._side == "B" else "play"
         return mode, side, progress
+
+    def _update_wind_locked(
+        self,
+        stages: Sequence[CassetteStage],
+        *,
+        mode: TransportMode,
+        side: Literal["A", "B"],
+        flip_progress: float,
+        dt: float,
+    ) -> float:
+        reels = self._reels
+        if mode == "standby":
+            wind = _WIND_MIN
+        elif mode == "done":
+            wind = _WIND_MIN if reels.rewound else _WIND_MAX
+        elif mode in ("stopping", "error"):
+            wind = reels.wind_frac
+        elif mode == "flip":
+            wind = _WIND_MAX if flip_progress < _FLIP_MIDPOINT else _WIND_MIN
+        elif mode == "rew":
+            if self._active_total <= 0 or (self._active_total == 1 and self._active_done <= 0):
+                wind = max(_WIND_MIN, reels.wind_frac - _REW_DT_RATE * dt)
+            else:
+                start_w = reels.rew_start_wind if reels.rew_start_wind is not None else _WIND_MAX
+                rew_frac = max(0.0, min(1.0, self._active_done / self._active_total))
+                wind = start_w - (start_w - _WIND_MIN) * rew_frac
+        else:
+            wind = _compute_side_wind(stages, active_idx=self._active_stage_idx, side=side)
+        reels.wind_frac = wind
+        return wind
+
+    def _integrate_angles_locked(
+        self,
+        *,
+        now: float,
+        dt: float,
+        mode: TransportMode,
+        recent_rate: float,
+        wind_frac: float,
+    ) -> None:
+        reels = self._reels
+        flip_past_mid = (
+            self._flip_started_at is not None
+            and (now - self._flip_started_at) >= FLIP_DURATION * _FLIP_MIDPOINT
+        )
+        if self._flipped_to_b and not reels.flip_angles_mirrored and flip_past_mid:
+            reels.angle_l, reels.angle_r = -reels.angle_r, -reels.angle_l
+            reels.flip_angles_mirrored = True
+
+        spin_dir = _MODE_SPIN_DIR[mode]
+        if spin_dir == 0.0 or dt <= 0.0:
+            return
+        r_left = math.sqrt(_PACK_R_MIN * _PACK_R_MIN + (1.0 - wind_frac) * _PACK_SPAN_SQ)
+        r_right = math.sqrt(_PACK_R_MIN * _PACK_R_MIN + wind_frac * _PACK_SPAN_SQ)
+        vel = _TAPE_BASE_VEL + _TAPE_RATE_GAIN * min(_TAPE_RATE_CAP, max(0.0, recent_rate))
+        reels.angle_l += spin_dir * vel / max(1.0, r_left) * dt
+        reels.angle_r += spin_dir * vel / max(1.0, r_right) * dt
 
     def _prune_ticks_locked(self, now: float) -> None:
         cutoff = now - _RATE_WINDOW_S
@@ -971,31 +1149,41 @@ def _format_stage_done_msg(event: StageEvent, *, failed_stage: bool) -> str:
     return " · ".join(parts)
 
 
-def _compute_wind_frac(
-    stages: Sequence[CassetteStage],
-    *,
-    active_idx: int,
-    mode: TransportMode,
-) -> float:
-    if mode == "done":
-        return 1.0
-    if mode == "standby":
+def _side_progress(stages: Sequence[CassetteStage], rel_active_idx: int) -> float:
+    count = len(stages)
+    if count <= 0:
         return 0.0
     completed = 0.0
     active_frac = 0.0
-    for stage in stages:
+    for offset, stage in enumerate(stages):
         if stage.status in ("done", "failed"):
             completed += 1.0
         elif stage.status == "active":
             frac = min(1.0, stage.done / stage.total) if stage.total > 0 else 0.0
             completed += frac
-            if stage.index == active_idx:
+            if offset == rel_active_idx:
                 active_frac = frac
-    active_slot = stages[active_idx]
-    if active_slot.status in ("done", "failed"):
-        active_frac = 1.0
-    position = max(completed, float(active_idx) + active_frac)
-    return max(0.0, min(1.0, position / float(_STAGE_COUNT)))
+    if 0 <= rel_active_idx < count:
+        active_slot = stages[rel_active_idx]
+        if active_slot.status in ("done", "failed"):
+            active_frac = 1.0
+        position = max(completed, float(rel_active_idx) + active_frac)
+    else:
+        position = completed
+    return max(0.0, min(1.0, position / float(count)))
+
+
+def _compute_side_wind(
+    stages: Sequence[CassetteStage],
+    *,
+    active_idx: int,
+    side: Literal["A", "B"],
+) -> float:
+    if side == "A":
+        frac = _side_progress(stages[:_SIDE_B_START_IDX], active_idx)
+    else:
+        frac = _side_progress(stages[_SIDE_B_START_IDX:], active_idx - _SIDE_B_START_IDX)
+    return _WIND_MIN + frac * _WIND_SPAN
 
 
 def _apply_active_doc_status(
@@ -1298,7 +1486,7 @@ def _render_live_png(
     target_px: tuple[int, int],
 ) -> bytes | None:
     try:
-        if snapshot.media_type == "pdf" and snapshot.doc_sha256:
+        if snapshot.media_type in PAGED_MEDIA_TYPES and snapshot.doc_sha256:
             page_img = _render_pdf_page_image(ctx, snapshot.doc_sha256, snapshot.page_no)
             if page_img is not None:
                 boxes = tuple(
@@ -1387,6 +1575,8 @@ def _poll_with_connection(
     live_key, live_page, updated, png_entry = _resolve_live_page_and_png(
         ctx, req, latest, (levels.elements, judged_total)
     )
+    pub = public_key_path(ctx.config.signing.path)
+    signer_fp = key_fingerprint(pub) if pub.is_file() else ""
     return _PollResult(
         levels=levels,
         docs=docs,
@@ -1397,6 +1587,7 @@ def _poll_with_connection(
         live_page_updated=updated,
         can_show_rows=latest is not None,
         png_entry=png_entry,
+        signer_fp=signer_fp,
     )
 
 

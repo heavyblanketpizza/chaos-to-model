@@ -48,13 +48,16 @@ def render_page_image(  # noqa: PLR0913, PLR0917
             crop,
         )
     else:
-        image, (per_x, per_y) = shown_frame(path, page_no)
-        page_width, page_height = image.width / per_x, image.height / per_y
-        if crop is not None:
-            image = image.crop(_pixels(crop, image, per_x, per_y))
-        before = image.width
-        image = fitted(image, max_side, fill=crop is not None)
-        per_point = per_x * image.width / before
+        try:
+            image, (per_x, per_y) = shown_frame(path, page_no)
+            page_width, page_height = image.width / per_x, image.height / per_y
+            if crop is not None:
+                image = image.crop(_pixels(crop, image, per_x, per_y))
+            before = image.width
+            image = fitted(image, max_side, fill=crop is not None)
+            per_point = per_x * image.width / before
+        except Image.DecompressionBombError as error:
+            raise ValueError(f"raster image exceeds decompression limit: {error}") from None
     before = image.width
     image = fitted(image, max_side, fill=False)
     per_point *= image.width / before
@@ -86,6 +89,27 @@ def page_image_of(value: object, *, max_side: int) -> PageImage:
     if len(rgb) != reply.width * reply.height * 3:
         raise ValueError(f"{len(rgb)} bytes are not {reply.width} by {reply.height} RGB pixels")
     return PageImage(reply.width, reply.height, rgb, reply.page_width, reply.page_height, reply.dpi)
+
+
+def load_raster_page_image(path: Path, *, page_no: int = 1, max_side: int = 1200) -> PageImage:
+    """Load an already-ingested CAS raster page image in-process without subprocess overhead."""
+    try:
+        image, (per_x, per_y) = shown_frame(path, page_no)
+        page_width, page_height = image.width / per_x, image.height / per_y
+        before = image.width
+        image = fitted(image, max_side, fill=False)
+        per_point = per_x * image.width / max(1, before)
+        rgb = image.tobytes()
+    except Image.DecompressionBombError as error:
+        raise ValueError(f"raster image exceeds decompression limit: {error}") from None
+    return PageImage(
+        width=image.width,
+        height=image.height,
+        rgb=rgb,
+        page_width=page_width,
+        page_height=page_height,
+        dpi=per_point * POINTS_PER_INCH,
+    )
 
 
 def png_of(page: PageImage) -> bytes:

@@ -11,12 +11,14 @@ import struct
 import termios
 import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
+from PIL import Image
 from rich.color import ColorSystem
 from rich.console import Console
 from typer.testing import CliRunner
@@ -29,13 +31,15 @@ from chaos_to_model.adapters.deck_media import (
     encode_kitty,
     frame_asset_png,
 )
-from chaos_to_model.adapters.page_image import PageImage, png_of
+from chaos_to_model.adapters.page_image import PageImage, load_raster_page_image, png_of
 from chaos_to_model.cli import _tty as tty_io
 from chaos_to_model.cli import render
 from chaos_to_model.cli.app import app
 from chaos_to_model.cli.deck import canvas as cv
 from chaos_to_model.cli.deck import palette as pal
 from chaos_to_model.cli.deck import perform_show
+from chaos_to_model.cli.deck import terminal as deck_terminal
+from chaos_to_model.cli.deck.fft_engine import RtaFftState
 from chaos_to_model.cli.deck.live_scene import (
     LIVE_HEIGHT,
     LiveDeckState,
@@ -43,6 +47,7 @@ from chaos_to_model.cli.deck.live_scene import (
     rail_index_for,
     render_live,
 )
+from chaos_to_model.cli.deck.session import SETTLE_HOLD_DURATION
 from chaos_to_model.cli.deck.show_scene import (
     COMPACT_MIN_H,
     COMPACT_MIN_W,
@@ -67,9 +72,12 @@ from chaos_to_model.cli.deck.terminal import (
 from chaos_to_model.cli.deck.transition import (
     BROWSE_CASCADE_DURATION,
     CASCADE_DURATION,
+    CASSETTE_TO_SHOW_DURATION,
     OPEN_CASCADE_DURATION,
     TRANSITION_NAME,
+    cassette_to_show_plan,
     ledger_tile_cascade,
+    run_transition,
 )
 from chaos_to_model.core.lineage import BBox, Lineage
 from chaos_to_model.core.multimodal import AssetRole, NormBBox
@@ -909,6 +917,159 @@ def test_workspace_deck_snapshot_and_cli_show_flags(tmp_path: Path) -> None:
     assert plain_res.output.lstrip().startswith("qa_pairs")
 
 
+def test_workspace_deck_page_png_annotates_scanned_image_pages(tmp_path: Path) -> None:
+    root = tmp_path / "ws_img"
+    ws = Workspace.init(root)
+    tables = TableStore(root)
+    objects = ObjectStore(root)
+
+    page_w, page_h = 200, 300
+    raw_page_png = png_of(
+        PageImage(
+            width=page_w,
+            height=page_h,
+            rgb=bytes([245, 240, 226] * (page_w * page_h)),
+            page_width=float(page_w),
+            page_height=float(page_h),
+            dpi=72.0,
+        )
+    )
+    doc_sha = objects.put_bytes(raw_page_png)
+    lineage = Lineage(sources=(), steps=())
+
+    parse_row = make_object(
+        ParseRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        doc_sha256=doc_sha,
+        route="standard",
+        reader="base",
+        page_range=None,
+        status="success",
+        errors=(),
+        docling_json="{}",
+        page_summaries=(),
+        duration_s=0.1,
+    )
+    doc_row = make_object(
+        DocumentRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        doc_sha256=doc_sha,
+        media_type="png",
+        size=len(raw_page_png),
+        triage=Triage(verdict="accepted", reason=None, detail=None),
+        page_count=1,
+        pdf_permissions=None,
+    )
+    file_row = make_object(
+        FileRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        path="raw/almanach_1789.png",
+        size=len(raw_page_png),
+        mtime_ns="1",
+        doc_sha256=doc_sha,
+        edition_sha256=None,
+    )
+    page_row = make_object(
+        PageRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        doc_sha256=doc_sha,
+        page_no=1,
+        width_pt=float(page_w),
+        height_pt=float(page_h),
+        rotation=0,
+        features=PageFeatures(
+            char_count=96,
+            text_area_ratio=0.35,
+            image_area_ratio=0.4,
+            image_count=1,
+            replacement_char_ratio=0.0,
+            script_hist=(),
+            invisible_chars=0,
+            offpage_chars=0,
+            tiny_font_chars=0,
+        ),
+        flags=(),
+        route="standard",
+        route_reason="scanned-image",
+    )
+    el_pic = make_object(
+        ElementRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        parse_id=parse_row.id,
+        doc_sha256=doc_sha,
+        page_no=1,
+        seq=1,
+        self_ref="#/pictures/0",
+        parent_ref=None,
+        label="picture",
+        content_layer="body",
+        text="",
+        level=None,
+        html=None,
+        latex=None,
+        bbox=BBox(l=20.0, t=20.0, r=180.0, b=140.0),
+        bbox_precision="element",
+        char_span=None,
+        picture_ref=None,
+    )
+    el_txt = make_object(
+        ElementRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        parse_id=parse_row.id,
+        doc_sha256=doc_sha,
+        page_no=1,
+        seq=2,
+        self_ref="#/texts/0",
+        parent_ref=None,
+        label="text",
+        content_layer="body",
+        text="UN ALMANACH DES MUSES DE 1789",
+        level=None,
+        html=None,
+        latex=None,
+        bbox=BBox(l=40.0, t=160.0, r=180.0, b=240.0),
+        bbox_precision="element",
+        char_span=(0, 29),
+        picture_ref=None,
+    )
+    tables.insert_if_absent("documents", [doc_row])
+    tables.insert_if_absent("files", [file_row])
+    tables.insert_if_absent("pages", [page_row])
+    tables.insert_if_absent("parses", [parse_row])
+    tables.insert_if_absent("elements", [el_pic, el_txt])
+    now = utcnow()
+    tables.upsert_heads(
+        [
+            HeadRow(entity="document", key=doc_sha, producer=_PRODUCER, run_id="r1", updated_at=now),
+            HeadRow(entity="pages", key=doc_sha, producer=_PRODUCER, run_id="r1", updated_at=now),
+            HeadRow(entity="parse", key=doc_sha, producer=_PRODUCER, run_id="r1", updated_at=now),
+            HeadRow(entity="elements", key=parse_row.id, producer=_PRODUCER, run_id="r1", updated_at=now),
+        ]
+    )
+
+    snap = ws.deck_snapshot(doc_sha[:12])
+    assert snap.media_type == "png"
+    assert snap.can_render_page is True
+    assert len(snap.elements) == 2
+
+    annotated = ws.deck_page_png(snap, max_width=200, max_height=300)
+    assert annotated is not None
+    assert annotated.startswith(_PNG_SIG)
+    with Image.open(io.BytesIO(annotated)) as img:
+        rgb = img.convert("RGB")
+        assert rgb.size == (200, 300)
+        raw = rgb.tobytes()
+        colors = {raw[i : i + 3] for i in range(0, len(raw), 3)}
+        assert bytes((245, 240, 226)) in colors
+        assert len(colors) > 3
+
+
 def _assert_cjk_pairs_intact(canvas: cv.DeckCanvas) -> None:
     width, height = canvas.width, canvas.height
     for row in range(height):
@@ -927,7 +1088,7 @@ def test_ledger_tile_cascade_endpoints_and_determinism(tmp_path: Path) -> None:
     assert TRANSITION_NAME == "Ledger Tile Cascade"
     assert pytest.approx(1.85) == CASCADE_DURATION
     assert OPEN_CASCADE_DURATION > 0.0
-    assert BROWSE_CASCADE_DURATION > 0.0
+    assert BROWSE_CASCADE_DURATION == 0.0
     fake_asset = tmp_path / "fig.png"
     fake_asset.write_bytes(_PNG_SIG)
     opts = RenderOptions(width=FULL_MIN_W, height=FULL_MIN_H, inline_images=True)
@@ -1055,7 +1216,7 @@ def test_non_qa_rows_render_cleanly_in_compact_and_narrow_layouts(
         assert "1 proofs" not in rendered
 
 
-def test_interactive_browse_show_runs_ledger_tile_cascade_when_unhurried(
+def test_interactive_browse_show_switches_pages_without_transition_effect(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("TERM", "xterm-256color")
@@ -1084,55 +1245,15 @@ def test_interactive_browse_show_runs_ledger_tile_cascade_when_unhurried(
             env={},
         )
 
-    master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 46, 160, 0, 0))
-    received = bytearray()
-    done = threading.Event()
-
-    def watch() -> None:
-        while True:
-            was_done = done.is_set()
-            if select.select([master], [], [], 0.02)[0]:
-                try:
-                    chunk = os.read(master, 65536)
-                except OSError:
-                    return
-                if not chunk:
-                    return
-                received.extend(chunk)
-            elif was_done:
-                return
-
-    def feeder() -> None:
-        time.sleep(0.08)
-        os.write(master, b"j")
-        time.sleep(BROWSE_CASCADE_DURATION + 0.22)
-        os.write(master, b"q")
-
-    watcher = threading.Thread(target=watch)
-    watcher.start()
-    writer = threading.Thread(target=feeder)
-    writer.start()
-    try:
-        with os.fdopen(os.dup(slave), "w", encoding="utf-8") as stream:
-            console = Console(
-                file=stream, width=160, height=46, force_terminal=True, soft_wrap=True, emoji=False
-            )
-            run_browser(console)
-            stream.flush()
-    finally:
-        writer.join(timeout=5)
-        os.close(slave)
-        done.set()
-        watcher.join(timeout=5)
-        os.close(master)
-
-    raw = received.decode("utf-8", errors="replace")
-    assert raw.count("\x1b[?2026h") >= 5
-    assert "◈" in raw
-    screen = "\n".join(_replay_ansi(raw, 160, 45))
-    assert "0d0d388c6afff87e" in screen
-    assert "VISUAL PROOF ONLY" in screen
+    raw = _run_in_pty(160, 46, run_browser, feed=b"jkq", feed_delay=0.08)
+    frames = raw.split("\x1b[?2026h")
+    assert len(frames) == 4
+    assert "◈" not in raw
+    screen_after_j = "\n".join(_replay_ansi("\x1b[?2026h".join(frames[:3]), 160, 45))
+    assert "0d0d388c6afff87e" in screen_after_j
+    assert "VISUAL PROOF ONLY" in screen_after_j
+    screen_after_k = "\n".join(_replay_ansi(raw, 160, 45))
+    assert "d4205a8b66662830" in screen_after_k
     assert "\x1b[?25h" in raw
 
 
@@ -1277,3 +1398,488 @@ def test_play_show_sigwinch_mid_cascade_redraws_static_frame_at_new_size(
     assert snap.row_id in plain_after
     assert "compact 124x37" in plain_after
     assert "\x1b[?25h" in raw
+
+
+def test_fast_transition_durations_and_cassette_to_show_bay_completion() -> None:
+    assert pytest.approx(1.85) == CASCADE_DURATION
+    assert pytest.approx(0.55) == CASSETTE_TO_SHOW_DURATION
+    assert pytest.approx(0.38) == OPEN_CASCADE_DURATION
+    assert BROWSE_CASCADE_DURATION <= 0.25
+    assert SETTLE_HOLD_DURATION <= 0.25
+
+    plan = cassette_to_show_plan(FULL_MIN_W, FULL_MIN_H)
+    assert pytest.approx(CASCADE_DURATION) == plan.duration
+    assert plan is cassette_to_show_plan(FULL_MIN_W, FULL_MIN_H)
+
+    old_c = cv.DeckCanvas(FULL_MIN_W, FULL_MIN_H, fill_bg=pal.BG)
+    old_c.box(2, 2, FULL_MIN_W - 4, FULL_MIN_H - 4, border=pal.GOLD, bg=pal.DEEP)
+    new_c = render_show(
+        _sample_snapshot(mode="dual"),
+        at=None,
+        options=RenderOptions(width=FULL_MIN_W, height=FULL_MIN_H),
+    )
+
+    mid = run_transition(old_c, new_c, 0.5, plan)
+    _assert_cjk_pairs_intact(mid)
+    assert mid.width == FULL_MIN_W
+    assert mid.height == FULL_MIN_H
+    assert mid.text() != old_c.text()
+    assert mid.text() != new_c.text()
+    assert "◈" in mid.ch
+    assert any(ch in ("╭", "╮", "╰", "╯") for ch in mid.ch)
+
+    near_end = run_transition(old_c, new_c, 0.98, plan)
+    _assert_cjk_pairs_intact(near_end)
+    near_end_text = near_end.text()
+    assert "LINEAGE" in near_end_text
+    assert "CHECKS" in near_end_text
+    assert "PROOF" in near_end_text
+    assert "한국산개구리" in near_end_text
+
+    done = run_transition(old_c, new_c, 1.0, plan)
+    _assert_cjk_pairs_intact(done)
+    assert done.ch == new_c.ch
+    assert done.fg == new_c.fg
+    assert done.bg == new_c.bg
+
+
+def test_interactive_browse_show_caches_snapshots_and_media_across_revisits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    snap1 = _sample_snapshot(mode="dual")
+    snap2 = replace(
+        snap1,
+        row_id="0d0d388c6afff87e",
+        row_full="0d0d388c6afff87e" + "1" * 48,
+        page_no=59,
+        proof_mode="visual_only",
+        text_proof=None,
+    )
+    rows = {snap1.row_full: snap1, snap2.row_full: snap2}
+    tiny_png = png_of(
+        PageImage(
+            width=8, height=8, rgb=bytes([40, 120, 200] * 64), page_width=8.0, page_height=8.0, dpi=72.0
+        )
+    )
+    lock = threading.Lock()
+    load_counts: dict[str, int] = {}
+    media_counts: dict[tuple[str, str], int] = {}
+
+    def counting_load(rid: str) -> DeckSnapshot:
+        with lock:
+            load_counts[rid] = load_counts.get(rid, 0) + 1
+        return rows[rid]
+
+    def counting_media(snap: DeckSnapshot, kind: str, _w: int, _h: int) -> bytes:
+        with lock:
+            key = (snap.row_full, kind)
+            media_counts[key] = media_counts.get(key, 0) + 1
+        return tiny_png
+
+    def run_browser(console: Console) -> None:
+        monkeypatch.setattr("chaos_to_model.cli.deck.terminal._keys_fd", console.file.fileno)
+        monkeypatch.setattr(os, "tcgetpgrp", _same_pgrp)
+        browse_show(
+            BrowseRequest(
+                snapshot=snap1,
+                console=console,
+                row_ids=(snap1.row_full, snap2.row_full),
+                load_snapshot=counting_load,
+                images=True,
+                media=counting_media,
+            ),
+            env={"KITTY_WINDOW_ID": "1"},
+        )
+
+    raw = _run_in_pty(160, 46, run_browser, feed=b"jkjkq", feed_delay=0.06)
+    assert "\x1b[?25h" in raw
+    assert load_counts.get(snap1.row_full, 0) == 0
+    assert load_counts.get(snap2.row_full, 0) == 1
+    assert media_counts.get((snap1.row_full, "page"), 0) == 1
+    assert media_counts.get((snap2.row_full, "page"), 0) == 1
+
+
+def test_workspace_deck_raster_fast_path_skips_sandbox_and_invalidates_on_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "ws_fast_raster"
+    ws = Workspace.init(root)
+    tables = TableStore(root)
+    objects = ObjectStore(root)
+
+    raw_png = png_of(
+        PageImage(
+            width=120,
+            height=160,
+            rgb=bytes([242, 236, 224] * (120 * 160)),
+            page_width=120.0,
+            page_height=160.0,
+            dpi=72.0,
+        )
+    )
+    doc_sha = objects.put_bytes(raw_png)
+    lineage = Lineage(sources=(), steps=())
+    doc_row = make_object(
+        DocumentRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        doc_sha256=doc_sha,
+        media_type="png",
+        size=len(raw_png),
+        triage=Triage(verdict="accepted", reason=None, detail=None),
+        page_count=1,
+        pdf_permissions=None,
+    )
+    file_row = make_object(
+        FileRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        path="raw/fast_plate.png",
+        size=len(raw_png),
+        mtime_ns="1",
+        doc_sha256=doc_sha,
+        edition_sha256=None,
+    )
+    tables.insert_if_absent("documents", [doc_row])
+    tables.insert_if_absent("files", [file_row])
+    tables.upsert_heads(
+        [HeadRow(entity="document", key=doc_sha, producer=_PRODUCER, run_id="r1", updated_at=utcnow())]
+    )
+
+    snap = ws.deck_snapshot(doc_sha, table_hint="documents")
+    assert snap.table == "documents"
+    assert snap.media_type == "png"
+
+    def fail_sandbox(*_args: object, **_kwargs: object) -> PageImage:
+        raise AssertionError("raster deck_page_png must load in-process without spawning sandbox")
+
+    monkeypatch.setattr(ws, "page_image", fail_sandbox)
+    rendered = ws.deck_page_png(snap, max_width=120, max_height=160)
+    assert rendered is not None
+    assert rendered.startswith(_PNG_SIG)
+
+    # Writing a second document must invalidate the cached deck DuckDB connection cleanly
+    raw_png2 = png_of(
+        PageImage(
+            width=64,
+            height=64,
+            rgb=bytes([180, 200, 220] * (64 * 64)),
+            page_width=64.0,
+            page_height=64.0,
+            dpi=72.0,
+        )
+    )
+    doc_sha2 = objects.put_bytes(raw_png2)
+    doc_row2 = make_object(
+        DocumentRow,
+        producer=_PRODUCER,
+        lineage=lineage,
+        doc_sha256=doc_sha2,
+        media_type="png",
+        size=len(raw_png2),
+        triage=Triage(verdict="accepted", reason=None, detail=None),
+        page_count=1,
+        pdf_permissions=None,
+    )
+    tables.insert_if_absent("documents", [doc_row2])
+    tables.upsert_heads(
+        [HeadRow(entity="document", key=doc_sha2, producer=_PRODUCER, run_id="r2", updated_at=utcnow())]
+    )
+    snap2 = ws.deck_snapshot(doc_sha2, table_hint="documents")
+    assert snap2.doc_sha256 == doc_sha2
+
+
+def test_workspace_deck_page_png_handles_prefix_sha_and_corrupt_or_bomb_rasters(tmp_path: Path) -> None:
+    ws_root = tmp_path / "ws_bomb"
+    ws = Workspace.init(ws_root, sandbox=True)
+    objects = ObjectStore(ws_root)
+    ok_path = tmp_path / "ok.png"
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(ok_path, format="PNG")
+    ws.ingest([ok_path])
+    snap = ws.deck_snapshot(ws.deck_row_ids("documents")[0])
+
+    # Prefix doc_sha256 falls back to Workspace.page_image prefix expansion instead of raising ValueError
+    prefix_png = ws.deck_page_png(replace(snap, doc_sha256=snap.doc_sha256[:12]))
+    assert prefix_png is not None
+    assert prefix_png.startswith(_PNG_SIG)
+
+    # Synthetic 20000x20000 PNG decompression bomb raises ValueError at adapter boundary -> None
+    ihdr = struct.pack(">IIBBBBB", 20000, 20000, 8, 2, 0, 0, 0)
+    bomb_bytes = (
+        _PNG_SIG
+        + struct.pack(">I", len(ihdr))
+        + b"IHDR"
+        + ihdr
+        + struct.pack(">I", zlib.crc32(b"IHDR" + ihdr) & 0xFFFFFFFF)
+        + struct.pack(">I", 0)
+        + b"IEND"
+        + struct.pack(">I", zlib.crc32(b"IEND") & 0xFFFFFFFF)
+    )
+    bomb_sha = str(objects.put_bytes(bomb_bytes))
+    with pytest.raises(ValueError, match="decompression limit"):
+        load_raster_page_image(objects.path_of(bomb_sha))
+    assert ws.deck_page_png(replace(snap, doc_sha256=bomb_sha, page_asset_path=None)) is None
+
+    # Corrupt CAS raster bytes also fall back cleanly to None (both sandboxed and non-sandboxed)
+    corrupt_sha = str(objects.put_bytes(b"not a valid png"))
+    assert ws.deck_page_png(replace(snap, doc_sha256=corrupt_sha, page_asset_path=None)) is None
+    ws_nosandbox = Workspace.open(ws_root, sandbox=False)
+    assert ws_nosandbox.deck_page_png(replace(snap, doc_sha256=bomb_sha, page_asset_path=None)) is None
+    assert ws_nosandbox.deck_page_png(replace(snap, doc_sha256=corrupt_sha, page_asset_path=None)) is None
+
+
+def test_browse_cache_skips_redundant_prefetch_for_unrenderable_neighbors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    r0 = replace(_sample_snapshot(mode="dual"), row_id="r0", row_full="r0" + "0" * 62, can_render_page=True)
+    r1 = replace(
+        _sample_snapshot(mode="text_only"),
+        row_id="r1",
+        row_full="r1" + "1" * 62,
+        can_render_page=False,
+        visual_proof=None,
+    )
+    r2 = replace(
+        _sample_snapshot(mode="text_only"),
+        row_id="r2",
+        row_full="r2" + "2" * 62,
+        can_render_page=False,
+        visual_proof=None,
+    )
+    snaps = {r0.row_full: r0, r1.row_full: r1, r2.row_full: r2}
+    load_calls: list[str] = []
+    media_calls: list[tuple[str, str]] = []
+
+    def load_snap(rid: str) -> DeckSnapshot:
+        load_calls.append(rid)
+        return snaps[rid]
+
+    def load_media(snap: DeckSnapshot, kind: str, _w: int, _h: int) -> bytes:
+        media_calls.append((snap.row_id, kind))
+        return _PNG_SIG
+
+    browse_cache_cls: Any = vars(deck_terminal)["_BrowseCache"]
+    cache: Any = browse_cache_cls(r0.row_full, r0, load_snap, load_media)
+    prefetch_runs = 0
+    orig_prefetch: Any = cache._prefetch_one
+
+    def counted_prefetch(rid: str, specs: tuple[tuple[Literal["page", "crop"], int, int], ...]) -> None:
+        nonlocal prefetch_runs
+        prefetch_runs += 1
+        orig_prefetch(rid, specs)
+
+    monkeypatch.setattr(cache, "_prefetch_one", counted_prefetch)
+    slots: tuple[tuple[Literal["page", "crop"], int, int], ...] = (("page", 200, 300), ("crop", 100, 100))
+    ids = (r0.row_full, r1.row_full, r2.row_full)
+    try:
+        for _ in range(5):
+            cache.prefetch_neighbors(ids, 0, slots)
+            time.sleep(0.03)
+    finally:
+        cache.close()
+
+    assert sorted(load_calls) == sorted([r1.row_full, r2.row_full])
+    assert media_calls == []
+    assert prefetch_runs == 2
+
+
+def test_render_show_displays_full_three_digit_page_numbers_without_overflow() -> None:
+    opts = RenderOptions(width=FULL_MIN_W, height=FULL_MIN_H)
+    for page_no, expected_tag in ((5, "05 "), (40, "40 "), (105, "105"), (249, "249"), (1234, "999")):
+        snap = replace(_sample_snapshot(mode="dual"), page_no=page_no, total_pages=256)
+        canvas = render_show(snap, at=None, options=opts)
+        _assert_cjk_pairs_intact(canvas)
+        for line in canvas.text().splitlines():
+            assert cv.cell_w(line) <= FULL_MIN_W
+        for row in (1, 2, 3):
+            assert canvas.ch[row * FULL_MIN_W + 130] == "│"
+        actual_tag = "".join(canvas.ch[2 * FULL_MIN_W + col] for col in range(127, 130))
+        assert actual_tag == expected_tag
+
+
+def test_show_crown_fft_paints_on_deep_bg_and_updates_across_live_ticks() -> None:
+    snap = _sample_snapshot(mode="dual")
+
+    def _crown_cells(canvas: cv.DeckCanvas, x0: int, width: int) -> list[tuple[str, int, int]]:
+        return [
+            (
+                canvas.ch[r * canvas.width + c],
+                canvas.fg[r * canvas.width + c],
+                canvas.bg[r * canvas.width + c],
+            )
+            for r in (1, 2, 3)
+            for c in range(x0, x0 + width)
+        ]
+
+    # Settled and live full/compact renders paint Crown FFT over pal.DEEP (never pal.VOID)
+    for w, h, fft_x0, fft_w in ((FULL_MIN_W, FULL_MIN_H, 3, 22), (COMPACT_MIN_W, COMPACT_MIN_H, 2, 14)):
+        settled = render_show(snap, at=None, options=RenderOptions(width=w, height=h))
+        settled_cells = _crown_cells(settled, fft_x0, fft_w)
+        assert all(bg != pal.VOID for _, _, bg in settled_cells)
+        assert any(bg == pal.DEEP for _, _, bg in settled_cells)
+
+    # Live clock ticks animate the Crown FFT and mini-reels
+    live_a = render_show(
+        snap, at=None, options=RenderOptions(width=FULL_MIN_W, height=FULL_MIN_H, live_clock=1.0)
+    )
+    live_b = render_show(
+        snap, at=None, options=RenderOptions(width=FULL_MIN_W, height=FULL_MIN_H, live_clock=2.4)
+    )
+    cells_a = _crown_cells(live_a, 3, 22)
+    cells_b = _crown_cells(live_b, 3, 22)
+    assert all(bg != pal.VOID for _, _, bg in cells_a + cells_b)
+    assert cells_a != cells_b
+
+    # Explicit RtaFftState snapshots drive distinct live Crown FFT frames
+    rta = RtaFftState(initial_mode="play")
+    fft_1 = rta.step(1.2, mode="play", activity=0.72)
+    fft_2 = rta.step(2.9, mode="play", activity=0.85)
+    snap_a = render_show(
+        snap,
+        at=None,
+        options=RenderOptions(width=FULL_MIN_W, height=FULL_MIN_H, fft_snapshot=fft_1, live_clock=1.2),
+    )
+    snap_b = render_show(
+        snap,
+        at=None,
+        options=RenderOptions(width=FULL_MIN_W, height=FULL_MIN_H, fft_snapshot=fft_2, live_clock=2.9),
+    )
+    assert _crown_cells(snap_a, 3, 22) != _crown_cells(snap_b, 3, 22)
+    assert all(bg != pal.VOID for _, _, bg in _crown_cells(snap_a, 3, 22))
+    assert all(bg != pal.VOID for _, _, bg in _crown_cells(snap_b, 3, 22))
+
+
+def test_show_vernier_gutter_renders_neon_double_bar_on_exact_proof_overlap() -> None:
+    base = _sample_snapshot(mode="dual")
+    assert base.visual_proof is not None
+    assert base.text_proof is not None
+
+    # Overlapping visual [0.20..0.55] and text [0.40..0.75] bands -> bright neon "║" in Vernier gutter col 102
+    overlapping = replace(
+        base,
+        visual_proof=replace(base.visual_proof, y0_frac=0.20, y1_frac=0.55),
+        text_proof=replace(base.text_proof, y0_frac=0.40, y1_frac=0.75),
+    )
+    canvas = render_show(overlapping, at=None, options=RenderOptions(width=FULL_MIN_W, height=FULL_MIN_H))
+    gutter = [
+        (
+            ry,
+            canvas.ch[ry * FULL_MIN_W + 102],
+            canvas.fg[ry * FULL_MIN_W + 102],
+            canvas.bold[ry * FULL_MIN_W + 102],
+        )
+        for ry in range(8, 40)
+    ]
+    overlap_rows = [row for row in gutter if row[1] == "║"]
+    vis_only_rows = [row for row in gutter if row[1] == "┃" and row[2] == pal.NEON]
+    txt_only_rows = [row for row in gutter if row[1] == "┃" and row[2] == pal.CYAN]
+    assert overlap_rows
+    assert all(fg == pal.NEON and is_bold for _, _, fg, is_bold in overlap_rows)
+    assert vis_only_rows
+    assert txt_only_rows
+
+    # Disjoint visual [0.10..0.28] and text [0.65..0.82] bands -> zero "║" overlap markers
+    disjoint = replace(
+        base,
+        visual_proof=replace(base.visual_proof, y0_frac=0.10, y1_frac=0.28),
+        text_proof=replace(base.text_proof, y0_frac=0.65, y1_frac=0.82),
+    )
+    disjoint_canvas = render_show(
+        disjoint, at=None, options=RenderOptions(width=FULL_MIN_W, height=FULL_MIN_H)
+    )
+    assert all(disjoint_canvas.ch[ry * FULL_MIN_W + 102] != "║" for ry in range(8, 40))
+
+
+def test_show_toast_text_on_penultimate_row_and_verify_footer_key() -> None:
+    snap = _sample_snapshot(mode="dual")
+
+    def _row_text(canvas: cv.DeckCanvas, row: int) -> str:
+        base = row * canvas.width
+        return "".join(canvas.ch[base + c] for c in range(canvas.width) if not canvas.wide_trail[base + c])
+
+    with_toast = render_show(
+        snap,
+        at=None,
+        options=RenderOptions(
+            width=FULL_MIN_W,
+            height=FULL_MIN_H,
+            interactive=True,
+            can_verify_export=True,
+            toast_text="i inline mode on",
+        ),
+    )
+    penultimate = _row_text(with_toast, FULL_MIN_H - 2)
+    footer = _row_text(with_toast, FULL_MIN_H - 1)
+    assert "i" in penultimate
+    assert "inline mode on" in penultimate
+    assert "v" in footer
+    assert "verify" in footer
+
+    # Single-phrase toast without a short key prefix also renders cleanly on row height - 2
+    plain_toast = render_show(
+        snap,
+        at=None,
+        options=RenderOptions(
+            width=FULL_MIN_W,
+            height=FULL_MIN_H,
+            interactive=True,
+            can_verify_export=False,
+            toast_text="PROVENANCE READY",
+        ),
+    )
+    assert "PROVENANCE READY" in _row_text(plain_toast, FULL_MIN_H - 2)
+    assert "verify" not in _row_text(plain_toast, FULL_MIN_H - 1)
+
+
+def test_annotate_page_png_dual_proof_active_tags_do_not_overlap() -> None:
+    w, h = 420, 520
+    page = PageImage(
+        width=w,
+        height=h,
+        rgb=bytes([246, 244, 238] * (w * h)),
+        page_width=float(w),
+        page_height=float(h),
+        dpi=72.0,
+    )
+
+    def _rgb_bytes(png_bytes: bytes) -> bytes:
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            return img.convert("RGB").tobytes()
+
+    def _changed_coords(before: bytes, after: bytes) -> set[tuple[int, int]]:
+        return {
+            (idx % w, idx // w)
+            for idx in range(w * h)
+            if before[idx * 3 : idx * 3 + 3] != after[idx * 3 : idx * 3 + 3]
+        }
+
+    def _bbox(coords: set[tuple[int, int]]) -> tuple[int, int, int, int]:
+        xs = [x for x, _ in coords]
+        ys = [y for _, y in coords]
+        return min(xs), min(ys), max(xs) + 1, max(ys) + 1
+
+    # Two overlapping/adjacent active boxes whose naive top-left tags would collide directly
+    box1_plain = DeckBox("#/pictures/1", "picture", 60.0, 120.0, 260.0, 240.0, active=True, tag="")
+    box2_plain = DeckBox("#/texts/2", "text", 60.0, 124.0, 260.0, 260.0, active=True, tag="")
+    box1_tagged = replace(box1_plain, tag="PROOF 1 · #/pictures/1")
+    box2_tagged = replace(box2_plain, tag="PROOF 2 · #/texts/2")
+
+    px_none = _rgb_bytes(annotate_page_png(page, [box1_plain, box2_plain], max_width=w, max_height=h))
+    px_one = _rgb_bytes(annotate_page_png(page, [box1_tagged, box2_plain], max_width=w, max_height=h))
+    px_both = _rgb_bytes(annotate_page_png(page, [box1_tagged, box2_tagged], max_width=w, max_height=h))
+
+    tag1_coords = _changed_coords(px_none, px_one)
+    tag2_coords = _changed_coords(px_one, px_both)
+    assert tag1_coords
+    assert tag2_coords
+    assert tag1_coords.isdisjoint(tag2_coords)
+
+    x0a, y0a, x1a, y1a = _bbox(tag1_coords)
+    x0b, y0b, x1b, y1b = _bbox(tag2_coords)
+    overlap_x = min(x1a, x1b) - max(x0a, x0b)
+    overlap_y = min(y1a, y1b) - max(y0a, y0b)
+    assert overlap_x <= 0 or overlap_y <= 0, (
+        f"dual-proof tags overlap: tag1={(x0a, y0a, x1a, y1a)} tag2={(x0b, y0b, x1b, y1b)}"
+    )

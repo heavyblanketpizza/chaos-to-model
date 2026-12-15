@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -17,6 +18,7 @@ from chaos_to_model.cli.deck._layout import (
     DeckLayout,
     build_layout,
 )
+from chaos_to_model.cli.deck.fft_engine import FftSnapshot
 
 if TYPE_CHECKING:
     from chaos_to_model.inspection.deck import DeckSnapshot
@@ -52,6 +54,22 @@ _CROP_META_MIN = 0.30
 _JUDGE_READY_U = 0.65
 _HOP_LIT_MIN = 0.1
 _VERNIER_LOCK_MIN = 0.15
+_THREE_DIGIT_PAGE = 100
+_MAX_LCD_PAGE = 999
+_CELL_ASPECT = 2.1
+_PG_ROW = 8
+_PG_W = 54
+_PG_H = 32
+_BM_X = 104.0
+_BM_Y = 9.0
+_BM_W = 52.0
+_BM_H = 30.0
+_VIS_SPAN_HALF_FALLBACK = 2.3 / (_PG_H - 1)
+_TXT_SPAN_HALF_FALLBACK = 0.8 / (_PG_H - 1)
+_TOAST_MIN_H = 3
+_TOAST_KEY_MAX_W = 4
+_TOAST_PARTS = 2
+_VERNIER_Y_MAX_STEP = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +80,11 @@ class RenderOptions:
     height: int = FULL_MIN_H
     inline_images: bool = False
     interactive: bool = False
+    can_return_to_cassette: bool = False
+    can_verify_export: bool = False
+    fft_snapshot: FftSnapshot | None = None
+    live_clock: float | None = None
+    toast_text: str = ""
 
 
 def render_show(
@@ -109,8 +132,65 @@ def _checks_counts(snapshot: DeckSnapshot) -> tuple[int, int]:
 
 def _keys_for(opts: RenderOptions) -> tuple[tuple[str, str], ...]:
     if opts.interactive:
-        return (("j/k", "row"), ("i", "inline/ssh"), ("e", "inspect"), ("q", "quit"))
+        keys: list[tuple[str, str]] = [("j/k", "row"), ("i", "inline/ssh"), ("e", "inspect")]
+        if opts.can_verify_export:
+            keys.append(("v", "verify"))
+        if opts.can_return_to_cassette:
+            keys.append(("b", "deck"))
+        keys.append(("q", "quit"))
+        return tuple(keys)
     return (("c2m show -i", "browse"), ("--still", "static"), ("--plain", "text"))
+
+
+def _draw_toast(scr: cv.DeckCanvas, toast_text: str) -> None:
+    clean = toast_text.strip()
+    if not clean or scr.height < _TOAST_MIN_H:
+        return
+    row = scr.height - 2
+    max_w = max(8, min(42, scr.width - 6))
+    parts = clean.split(None, 1)
+    if len(parts) == _TOAST_PARTS and cv.cell_w(parts[0]) <= _TOAST_KEY_MAX_W:
+        key_str = f" {parts[0]} "
+        lbl_str = f" {cv.fit(parts[1], max(4, max_w - cv.cell_w(key_str) - 4))} "
+        total_w = cv.cell_w(key_str) + cv.cell_w(lbl_str) + 2
+        tx = max(2, scr.width - 3 - total_w)
+        scr.put(tx, row, "▕", pal.NEON, pal.BG)
+        nx = scr.put(tx + 1, row, key_str, pal.DEEP, pal.NEON, bold=True)
+        ex = scr.put(nx, row, lbl_str, pal.ICE, pal.STORM, bold=True)
+        scr.put(ex, row, "▏", pal.STORM, pal.BG)
+        return
+    badge = f" {cv.fit(clean, max(4, max_w - 2))} "
+    total_w = cv.cell_w(badge) + 2
+    tx = max(2, scr.width - 3 - total_w)
+    scr.put(tx, row, "▕", pal.NEON, pal.BG)
+    ex = scr.put(tx + 1, row, badge, pal.ICE, pal.STORM, bold=True)
+    scr.put(ex, row, "▏", pal.STORM, pal.BG)
+
+
+def _draw_crown_fft(
+    scr: cv.DeckCanvas,
+    rect: tuple[int, int, int, int],
+    t: float,
+    *,
+    settled: bool,
+    opts: RenderOptions,
+) -> None:
+    fx, fy, fw, fh = rect
+    fft_live = opts.live_clock is not None or opts.fft_snapshot is not None
+    fft_now = opts.live_clock if opts.live_clock is not None else t
+    fft_settle = 0.0 if fft_live else (1.0 if settled else cv.smooth(cv.span(t, 1.95, 0.85)))
+    cv.draw_blended_fft(
+        scr,
+        fx,
+        fy,
+        fw,
+        fh,
+        fft_now,
+        fft_settle,
+        bg=pal.DEEP,
+        mode="play",
+        snapshot=opts.fft_snapshot,
+    )
 
 
 def _draw_wrapped_quote(
@@ -135,7 +215,7 @@ class _FullFrame:
     layout: DeckLayout
     t: float
     settled: bool
-    inline_images: bool
+    opts: RenderOptions
 
 
 def _render_full(
@@ -147,8 +227,8 @@ def _render_full(
     opts: RenderOptions,
 ) -> cv.DeckCanvas:
     scr = cv.DeckCanvas(layout.width, layout.height, fill_bg=pal.BG)
-    frame = _FullFrame(snap=snap, layout=layout, t=t, settled=settled, inline_images=opts.inline_images)
-    _draw_full_crown(scr, snap, layout, t, settled=settled)
+    frame = _FullFrame(snap=snap, layout=layout, t=t, settled=settled, opts=opts)
+    _draw_full_crown(scr, frame)
     _draw_full_left(scr, frame)
     _draw_full_vernier_bay(scr, frame)
 
@@ -159,6 +239,8 @@ def _render_full(
     )
     for (x0, x1, row, color), prog in zip(layout.conduits, conduit_progress, strict=True):
         cv.draw_conduit(scr, x0, x1, row, color=color, progress=prog)
+
+    _draw_toast(scr, opts.toast_text)
 
     pos_tag = f" · row {snap.row_index + 1}/{snap.row_total}" if snap.row_total >= _MULTI_ROW_MIN else ""
     sig_tag = "Ed25519" if snap.signed else "local"
@@ -173,16 +255,9 @@ def _render_full(
     return scr
 
 
-def _draw_full_crown(
-    scr: cv.DeckCanvas,
-    snap: DeckSnapshot,
-    layout: DeckLayout,
-    t: float,
-    *,
-    settled: bool,
-) -> None:
-    _draw_full_crown_header(scr, snap, t, settled=settled)
-    _draw_full_crown_bays(scr, snap, layout, t, settled=settled)
+def _draw_full_crown(scr: cv.DeckCanvas, frame: _FullFrame) -> None:
+    _draw_full_crown_header(scr, frame.snap, frame.t, settled=frame.settled)
+    _draw_full_crown_bays(scr, frame)
 
 
 def _draw_full_crown_header(scr: cv.DeckCanvas, snap: DeckSnapshot, t: float, *, settled: bool) -> None:
@@ -216,14 +291,8 @@ def _draw_full_crown_header(scr: cv.DeckCanvas, snap: DeckSnapshot, t: float, *,
     scr.rput(135, 0, cv.fit(f"{snap.recipe} · {snap.language}", 34), pal.DIM, pal.DEEP)
 
 
-def _draw_full_crown_bays(
-    scr: cv.DeckCanvas,
-    snap: DeckSnapshot,
-    layout: DeckLayout,
-    t: float,
-    *,
-    settled: bool,
-) -> None:
+def _draw_full_crown_bays(scr: cv.DeckCanvas, frame: _FullFrame) -> None:
+    snap, layout, t, settled, opts = frame.snap, frame.layout, frame.t, frame.settled, frame.opts
     proofs = _proof_count(snap)
     proof_word = "proof" if proofs == 1 else "proofs"
 
@@ -235,10 +304,8 @@ def _draw_full_crown_bays(
         scr.put(130, ry, "│", pal.LINE, pal.DEEP)
         scr.put(158, ry, "│", pal.GUTTER, pal.DEEP)
 
-    fft_settle = 1.0 if settled else cv.smooth(cv.span(t, 1.95, 0.85))
     if layout.crown_fft is not None:
-        fx, fy, fw, fh = layout.crown_fft
-        cv.draw_blended_fft(scr, fx, fy, fw, fh, t, fft_settle, bg=pal.VOID)
+        _draw_crown_fft(scr, layout.crown_fft, t, settled=settled, opts=opts)
 
     stage_u = cv.ease_out(cv.span(t, 0.0, 1.48), 1.35)
     target_stage = max(0, min(16, snap.stage_index))
@@ -247,26 +314,30 @@ def _draw_full_crown_bays(
 
     pg_u = cv.ease_out(cv.span(t, 0.0, 0.78), 2.4)
     cur_pg = snap.page_no if settled else max(1, round(pg_u * snap.page_no))
-    lcd_text = f"{min(999, cur_pg):03d}/{min(999, snap.total_pages):03d}"
+    lcd_text = f"{min(_MAX_LCD_PAGE, cur_pg):03d}/{min(_MAX_LCD_PAGE, snap.total_pages):03d}"
     cv.draw_lcd(scr, 99, 1, lcd_text, pal.GOLD, pal.DEEP)
     scr.put(127, 1, "P.", pal.DIM, pal.DEEP, bold=True)
-    scr.put(127, 2, f"{snap.page_no % 100:02d}", pal.GOLD, pal.DEEP, bold=True)
+    clamped_pg = max(0, min(_MAX_LCD_PAGE, snap.page_no))
+    page_tag = f"{clamped_pg:03d}" if clamped_pg >= _THREE_DIGIT_PAGE else f"{clamped_pg:02d}"
+    scr.put(127, 2, page_tag, pal.GOLD, pal.DEEP, bold=True)
     scr.put(127, 3, cv.fit(snap.language, 3), pal.SLATE, pal.DEEP)
 
-    reels_settled = settled or t >= _T_REELS_LOCKED
-    bead_u = _WIDE_TAPE_BEAD if reels_settled else (0.15 + 0.73 * cv.ease_io(cv.span(t, 0.0, 2.30)))
+    reels_locked = settled or t >= _T_REELS_LOCKED
+    reels_settled = reels_locked and opts.live_clock is None
+    reel_now = opts.live_clock if opts.live_clock is not None else t
+    bead_u = _WIDE_TAPE_BEAD if reels_locked else (0.15 + 0.73 * cv.ease_io(cv.span(t, 0.0, 2.30)))
     if layout.crown_reels is not None:
         rx, _, rw, _ = layout.crown_reels
         scr.put(rx, 1, "C-17 · CrO2", pal.ORANGE, pal.DEEP, bold=True)
         scr.rput(
             rx + rw - 1,
             1,
-            "LOCKED" if reels_settled else "SEEKING",
-            pal.GREEN if reels_settled else pal.NEON,
+            "LOCKED" if reels_locked else "SEEKING",
+            pal.GREEN if reels_locked else pal.NEON,
             pal.DEEP,
             bold=True,
         )
-        cv.draw_reels(scr, rx, 2, rw, t, settled=reels_settled, bead_u=bead_u, bg=pal.DEEP)
+        cv.draw_reels(scr, rx, 2, rw, reel_now, settled=reels_settled, bead_u=bead_u, bg=pal.DEEP)
 
         cx = scr.put(rx, 3, f"{len(snap.elements)}", pal.BLUE, pal.DEEP, bold=True)
         cx = scr.put(cx + 1, 3, "el ·", pal.DIM, pal.DEEP)
@@ -276,13 +347,12 @@ def _draw_full_crown_bays(
         scr.put(cx + 1, 3, proof_word, pal.ICE, pal.DEEP)
 
     scr.put(1, 4, "╰" + "─" * 24 + "┴" + "─" * 69 + "┴" + "─" * 33 + "┴" + "─" * 27 + "╯", pal.GUTTER, pal.BG)
-    scr.put(4, 4, " 22-BAND FFT · LIVE ", pal.TEAL, pal.BG, bold=True)
-    scr.put(31, 4, " 17-STAGE FM RAIL · ING..JDG ", pal.BLUE, pal.BG, bold=True)
-    scr.rput(94, 4, f" {cv.fit(snap.route_short, 24)} ", pal.DIM, pal.BG)
-    pg_ratio = f"{snap.page_no:03d}/{snap.total_pages:03d}"
-    scr.put(101, 4, cv.fit(f" PAGE {pg_ratio} · {snap.printed_page} ", 28), pal.GOLD, pal.BG, bold=True)
+    scr.put(4, 4, " 22-BAND FFT · LIVE ", pal.DIM, pal.BG)
+    scr.put(31, 4, " 17-STAGE FM RAIL · ING..JDG ", pal.DIM, pal.BG)
+    scr.rput(95, 4, f" {cv.fit(snap.route_short, 24)} ", pal.DIM, pal.BG)
+    scr.put(104, 4, cv.fit(f" FOLIO LCD · {snap.printed_page} ", 24), pal.DIM, pal.BG)
     deck_leg = " TAPE DECK · Ed25519 " if snap.signed else " TAPE DECK · LOCAL "
-    scr.put(135, 4, deck_leg, pal.ORANGE, pal.BG, bold=True)
+    scr.put(135, 4, deck_leg, pal.DIM, pal.BG)
 
 
 def _draw_full_left(scr: cv.DeckCanvas, frame: _FullFrame) -> None:
@@ -332,7 +402,7 @@ def _draw_full_proof_bay(scr: cv.DeckCanvas, frame: _FullFrame) -> None:
         frame.layout,
         frame.t,
         frame.settled,
-        frame.inline_images,
+        frame.opts.inline_images,
     )
     proof_locked = settled or t >= _T_PROOF_LOCKED
     vis = snap.visual_proof
@@ -395,27 +465,29 @@ def _draw_full_visual_proof(
     crop_rev = 1.0 if settled else cv.ease_out(cv.span(t, 0.72, 0.62), 2.3)
     if crop_rev > _CROP_SHOW_MIN:
         if inline_images and vis.asset_path is not None:
-            scr.box(3, 15, 28, 8, pal.NEON, pal.VOID, style="round")
-            scr.add_slot("crop", 4, 16, 26, 6)
+            scr.box(3, 16, 28, 7, pal.GUTTER, pal.VOID, style="round")
+            scr.pill(4, 16, cv.fit(f"PROOF 1 · {vis.ref}", 24), pal.NEON, pal.DEEP, bold=True)
+            scr.add_slot("crop", 4, 17, 26, 5)
         else:
             cv.paint_crop_wireframe(
                 scr,
-                (3, 15, 28, 8),
+                (3, 16, 28, 7),
                 label=f"PROOF 1 · {vis.ref}",
                 sha_short=f"{vis.asset_sha256[:10]}…",
                 norm_str=vis.norm_str,
                 size_str=vis.size_str,
             )
+            scr.pill(4, 16, cv.fit(f"PROOF 1 · {vis.ref}", 24), pal.NEON, pal.DEEP, bold=True)
     scr.put(3, 23, cv.fit(f"sha {vis.asset_sha256[:8]}… · {vis.size_str}", 28), pal.DIM, pal.PANEL)
-    scr.vline(32, 15, 9, "│", pal.LINE, pal.PANEL)
+    scr.vline(32, 16, 8, "│", pal.LINE, pal.PANEL)
     if txt is not None:
-        scr.pill(34, 15, "PROOF 2", pal.CORAL, pal.DEEP, bold=True)
-        scr.put(44, 15, cv.fit(txt.ref, 22), pal.CYAN, pal.PANEL, bold=True)
-        scr.rput(93, 15, cv.fit(txt.box_str, 24), pal.DIM, pal.PANEL)
+        px = scr.pill(34, 16, "PROOF 2", pal.NEON, pal.DEEP, bold=True)
+        scr.put(px + 1, 16, cv.fit(txt.ref, 22), pal.CYAN, pal.PANEL, bold=True)
+        scr.rput(93, 16, cv.fit(txt.box_str, 24), pal.DIM, pal.PANEL)
         if settled or t >= _T_QUOTE_START:
             q_quote = txt.quote if settled else cv.typed(txt.quote, t, _T_QUOTE_START, cps=130.0)
-            n_q = _draw_wrapped_quote(scr, (34, 16, 60, 2), q_quote, bar_col=pal.NEON)
-            span_row = 16 + max(1, n_q)
+            n_q = _draw_wrapped_quote(scr, (34, 17, 58, 2), q_quote, bar_col=pal.NEON)
+            span_row = 17 + max(1, n_q)
             scr.put(
                 34,
                 span_row,
@@ -424,16 +496,14 @@ def _draw_full_visual_proof(
                 pal.PANEL,
             )
     else:
-        scr.pill(34, 15, "VISUAL PROOF ONLY", pal.GOLD, pal.DEEP, bold=True)
-        scr.put(54, 15, "1 LOCKED", pal.TEAL, pal.PANEL, bold=True)
-        scr.rput(93, 15, cv.fit(vis.box_str, 22), pal.DIM, pal.PANEL)
+        vx = scr.pill(34, 16, "VISUAL PROOF ONLY", pal.GOLD, pal.DEEP, bold=True)
+        scr.pill(vx + 1, 16, "1 LOCKED", pal.TEAL, pal.DEEP, bold=True)
+        scr.rput(93, 16, cv.fit(vis.box_str, 22), pal.DIM, pal.PANEL)
         if settled or t >= _T_QUOTE_START:
             note = f"Visual-only grounding ({snap.recipe}) · no text span"
             q_note = note if settled else cv.typed(note, t, _T_QUOTE_START, cps=95.0)
             _draw_wrapped_quote(scr, (34, 17, 60, 1), q_note, bar_col=pal.GOLD)
-            scr.put(
-                34, 18, cv.fit(f"anchor {vis.ref} · visual-only ({snap.recipe})", 59), pal.SLATE, pal.PANEL
-            )
+            scr.put(34, 18, cv.fit(f"anchor {vis.ref} · source {snap.short_file}", 59), pal.SLATE, pal.PANEL)
     if crop_rev > _CROP_META_MIN:
         meta = f"{vis.ref} · {vis.box_str}" if txt is not None else f"{vis.ref} · {vis.size_str}"
         lock_msg = (
@@ -451,19 +521,23 @@ def _draw_full_text_proof(scr: cv.DeckCanvas, snap: DeckSnapshot, t: float, *, s
     txt = snap.text_proof
     if txt is None:
         return
-    scr.pill(3, 15, "PROOF 1 · TEXT", pal.CORAL, pal.DEEP, bold=True)
-    scr.put(20, 15, cv.fit(txt.ref, 36), pal.CYAN, pal.PANEL, bold=True)
-    scr.rput(93, 15, cv.fit(txt.box_str, 28), pal.DIM, pal.PANEL)
+    px = scr.pill(3, 16, "PROOF 1 · TEXT", pal.NEON, pal.DEEP, bold=True)
+    scr.put(px + 1, 16, cv.fit(txt.ref, 36), pal.CYAN, pal.PANEL, bold=True)
+    scr.rput(93, 16, cv.fit(txt.box_str, 28), pal.DIM, pal.PANEL)
+    n_q = 1
     if settled or t >= _T_TEXT_QUOTE_START:
         q_quote = txt.quote if settled else cv.typed(txt.quote, t, _T_TEXT_QUOTE_START, cps=165.0)
-        _draw_wrapped_quote(scr, (3, 17, 90, 4), q_quote, bar_col=pal.NEON)
+        n_q = max(1, _draw_wrapped_quote(scr, (3, 17, 88, 2), q_quote, bar_col=pal.NEON))
     scr.put(
         3,
-        22,
-        cv.fit(f"span {txt.span_str} · precision: {txt.precision} · source {snap.short_file}", 90),
+        17 + n_q,
+        cv.fit(f"span {txt.span_str} · precision: {txt.precision} · verbatim match", 90),
         pal.SLATE,
         pal.PANEL,
     )
+    mx = scr.put(3, 20, "TEXT-ONLY MODE", pal.CYAN, pal.PANEL, bold=True)
+    scr.put(mx, 20, cv.fit(f" · no figure crop required ({snap.recipe})", 94 - mx), pal.DIM, pal.PANEL)
+    scr.put(3, 21, cv.fit(f"source {snap.short_file} · {snap.route_short}", 90), pal.SLATE, pal.PANEL)
     scr.put(
         3,
         23,
@@ -643,13 +717,125 @@ def _draw_full_lineage(
     )
 
 
+def _vernier_fit_bounds(
+    width_pt: float,
+    height_pt: float,
+    *,
+    inline_fit: bool,
+) -> tuple[float, float, float, float]:
+    if inline_fit and width_pt > 0.0 and height_pt > 0.0:
+        fit_scale = min(_BM_W / width_pt, (_BM_H * _CELL_ASPECT) / height_pt)
+        fit_w = width_pt * fit_scale
+        fit_h = (height_pt * fit_scale) / _CELL_ASPECT
+        img_c0 = _BM_X + (_BM_W - fit_w) * 0.5
+        img_r0 = _BM_Y + (_BM_H - fit_h) * 0.5
+        return img_c0, img_c0 + fit_w, img_r0, img_r0 + fit_h
+    return 103.0, 157.0, float(_PG_ROW), float(_PG_ROW + _PG_H - 1)
+
+
+def _proof_y_bounds(
+    y_frac: float,
+    y0_frac: float | None,
+    y1_frac: float | None,
+    half_fallback: float,
+) -> tuple[float, float]:
+    if y0_frac is not None and y1_frac is not None:
+        lo = cv.clamp(min(y0_frac, y1_frac))
+        hi = cv.clamp(max(y0_frac, y1_frac), lo, 1.0)
+        return lo, hi
+    mid = cv.clamp(y_frac)
+    return cv.clamp(mid - half_fallback), cv.clamp(mid + half_fallback)
+
+
+def _map_vernier_rows(
+    y0_frac: float,
+    y1_frac: float,
+    *,
+    img_r0: float,
+    img_r1: float,
+    inline_fit: bool,
+) -> tuple[int, int]:
+    if not inline_fit:
+        iy = _PG_ROW + 1
+        ih = _PG_H - 2
+        r0 = max(iy, min(iy + ih - 1, iy + round(y0_frac * ih)))
+        r1 = max(r0, min(iy + ih - 1, iy + round(y1_frac * ih) - 1))
+        return r0, r1
+    span_r = max(1e-6, img_r1 - img_r0)
+    py0 = img_r0 + y0_frac * span_r
+    py1 = img_r0 + y1_frac * span_r
+    r0 = math.ceil(py0 - 0.5)
+    r1 = math.floor(py1 - 0.5)
+    if r1 < r0:
+        mid = round((py0 + py1) * 0.5 - 0.5)
+        r0 = mid
+        r1 = mid
+    r0 = max(_PG_ROW, min(_PG_ROW + _PG_H - 1, r0))
+    r1 = max(r0, min(_PG_ROW + _PG_H - 1, r1))
+    return r0, r1
+
+
+def _draw_vernier_x_ruler(
+    scr: cv.DeckCanvas,
+    w_pt: int,
+    *,
+    img_c0: float,
+    img_c1: float,
+    inline_fit: bool,
+) -> None:
+    scr.put(99, 7, "pt", pal.SLATE, pal.PANEL)
+    w_str = f"{w_pt}"
+    if inline_fit:
+        x0_col = round(img_c0)
+        x1_col = round(img_c1)
+        max_right_start = x1_col - len(w_str)
+        scr.put(x0_col, 7, "0", pal.SLATE, pal.PANEL)
+        prev_end = x0_col + 1
+        for step in range(1, 5):
+            lbl = f"{round(w_pt * step * 0.2)}"
+            cx = round(img_c0 + step * 0.2 * (img_c1 - img_c0) - len(lbl) * 0.5)
+            if cx > prev_end and cx + len(lbl) < max_right_start:
+                scr.put(cx, 7, lbl, pal.SLATE, pal.PANEL)
+                prev_end = cx + len(lbl)
+        scr.rput(x1_col, 7, w_str, pal.DIM, pal.PANEL)
+        return
+    scr.put(103, 7, "0", pal.SLATE, pal.PANEL)
+    for step in range(1, 5):
+        lbl = f"{round(w_pt * step * 0.2)}"
+        cx = 103 + round(step * 0.2 * (_PG_W - 1)) - len(lbl) // 2
+        scr.put(cx, 7, lbl, pal.SLATE, pal.PANEL)
+    scr.rput(157, 7, w_str, pal.DIM, pal.PANEL)
+
+
+def _vernier_y_labels(h_pt: int, *, img_r0: float, img_r1: float, inline_fit: bool) -> dict[int, str]:
+    if inline_fit:
+        img_h = max(1e-6, img_r1 - img_r0)
+        labels: dict[int, str] = {}
+        for step in range(6):
+            frac = step * 0.2
+            ry = max(_PG_ROW, min(_PG_ROW + _PG_H - 1, round(img_r0 + frac * img_h - 0.5)))
+            if step == 0:
+                val = 0
+            elif step == _VERNIER_Y_MAX_STEP:
+                val = h_pt
+            else:
+                val = round(cv.clamp((ry + 0.5 - img_r0) / img_h) * h_pt)
+            labels[ry] = f"{val:3d}"
+        return labels
+    y_rows = (8, 14, 21, 27, 34, 39)
+    return {
+        r: f"{round(h_pt * (r - _PG_ROW) / (_PG_H - 1)):3d}" if r != y_rows[-1] else f"{h_pt:3d}"
+        for r in y_rows
+    }
+
+
 def _draw_full_vernier_bay(scr: cv.DeckCanvas, frame: _FullFrame) -> None:
     snap, layout, t, settled, inline_images = (
         frame.snap,
         frame.layout,
         frame.t,
         frame.settled,
-        frame.inline_images,
+        frame.opts.inline_images,
     )
     proofs = _proof_count(snap)
     lock_lbl = f"{len(snap.elements)} boxes · {_proof_label(proofs)} locked"
@@ -671,50 +857,55 @@ def _draw_full_vernier_bay(scr: cv.DeckCanvas, frame: _FullFrame) -> None:
 
     w_pt = round(snap.width_pt)
     h_pt = round(snap.height_pt)
-    scr.put(99, 7, "pt", pal.SLATE, pal.PANEL)
-    x_stops = (0, round(w_pt * 0.2), round(w_pt * 0.4), round(w_pt * 0.6), round(w_pt * 0.8))
-    x_ruler = (
-        f"{x_stops[0]}      {x_stops[1]:3d}      {x_stops[2]:3d}      {x_stops[3]:3d}      {x_stops[4]:3d}"
-    )
-    scr.put(103, 7, x_ruler, pal.SLATE, pal.PANEL)
-    scr.rput(157, 7, f"{w_pt}", pal.DIM, pal.PANEL)
+    inline_fit = inline_images and snap.can_render_page
+    img_c0, img_c1, img_r0, img_r1 = _vernier_fit_bounds(snap.width_pt, snap.height_pt, inline_fit=inline_fit)
+    _draw_vernier_x_ruler(scr, w_pt, img_c0=img_c0, img_c1=img_c1, inline_fit=inline_fit)
 
-    pg_row, pg_w, pg_h = 8, 54, 32
-    y_rows = (8, 14, 21, 27, 34, 39)
-    y_labels = {
-        r: f"{round(h_pt * (r - pg_row) / (pg_h - 1)):3d}" if r != y_rows[-1] else f"{h_pt:3d}"
-        for r in y_rows
-    }
+    y_labels = _vernier_y_labels(h_pt, img_r0=img_r0, img_r1=img_r1, inline_fit=inline_fit)
     lock_u = 1.0 if settled else cv.span(t, 1.20, 0.50)
 
     fig_r0 = fig_r1 = -1
     if snap.visual_proof is not None:
-        fc = pg_row + snap.visual_proof.y_frac * (pg_h - 1)
-        fig_r0, fig_r1 = max(pg_row, round(fc - 2.3)), min(pg_row + pg_h - 1, round(fc + 2.3))
+        vy0, vy1 = _proof_y_bounds(
+            snap.visual_proof.y_frac,
+            snap.visual_proof.y0_frac,
+            snap.visual_proof.y1_frac,
+            _VIS_SPAN_HALF_FALLBACK,
+        )
+        fig_r0, fig_r1 = _map_vernier_rows(vy0, vy1, img_r0=img_r0, img_r1=img_r1, inline_fit=inline_fit)
     txt_r0 = txt_r1 = -1
     if snap.text_proof is not None:
-        tc = pg_row + snap.text_proof.y_frac * (pg_h - 1)
-        txt_r0, txt_r1 = max(pg_row, round(tc - 0.8)), min(pg_row + pg_h - 1, round(tc + 0.8))
+        ty0, ty1 = _proof_y_bounds(
+            snap.text_proof.y_frac,
+            snap.text_proof.y0_frac,
+            snap.text_proof.y1_frac,
+            _TXT_SPAN_HALF_FALLBACK,
+        )
+        txt_r0, txt_r1 = _map_vernier_rows(ty0, ty1, img_r0=img_r0, img_r1=img_r1, inline_fit=inline_fit)
 
-    for ry in range(pg_row, pg_row + pg_h):
+    for ry in range(_PG_ROW, _PG_ROW + _PG_H):
         if ry in y_labels:
             scr.put(99, ry, y_labels[ry], pal.DIM, pal.PANEL)
-        if fig_r0 <= ry <= fig_r1 and lock_u > _VERNIER_LOCK_MIN:
+        in_vis = fig_r0 <= ry <= fig_r1 and lock_u > _VERNIER_LOCK_MIN
+        in_txt = txt_r0 <= ry <= txt_r1 and lock_u > _VERNIER_LOCK_MIN
+        if in_vis and in_txt:
+            scr.put(102, ry, "║", pal.NEON, pal.PANEL, bold=True)
+        elif in_vis:
             scr.put(102, ry, "┃", pal.NEON, pal.PANEL, bold=True)
-        elif txt_r0 <= ry <= txt_r1 and lock_u > _VERNIER_LOCK_MIN:
+        elif in_txt:
             scr.put(102, ry, "┃", pal.CYAN, pal.PANEL, bold=True)
         elif ry in y_labels:
             scr.put(102, ry, "├", pal.DIM, pal.PANEL)
         else:
             scr.put(102, ry, "·", pal.LINE, pal.PANEL)
 
-    if inline_images and snap.can_render_page:
-        scr.box(103, pg_row, pg_w, pg_h, pal.GUTTER, pal.VOID, style="single")
-        scr.add_slot("page", 104, pg_row + 1, pg_w - 2, pg_h - 2)
+    if inline_fit:
+        scr.box(103, _PG_ROW, _PG_W, _PG_H, pal.GUTTER, pal.VOID, style="single")
+        scr.add_slot("page", 104, _PG_ROW + 1, _PG_W - 2, _PG_H - 2)
     else:
         cv.paint_page_wireframe(
             scr,
-            (103, pg_row, pg_w, pg_h),
+            (103, _PG_ROW, _PG_W, _PG_H),
             snap.elements,
             (snap.width_pt, snap.height_pt),
             figure_size_str=snap.visual_proof.size_str if snap.visual_proof else "",
@@ -762,9 +953,10 @@ def _render_compact(
     opts: RenderOptions,
 ) -> cv.DeckCanvas:
     scr = cv.DeckCanvas(layout.width, layout.height, fill_bg=pal.BG)
-    _draw_compact_crown(scr, snap, layout, t, settled=settled)
+    _draw_compact_crown(scr, snap, layout, t, settled=settled, opts=opts)
     _draw_compact_left(scr, snap, layout, inline_images=opts.inline_images)
     _draw_compact_page(scr, snap, layout, inline_images=opts.inline_images)
+    _draw_toast(scr, opts.toast_text)
     cv.draw_status_bar(
         scr,
         pill_label="LIVE DECK",
@@ -775,13 +967,14 @@ def _render_compact(
     return scr
 
 
-def _draw_compact_crown(
+def _draw_compact_crown(  # noqa: PLR0913
     scr: cv.DeckCanvas,
     snap: DeckSnapshot,
     layout: DeckLayout,
     t: float,
     *,
     settled: bool,
+    opts: RenderOptions,
 ) -> None:
     w = layout.width
     p_chk, n_chk = _checks_counts(snap)
@@ -808,10 +1001,8 @@ def _draw_compact_crown(
 
     scr.fill(1, 1, w - 2, 3, " ", pal.ICE, pal.DEEP)
     if layout.crown_fft is not None:
-        fx, fy, fw, fh = layout.crown_fft
-        cv.draw_blended_fft(
-            scr, fx, fy, fw, fh, t, 1.0 if settled else cv.smooth(cv.span(t, 1.9, 0.8)), bg=pal.VOID
-        )
+        fx, _fy, fw, _fh = layout.crown_fft
+        _draw_crown_fft(scr, layout.crown_fft, t, settled=settled, opts=opts)
         scr.vline(fx + fw + 1, 1, 3, "│", pal.LINE, pal.DEEP)
 
     target_stage = max(0, min(16, snap.stage_index))
@@ -822,9 +1013,11 @@ def _draw_compact_crown(
 
     if layout.crown_reels is not None:
         rx, _, reels_w, _ = layout.crown_reels
+        reels_settled = (settled or t >= _T_REELS_LOCKED) and opts.live_clock is None
+        reel_now = opts.live_clock if opts.live_clock is not None else t
         scr.vline(rx - 2, 1, 3, "│", pal.LINE, pal.DEEP)
         scr.put(rx, 1, "C-17 · CrO2", pal.ORANGE, pal.DEEP, bold=True)
-        cv.draw_reels(scr, rx, 2, reels_w, t, settled=settled or t >= _T_REELS_LOCKED, bg=pal.DEEP)
+        cv.draw_reels(scr, rx, 2, reels_w, reel_now, settled=reels_settled, bg=pal.DEEP)
         scr.put(
             rx,
             3,
@@ -833,6 +1026,52 @@ def _draw_compact_crown(
             pal.DEEP,
         )
     scr.hline(1, 4, w - 2, "─", pal.GUTTER, pal.BG)
+
+
+def _draw_compact_proof_bay(
+    scr: cv.DeckCanvas,
+    snap: DeckSnapshot,
+    layout: DeckLayout,
+    *,
+    inline_images: bool,
+) -> None:
+    px, py, pw, prf_h = layout.proof_panel
+    scr.panel(px, py, pw, prf_h, f"PROOF · {snap.proof_mode.upper()}", pal.NEON, border=pal.NEON)
+    if snap.visual_proof is not None:
+        crop_w = 22
+        if inline_images and snap.visual_proof.asset_path is not None:
+            scr.box(3, py + 1, crop_w, prf_h - 2, pal.NEON, pal.VOID, style="round")
+            scr.add_slot("crop", 4, py + 2, crop_w - 2, prf_h - 4)
+        else:
+            cv.paint_crop_wireframe(
+                scr,
+                (3, py + 1, crop_w, prf_h - 2),
+                label=snap.visual_proof.ref,
+                sha_short=snap.visual_proof.asset_sha256[:8],
+                norm_str=snap.visual_proof.norm_str,
+                size_str=snap.visual_proof.size_str,
+            )
+        tx = 3 + crop_w + 2
+        tw = pw - crop_w - 6
+        if snap.text_proof is not None:
+            _draw_wrapped_quote(scr, (tx, py + 1, tw, 2), snap.text_proof.quote, bar_col=pal.NEON)
+            scr.wrap_text(tx, py + 4, tw, 2, snap.visual_proof.caption, pal.BODY, pal.PANEL)
+        else:
+            scr.put(tx, py + 1, "VISUAL PROOF ONLY", pal.GOLD, pal.PANEL, bold=True)
+            scr.wrap_text(tx, py + 3, tw, 3, snap.visual_proof.caption, pal.BODY, pal.PANEL)
+    elif snap.text_proof is not None:
+        n_q = max(
+            1, _draw_wrapped_quote(scr, (3, py + 1, pw - 4, 3), snap.text_proof.quote, bar_col=pal.NEON)
+        )
+        cue_y = py + 1 + n_q
+        if cue_y < py + prf_h - 1:
+            scr.put(
+                3,
+                cue_y,
+                cv.fit("TEXT-ONLY MODE · no figure crop required", pw - 4),
+                pal.CYAN,
+                pal.PANEL,
+            )
 
 
 def _draw_compact_left(
@@ -864,32 +1103,7 @@ def _draw_compact_left(
     scr.pill(3, qy + 5, "KEY", pal.GOLD, pal.DEEP)
     scr.pill(9, qy + 5, cv.fit(snap.key_summary, left_w - 14), pal.STORM, pal.GOLD)
 
-    px, py, pw, prf_h = layout.proof_panel
-    scr.panel(px, py, pw, prf_h, f"PROOF · {snap.proof_mode.upper()}", pal.NEON, border=pal.NEON)
-    if snap.visual_proof is not None:
-        crop_w = 22
-        if inline_images and snap.visual_proof.asset_path is not None:
-            scr.box(3, py + 1, crop_w, prf_h - 2, pal.NEON, pal.VOID, style="round")
-            scr.add_slot("crop", 4, py + 2, crop_w - 2, prf_h - 4)
-        else:
-            cv.paint_crop_wireframe(
-                scr,
-                (3, py + 1, crop_w, prf_h - 2),
-                label=snap.visual_proof.ref,
-                sha_short=snap.visual_proof.asset_sha256[:8],
-                norm_str=snap.visual_proof.norm_str,
-                size_str=snap.visual_proof.size_str,
-            )
-        tx = 3 + crop_w + 2
-        tw = pw - crop_w - 6
-        if snap.text_proof is not None:
-            _draw_wrapped_quote(scr, (tx, py + 1, tw, 2), snap.text_proof.quote, bar_col=pal.NEON)
-            scr.wrap_text(tx, py + 4, tw, 2, snap.visual_proof.caption, pal.BODY, pal.PANEL)
-        else:
-            scr.put(tx, py + 1, "VISUAL PROOF ONLY", pal.GOLD, pal.PANEL, bold=True)
-            scr.wrap_text(tx, py + 3, tw, 3, snap.visual_proof.caption, pal.BODY, pal.PANEL)
-    elif snap.text_proof is not None:
-        _draw_wrapped_quote(scr, (3, py + 1, pw - 4, 4), snap.text_proof.quote, bar_col=pal.NEON)
+    _draw_compact_proof_bay(scr, snap, layout, inline_images=inline_images)
 
     ckx, cky, half, cj_h = layout.checks_panel
     scr.panel(ckx, cky, half, cj_h, "CHECKS", pal.GREEN, right=f"{p_chk}/{n_chk}", border=pal.GUTTER)
@@ -1046,6 +1260,7 @@ def _render_narrow(
         line = f"◆ {cv.fit(hop.name, 8):<8} {cv.fit(hop.target + ' · ' + hop.payload, w - 18)}"
         scr.put(3, ly + 1 + i, line, rc, pal.PANEL)
 
+    _draw_toast(scr, opts.toast_text)
     cv.draw_status_bar(
         scr,
         pill_label="DECK",

@@ -10,6 +10,7 @@ from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 from chaos_to_model.adapters.page_image import PageImage
 
 type RGB = tuple[int, int, int]
+type _PixelRect = tuple[int, int, int, int]
 
 _NEON: RGB = (255, 46, 151)
 _CYAN: RGB = (125, 207, 255)
@@ -35,6 +36,22 @@ _LABEL_COLORS: dict[str, RGB] = {
 _KITTY_CHUNK = 4096
 _MIN_PIXELS = 8
 _RETICLE_MIN = 6
+_ACTIVE_PIC_ALPHA = 12
+_ACTIVE_TEXT_ALPHA = 38
+_TAG_GAP = 2
+_TAG_INSET = 3
+_PENALTY_PLACED_TAG = 100.0
+_PENALTY_OTHER_ACTIVE = 20.0
+_PENALTY_INACTIVE = 4.0
+_PENALTY_CLAMP_PX = 0.5
+_TIE_BREAK_STEP = 1.0
+
+
+@dataclass(frozen=True, slots=True)
+class _TagObstacles:
+    placed_tags: list[_PixelRect]
+    other_active: tuple[_PixelRect, ...]
+    inactive: tuple[_PixelRect, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,19 +83,41 @@ def annotate_page_png(
     sy = target_h / max(1.0, page.page_height)
 
     ordered = sorted(boxes, key=lambda item: 1 if item.active else 0)
+    scaled: list[tuple[DeckBox, _PixelRect]] = []
     for item in ordered:
         x0 = max(0, min(target_w - 1, round(item.left * sx)))
         y0 = max(0, min(target_h - 1, round(item.top * sy)))
         x1 = max(x0 + 1, min(target_w - 1, round(item.right * sx)))
         y1 = max(y0 + 1, min(target_h - 1, round(item.bottom * sy)))
-        if item.active:
-            draw.rectangle([x0, y0, x1, y1], fill=(*_NEON, 44), outline=(*_NEON, 255), width=3)
-            _draw_reticle(draw, (x0, y0, x1, y1), (target_w, target_h))
-            if item.tag:
-                _draw_tag(draw, (x0, max(0, y0 - 15)), item.tag, bg_rgb=_NEON, bounds=(target_w, target_h))
-        else:
+        scaled.append((item, (x0, y0, x1, y1)))
+
+    inactive_rects = tuple(rect for item, rect in scaled if not item.active)
+    active_entries = [(item, rect) for item, rect in scaled if item.active]
+
+    for item, (x0, y0, x1, y1) in scaled:
+        if not item.active:
             rgb = _LABEL_COLORS.get(item.label, _BLUE)
             draw.rectangle([x0, y0, x1, y1], fill=(*rgb, 18), outline=(*rgb, 175), width=1)
+
+    for item, rect in active_entries:
+        x0, y0, x1, y1 = rect
+        fill_alpha = _ACTIVE_PIC_ALPHA if item.label == "picture" else _ACTIVE_TEXT_ALPHA
+        draw.rectangle([x0, y0, x1, y1], fill=(*_NEON, fill_alpha), outline=(*_NEON, 255), width=3)
+        _draw_reticle(draw, rect, (target_w, target_h))
+
+    placed_tags: list[_PixelRect] = []
+    for idx, (item, rect) in enumerate(active_entries):
+        if not item.tag:
+            continue
+        other_active = tuple(r for other_idx, (_, r) in enumerate(active_entries) if other_idx != idx)
+        tag_size = _measure_tag(draw, item.tag)
+        origin = _place_tag_origin(
+            rect,
+            tag_size,
+            (target_w, target_h),
+            _TagObstacles(placed_tags=placed_tags, other_active=other_active, inactive=inactive_rects),
+        )
+        placed_tags.append(_draw_tag(draw, origin, item.tag, bg_rgb=_NEON, bounds=(target_w, target_h)))
 
     return _compose_png(resized, overlay)
 
@@ -117,7 +156,11 @@ def _prepare_overlay(
     )
     target_w = max(_MIN_PIXELS, round(image.width * scale))
     target_h = max(_MIN_PIXELS, round(image.height * scale))
-    resized = image.resize((target_w, target_h), Image.Resampling.LANCZOS).convert("RGBA")
+    resized = (
+        image.convert("RGBA")
+        if (target_w, target_h) == image.size
+        else image.resize((target_w, target_h), Image.Resampling.LANCZOS).convert("RGBA")
+    )
     overlay = Image.new("RGBA", resized.size, (0, 0, 0, 0))
     return resized, overlay, ImageDraw.Draw(overlay, "RGBA")
 
@@ -125,7 +168,7 @@ def _prepare_overlay(
 def _compose_png(base: Image.Image, overlay: Image.Image) -> bytes:
     composed = Image.alpha_composite(base, overlay).convert("RGB")
     buf = io.BytesIO()
-    composed.save(buf, format="PNG", optimize=True)
+    composed.save(buf, format="PNG", compress_level=1)
     return buf.getvalue()
 
 
@@ -183,6 +226,61 @@ def _draw_reticle(
         draw.line([(cx, cy), (cx, cy + dy * arm)], fill=color, width=2)
 
 
+def _overlap_area(first: _PixelRect, second: _PixelRect) -> int:
+    ox = min(first[2], second[2]) - max(first[0], second[0])
+    if ox <= 0:
+        return 0
+    oy = min(first[3], second[3]) - max(first[1], second[1])
+    return ox * oy if oy > 0 else 0
+
+
+def _measure_tag(draw: ImageDraw.ImageDraw, tag: str) -> tuple[int, int]:
+    font = ImageFont.load_default()
+    box = draw.textbbox((0, 0), tag, font=font)
+    tw = round(box[2] - box[0]) + 8
+    th = round(box[3] - box[1]) + 4
+    return tw, th
+
+
+def _place_tag_origin(
+    box_rect: _PixelRect,
+    tag_size: tuple[int, int],
+    bounds: tuple[int, int],
+    obstacles: _TagObstacles,
+) -> tuple[int, int]:
+    x0, y0, x1, y1 = box_rect
+    tw, th = tag_size
+    max_w, max_h = bounds
+    max_x = max(0, max_w - tw)
+    max_y = max(0, max_h - th)
+    candidates = (
+        (x0, y0 - th - _TAG_GAP),
+        (x1 - tw, y0 - th - _TAG_GAP),
+        (x0, y1 + _TAG_GAP),
+        (x1 - tw, y1 + _TAG_GAP),
+        (x0 + _TAG_INSET, y0 + _TAG_INSET),
+        (x0 + _TAG_INSET, y1 - th - _TAG_INSET),
+    )
+
+    best_origin = (0, 0)
+    best_score = float("inf")
+    for order, (raw_x, raw_y) in enumerate(candidates):
+        cx = max(0, min(max_x, raw_x))
+        cy = max(0, min(max_y, raw_y))
+        cand: _PixelRect = (cx, cy, min(max_w, cx + tw), min(max_h, cy + th))
+        score = order * _TIE_BREAK_STEP + (abs(cx - raw_x) + abs(cy - raw_y)) * _PENALTY_CLAMP_PX
+        for tag_rect in obstacles.placed_tags:
+            score += _overlap_area(cand, tag_rect) * _PENALTY_PLACED_TAG
+        for active_rect in obstacles.other_active:
+            score += _overlap_area(cand, active_rect) * _PENALTY_OTHER_ACTIVE
+        for inactive_rect in obstacles.inactive:
+            score += _overlap_area(cand, inactive_rect) * _PENALTY_INACTIVE
+        if score < best_score:
+            best_score = score
+            best_origin = (cx, cy)
+    return best_origin
+
+
 def _draw_tag(
     draw: ImageDraw.ImageDraw,
     origin: tuple[int, int],
@@ -190,14 +288,15 @@ def _draw_tag(
     *,
     bg_rgb: RGB,
     bounds: tuple[int, int],
-) -> None:
+) -> _PixelRect:
     x, y = origin
     max_w, max_h = bounds
     font = ImageFont.load_default()
-    box = draw.textbbox((0, 0), tag, font=font)
-    tw = (box[2] - box[0]) + 8
-    th = (box[3] - box[1]) + 4
+    tw, th = _measure_tag(draw, tag)
     x0 = max(0, min(max_w - tw, x))
     y0 = max(0, min(max_h - th, y))
-    draw.rectangle([x0, y0, min(max_w - 1, x0 + tw), min(max_h - 1, y0 + th)], fill=(*bg_rgb, 238))
+    x1 = min(max_w - 1, x0 + tw)
+    y1 = min(max_h - 1, y0 + th)
+    draw.rectangle([x0, y0, x1, y1], fill=(*bg_rgb, 238))
     draw.text((x0 + 4, y0 + 2), tag, fill=(*_WHITE, 255), font=font)
+    return (x0, y0, min(max_w, x0 + tw), min(max_h, y0 + th))

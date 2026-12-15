@@ -15,7 +15,9 @@ from rich.console import Console
 from rich.style import Style
 from rich.text import Text
 
+from chaos_to_model.cli.deck import fft_engine
 from chaos_to_model.cli.deck import palette as pal
+from chaos_to_model.cli.deck.fft_engine import FftMode, FftSnapshot
 from chaos_to_model.inspection.deck import DeckElement
 
 if TYPE_CHECKING:
@@ -96,9 +98,44 @@ _MIN_CROP_SHA_H = 4
 _MIN_CROP_NORM_H = 5
 _MIN_CROP_HINT_H = 6
 _MIN_CROP_TEXT_W = 12
-_FFT_MIN_REM = 0.05
+_FFT_MIN_REM = 0.04
+_FFT_BLOCK_STEPS = 8
+_FFT_ACT_SCALE = 0.72
+_FFT_ACT_MIN = 0.1
+_FFT_SETTLE_EPS = 1e-4
+_FFT_SETTLE_ACT_SCALE = 0.65
+_FFT_HALF_LO = 0.25
+_FFT_HALF_HI = 0.75
+_FFT_SPEC_LIVE = 0.22
+_FFT_SPEC_CALM = 0.10
+_FFT_SPEC_BASE = 0.55
+_FFT_SPEC_SLOPE = 0.45
+_FFT_PEAK_GAP = 0.025
+_FFT_PEAK_ALPHA_MIN = 0.02
+_FFT_ALPHA_FULL = 0.999
+_FFT_PEAK_LOW_SPLIT = 0.45
+_FFT_PEAK_IVORY_MIX = 0.28
+_WARM_IVORY = 0xFFF6E5
 _MIN_WIREFRAME_DIM = 4
 _MIN_PREVIEW_BOX_W = 6
+_WF_NARROW_W = 30
+_WF_NOISE_MIN_W = 2
+_WF_NOISE_MIN_H = 1
+_WF_NOISE_AREA = 0.008
+_WF_NOISE_THIN_W = 0.16
+_WF_NOISE_THIN_H = 0.05
+_WF_INLINE_H_WIDE = 2.2
+_WF_INLINE_H_NARROW = 2.8
+_WF_INLINE_MIN_W = 3
+_WF_PIC_CLIP_MIN_W = 5
+_WF_PIC_FULL_LBL_W = 10
+_WF_PIC_SHORT_LBL_W = 6
+_WF_FIG_FULL_W = 8
+_WF_FIG_SHORT_W = 5
+_WF_BOX_MIN_W = 4
+_WF_BOX_MIN_H = 3
+_WF_WRAP_MIN_H = 4
+_WF_PAD_WIDE_W = 10
 _HALF_BLOCK_SCALE = 2
 _BRAILLE_BASE = 0x2800
 _BRAILLE_SUB_X = 2
@@ -985,6 +1022,121 @@ def draw_stage_rail(  # noqa: PLR0913
             canvas.put(sx + 1, row + 1, link if done else dim_link, pal.BLUE if done else pal.LINE, bg)
 
 
+def _resolve_blended_fft_snapshot(
+    now: float,
+    settle_u: float,
+    *,
+    energy: float,
+    mode: FftMode,
+    snapshot: FftSnapshot | None,
+) -> FftSnapshot:
+    if snapshot is not None:
+        return snapshot
+    t_safe = _finite(now)
+    su = clamp(settle_u)
+    act = clamp(energy * _FFT_ACT_SCALE, _FFT_ACT_MIN, 1.0)
+    live = fft_engine.eval_fft_at(t_safe, mode=mode, activity=act)
+    if su <= _FFT_SETTLE_EPS:
+        return live
+    calm_act = clamp(act * _FFT_SETTLE_ACT_SCALE, _FFT_ACT_MIN, 1.0)
+    calm = fft_engine.eval_fft_at(t_safe, mode="done", activity=calm_act)
+    inv_s = 1.0 - su
+    levels = tuple(live.levels[i] * inv_s + calm.levels[i] * su for i in range(len(live.levels)))
+    peaks = tuple(max(levels[i], live.peaks[i] * inv_s + calm.peaks[i] * su) for i in range(len(live.peaks)))
+    avg_energy = sum(levels) / max(1, len(levels))
+    return FftSnapshot(
+        levels=levels,
+        peaks=peaks,
+        energy=clamp(avg_energy),
+        mode="done",
+        palette_from=mode,
+        palette_to="done",
+        palette_mix=su,
+        peak_alpha=clamp(live.peak_alpha * inv_s),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _BlendedFftStyle:
+    snap: FftSnapshot
+    bg: int
+    show_peaks: bool
+
+
+def _draw_blended_fft_column(
+    canvas: DeckCanvas,
+    col_rect: tuple[int, int, int],
+    col_u: float,
+    reading: tuple[float, float],
+    style: _BlendedFftStyle,
+) -> None:
+    col_x, row, height = col_rect
+    level, peak = reading
+    snap = style.snap
+    bg = style.bg
+    filled = clamp(level) * height
+    full_rows = int(filled)
+    has_partial = full_rows < height and (filled - full_rows) > _FFT_MIN_REM
+    drawn_top = full_rows if has_partial else (full_rows - 1)
+    spec_scale = _FFT_SPEC_CALM if snap.mode in ("standby", "done") else _FFT_SPEC_LIVE
+
+    for r_idx in range(height):
+        ry = row + height - 1 - r_idx
+        rem = filled - r_idx
+        if rem <= _FFT_MIN_REM:
+            continue
+        g_idx = min(_FFT_BLOCK_STEPS - 1, max(0, int(clamp(rem) * _FFT_BLOCK_STEPS)))
+        if r_idx < full_rows or g_idx == _FFT_BLOCK_STEPS - 1:
+            y_bot = clamp((r_idx + _FFT_HALF_LO) / height)
+            y_top = clamp((r_idx + _FFT_HALF_HI) / height)
+            fg = fft_engine.fft_bar_color(
+                col_u,
+                y_top,
+                mode=snap.mode,
+                palette_from=snap.palette_from,
+                palette_mix=snap.palette_mix,
+            )
+            cell_bg = fft_engine.fft_bar_color(
+                col_u,
+                y_bot,
+                mode=snap.mode,
+                palette_from=snap.palette_from,
+                palette_mix=snap.palette_mix,
+            )
+            if r_idx == drawn_top:
+                fg = pal.mix(fg, _WARM_IVORY, spec_scale * (_FFT_SPEC_BASE + _FFT_SPEC_SLOPE * y_top))
+            canvas.put(col_x, ry, "▀", fg, cell_bg)
+        else:
+            y_tip = clamp((r_idx + rem * _HALF_RATIO) / height)
+            tip_col = fft_engine.fft_bar_color(
+                col_u,
+                y_tip,
+                mode=snap.mode,
+                palette_from=snap.palette_from,
+                palette_mix=snap.palette_mix,
+            )
+            fg = pal.mix(tip_col, _WARM_IVORY, spec_scale * (_FFT_SPEC_BASE + _FFT_SPEC_SLOPE * y_tip))
+            canvas.put(col_x, ry, VU_BLOCKS[g_idx], fg, bg)
+
+    if style.show_peaks and snap.peak_alpha > _FFT_PEAK_ALPHA_MIN and (peak - level) > _FFT_PEAK_GAP:
+        pk_step = min(height - 1, int(clamp(peak) * height))
+        if pk_step > drawn_top:
+            pk_y = row + height - 1 - pk_step
+            pk_frac = clamp(peak) * height - pk_step
+            pk_glyph = "▁" if pk_frac < _FFT_PEAK_LOW_SPLIT else "▔"
+            pk_col = fft_engine.fft_bar_color(
+                col_u,
+                clamp(peak),
+                mode=snap.mode,
+                palette_from=snap.palette_from,
+                palette_mix=snap.palette_mix,
+            )
+            pk_col = pal.mix(pk_col, _WARM_IVORY, _FFT_PEAK_IVORY_MIX)
+            if snap.peak_alpha < _FFT_ALPHA_FULL:
+                pk_col = pal.mix(bg, pk_col, snap.peak_alpha)
+            canvas.put(col_x, pk_y, pk_glyph, pk_col, bg, bold=snap.peak_alpha >= _HALF_RATIO)
+
+
 def draw_blended_fft(  # noqa: PLR0913, PLR0917
     canvas: DeckCanvas,
     col: int,
@@ -994,30 +1146,25 @@ def draw_blended_fft(  # noqa: PLR0913, PLR0917
     now: float,
     settle_u: float,
     *,
-    bg: int = pal.VOID,
+    bg: int = pal.DEEP,
     energy: float = 1.0,
+    mode: FftMode = "play",
+    snapshot: FftSnapshot | None = None,
+    show_peaks: bool = False,
 ) -> None:
+    if width <= 0 or height <= 0:
+        return
     canvas.fill(col, row, width, height, " ", pal.ICE, bg)
-    stops = pal.VU_RAMP
-    now = _finite(now)
-    su = clamp(settle_u)
-    en = clamp(energy, 0.25, 1.35)
+    snap = _resolve_blended_fft_snapshot(now, settle_u, energy=energy, mode=mode, snapshot=snapshot)
+    levels = fft_engine.resample_fft_area(snap.levels, width)
+    peaks = fft_engine.resample_fft_max(snap.peaks, width)
+    style = _BlendedFftStyle(snap=snap, bg=bg, show_peaks=show_peaks)
+    denom = max(1, width - 1)
     for i in range(width):
-        u = i / max(1, width - 1)
-        bell = math.exp(-(((u - 0.5) / 0.28) ** 2)) * 0.78 + 0.14
-        lvl_settled = clamp(bell + 0.06 * math.sin(i * 1.7))
-        wave = 0.5 + 0.5 * math.sin(now * 7.2 + i * 0.65) * math.cos(now * 3.1 - i * 0.31)
-        lvl_live = clamp((bell * 0.55 + wave * 0.45) * en)
-        lvl = lvl_live * (1.0 - su) + lvl_settled * su
-        full = lvl * height
-        for r_idx in range(height):
-            y = row + height - 1 - r_idx
-            rem = full - r_idx
-            if rem <= _FFT_MIN_REM:
-                continue
-            ch = VU_BLOCKS[min(7, int(clamp(rem) * 8))]
-            colour = pal.ramp(stops, r_idx / max(1, height - 1))
-            canvas.put(col + i, y, ch, colour, bg)
+        col_u = i / denom if width > 1 else _HALF_RATIO
+        lv = levels[i] if i < len(levels) else 0.0
+        pk = max(lv, peaks[i]) if i < len(peaks) else lv
+        _draw_blended_fft_column(canvas, (col + i, row, height), col_u, (lv, pk), style)
 
 
 def draw_reels(  # noqa: PLR0913
@@ -1115,8 +1262,155 @@ def draw_status_bar(
 class _WireframeContext:
     rect: tuple[int, int, int, int]
     page_size: tuple[float, float]
+    narrow: bool
     active_rects: Sequence[tuple[int, int, int, int]]
+    active_text_rects: Sequence[tuple[int, int, int, int]]
+    foreground_rects: Sequence[tuple[int, int, int, int]]
     figure_size_str: str
+
+
+def _compact_proof_tag(ref: str) -> str:
+    compact = ref.replace("#/pictures/", "pic/").replace("#/texts/", "txt/")
+    return f"★ {compact}"
+
+
+def _is_wireframe_noise(el: DeckElement, page_size: tuple[float, float], inner: tuple[int, int]) -> bool:
+    pw, ph = page_size
+    iw, ih = inner
+    left = _finite(el.left)
+    top = _finite(el.top)
+    right = _finite(el.right, left)
+    bottom = _finite(el.bottom, top)
+    dx = max(0.0, right - left) / pw
+    dy = max(0.0, bottom - top) / ph
+    raw_w = round(dx * iw)
+    raw_h = round(dy * ih)
+    if raw_w < _WF_NOISE_MIN_W or raw_h < _WF_NOISE_MIN_H:
+        return True
+    return (dx * dy < _WF_NOISE_AREA) or (dx < _WF_NOISE_THIN_W and dy < _WF_NOISE_THIN_H)
+
+
+def _project_box_with_min(
+    el: DeckElement,
+    rect: tuple[int, int, int, int],
+    page_size: tuple[float, float],
+    min_dims: tuple[int, int],
+) -> tuple[int, int, int, int]:
+    mx, my, mw, mh = rect
+    pw, ph = page_size
+    min_w, min_h = min_dims
+    iw = max(1, mw - 2)
+    ih = max(1, mh - 2)
+    left = _finite(el.left)
+    top = _finite(el.top)
+    right = _finite(el.right, left)
+    bottom = _finite(el.bottom, top)
+    x0 = mx + 1 + round((left / pw) * iw)
+    y0 = my + 1 + round((top / ph) * ih)
+    x1 = mx + 1 + round((right / pw) * iw)
+    y1 = my + 1 + round((bottom / ph) * ih)
+    eff_min_w = max(1, min(min_w, iw))
+    eff_min_h = max(1, min(min_h, ih))
+    x0 = max(mx + 1, min(mx + mw - 1 - eff_min_w, x0))
+    y0 = max(my + 1, min(my + mh - 1 - eff_min_h, y0))
+    bw = max(eff_min_w, min(mx + mw - 1 - x0, x1 - x0))
+    bh = max(eff_min_h, min(my + mh - 1 - y0, y1 - y0))
+    if x0 + bw > mx + mw - 1:
+        x0 = max(mx + 1, mx + mw - 1 - bw)
+    if y0 + bh > my + mh - 1:
+        y0 = max(my + 1, my + mh - 1 - bh)
+    return x0, y0, bw, bh
+
+
+def _compute_active_wireframe_boxes(
+    active_els: Sequence[DeckElement],
+    rect: tuple[int, int, int, int],
+    page_size: tuple[float, float],
+    *,
+    narrow: bool,
+) -> list[tuple[int, int, int, int]]:
+    iw = max(1, rect[2] - 2)
+    if not narrow:
+        min_w = min(_MIN_ACTIVE_BOX_W, iw)
+        return [_project_box_with_min(el, rect, page_size, (min_w, _MIN_ACTIVE_BOX_H)) for el in active_els]
+    base_boxes = [
+        _project_box_with_min(el, rect, page_size, (_WF_BOX_MIN_W, _WF_BOX_MIN_H)) for el in active_els
+    ]
+    out: list[tuple[int, int, int, int]] = []
+    for idx, (el, base) in enumerate(zip(active_els, base_boxes, strict=True)):
+        _, by0, _, bh = base
+        by1 = by0 + bh
+        shares_row = any(
+            oi != idx and ob[1] < by1 and (ob[1] + ob[3]) > by0 for oi, ob in enumerate(base_boxes)
+        )
+        raw_w = cell_w(f"★ {el.ref}") + 2
+        compact_w = cell_w(_compact_proof_tag(el.ref)) + 2
+        wanted_w = min(max(_WF_BOX_MIN_W, iw // 2), compact_w) if shares_row else min(iw, raw_w)
+        out.append(_project_box_with_min(el, rect, page_size, (max(_WF_BOX_MIN_W, wanted_w), _WF_BOX_MIN_H)))
+    return out
+
+
+def _clip_box_against_foreground(
+    box: tuple[int, int, int, int],
+    foreground_rects: Sequence[tuple[int, int, int, int]],
+) -> tuple[int, int, int, int] | None:
+    bx0, by0, bw, bh = box
+    bx1 = bx0 + bw
+    by1 = by0 + bh
+    for fx0, fy0, fx1, fy1 in foreground_rects:
+        if fy0 < by1 and fy1 > by0:
+            if fx0 <= bx0 and fx1 >= bx1:
+                return None
+            if bx0 < fx0 < bx1:
+                bx1 = min(bx1, fx0)
+            elif bx0 < fx1 < bx1:
+                bx0 = max(bx0, fx1)
+    if bx1 - bx0 < _WF_PIC_CLIP_MIN_W:
+        return None
+    return bx0, by0, bx1 - bx0, bh
+
+
+def _partition_wireframe_elements(
+    elements: Sequence[DeckElement],
+    norm_size: tuple[float, float],
+    inner: tuple[int, int],
+    *,
+    show_active: bool,
+) -> tuple[list[DeckElement], list[DeckElement], list[DeckElement]]:
+    active_els: list[DeckElement] = []
+    inactive_pics: list[DeckElement] = []
+    inactive_texts: list[DeckElement] = []
+    for el in elements:
+        if show_active and el.active:
+            active_els.append(el)
+        elif not _is_wireframe_noise(el, norm_size, inner):
+            if el.label == "picture":
+                inactive_pics.append(el)
+            else:
+                inactive_texts.append(el)
+    active_els.sort(key=lambda item: 0 if item.label == "picture" else 1)
+    return active_els, inactive_pics, inactive_texts
+
+
+def _collect_foreground_rects(
+    active_rects: Sequence[tuple[int, int, int, int]],
+    inactive_texts: Sequence[DeckElement],
+    rect: tuple[int, int, int, int],
+    norm_size: tuple[float, float],
+    *,
+    narrow: bool,
+) -> list[tuple[int, int, int, int]]:
+    foreground_rects = list(active_rects)
+    if not narrow:
+        return foreground_rects
+    ph = norm_size[1]
+    ih = rect[3] - 2
+    for el in inactive_texts:
+        prop_h = (max(0.0, _finite(el.bottom, _finite(el.top)) - _finite(el.top)) / ph) * ih
+        if prop_h >= _WF_INLINE_H_NARROW:
+            bx0, by0, bw, bh = _project_box_with_min(el, rect, norm_size, (_WF_BOX_MIN_W, _WF_BOX_MIN_H))
+            foreground_rects.append((bx0, by0, bx0 + bw, by0 + bh))
+    return foreground_rects
 
 
 def paint_page_wireframe(  # noqa: PLR0913
@@ -1138,61 +1432,152 @@ def paint_page_wireframe(  # noqa: PLR0913
             canvas.put(cx, ry, "·", pal.LINE, pal.VOID)
     if not show_boxes or not elements:
         return
-    pw = max(1.0, _finite(page_size[0], 1.0))
-    ph = max(1.0, _finite(page_size[1], 1.0))
-    active_rects: list[tuple[int, int, int, int]] = []
-    for el in elements:
-        if show_active and el.active:
-            bx0, by0, bw, bh = _project_box(el, rect, pw, ph, active=True)
-            active_rects.append((bx0, by0, bx0 + bw, by0 + bh))
 
+    norm_size = (max(1.0, _finite(page_size[0], 1.0)), max(1.0, _finite(page_size[1], 1.0)))
+    narrow = mw < _WF_NARROW_W
+    active_els, inactive_pics, inactive_texts = _partition_wireframe_elements(
+        elements, norm_size, (mw - 2, mh - 2), show_active=show_active
+    )
+    active_boxes = _compute_active_wireframe_boxes(active_els, rect, norm_size, narrow=narrow)
+    active_rects = [(bx0, by0, bx0 + bw, by0 + bh) for bx0, by0, bw, bh in active_boxes]
+    active_text_rects = [
+        (bx0, by0, bx0 + bw, by0 + bh)
+        for el, (bx0, by0, bw, bh) in zip(active_els, active_boxes, strict=True)
+        if el.label != "picture"
+    ]
+    foreground_rects = _collect_foreground_rects(active_rects, inactive_texts, rect, norm_size, narrow=narrow)
     ctx = _WireframeContext(
         rect=rect,
-        page_size=(pw, ph),
+        page_size=norm_size,
+        narrow=narrow,
         active_rects=active_rects,
+        active_text_rects=active_text_rects,
+        foreground_rects=foreground_rects,
         figure_size_str=figure_size_str,
     )
-    ordered = sorted(elements, key=lambda item: 1 if (show_active and item.active) else 0)
-    for el in ordered:
-        _draw_wireframe_element(canvas, el, ctx, is_act=show_active and el.active)
+    used_spans: dict[int, list[tuple[int, int]]] = {}
+    for el in inactive_pics:
+        _draw_inactive_picture_box(canvas, el, ctx)
+    for el in inactive_texts:
+        _draw_inactive_text_element(canvas, el, ctx, used_spans)
+    for el, box in zip(active_els, active_boxes, strict=True):
+        _draw_active_wireframe_box(canvas, el, box, ctx)
 
 
-def _draw_wireframe_element(
+def _draw_inactive_picture_box(canvas: DeckCanvas, el: DeckElement, ctx: _WireframeContext) -> None:
+    box = _project_box_with_min(el, ctx.rect, ctx.page_size, (_WF_BOX_MIN_W, _WF_BOX_MIN_H))
+    bx0, by0, bw, bh = box
+    if ctx.narrow and any(ar[1] < by0 + bh and ar[3] > by0 for ar in ctx.active_rects):
+        return
+    clipped = _clip_box_against_foreground(box, ctx.foreground_rects)
+    if clipped is None:
+        return
+    bx0, by0, bw, bh = clipped
+    colour = _EL_COLORS.get(el.label, pal.BLUE)
+    fill_bg = pal.mix(pal.VOID, pal.STORM, 0.32)
+    canvas.box(bx0, by0, bw, bh, colour, pal.VOID, style="round")
+    canvas.fill(bx0 + 1, by0 + 1, bw - 2, bh - 2, " ", colour, fill_bg)
+    lbl = "picture" if bw >= _WF_PIC_FULL_LBL_W else ("pic" if bw >= _WF_PIC_SHORT_LBL_W else "")
+    if lbl:
+        canvas.put(bx0 + 1, by0, fit(lbl, max(1, bw - 2)), colour, pal.VOID)
+    if bh >= _WF_BOX_MIN_H and bw >= _MIN_PREVIEW_BOX_W:
+        inner_w = bw - 2
+        fig_txt = (
+            f"[FIGURE {ctx.figure_size_str}]"
+            if ctx.figure_size_str and inner_w >= _WF_FIG_FULL_W + len(ctx.figure_size_str) + 1
+            else (
+                "[FIGURE]" if inner_w >= _WF_FIG_FULL_W else ("[FIG]" if inner_w >= _WF_FIG_SHORT_W else "")
+            )
+        )
+        if fig_txt:
+            canvas.put(bx0 + 1, by0 + 1, fit(fig_txt, inner_w), pal.mix(colour, pal.DIM, 0.45), fill_bg)
+
+
+def _draw_inactive_text_element(
     canvas: DeckCanvas,
     el: DeckElement,
     ctx: _WireframeContext,
-    *,
-    is_act: bool,
+    used_spans: dict[int, list[tuple[int, int]]],
 ) -> None:
-    bx0, by0, bw, bh = _project_box(el, ctx.rect, ctx.page_size[0], ctx.page_size[1], active=is_act)
-    if not is_act and _overlaps_any((bx0, by0, bx0 + bw, by0 + bh), ctx.active_rects):
+    mx, my, mw, mh = ctx.rect
+    pw, ph = ctx.page_size
+    iw, ih = mw - 2, mh - 2
+    top = _finite(el.top)
+    bottom = _finite(el.bottom, top)
+    prop_h = (max(0.0, bottom - top) / ph) * ih
+    inline_thresh = _WF_INLINE_H_NARROW if ctx.narrow else _WF_INLINE_H_WIDE
+    colour = _EL_COLORS.get(el.label, pal.TEAL)
+    is_hdr = el.label in ("section_header", "title")
+
+    if prop_h < inline_thresh:
+        left = _finite(el.left)
+        right = _finite(el.right, left)
+        ly = max(my + 1, min(my + mh - 2, my + 1 + round((top / ph) * ih)))
+        lx0 = max(mx + 1, min(mx + mw - 3, mx + 1 + round((left / pw) * iw)))
+        lx1 = max(lx0 + 1, min(mx + mw - 2, mx + 1 + round((right / pw) * iw) - 1))
+        lw = lx1 - lx0 + 1
+        snippet = (el.text or "").strip()
+        if not snippet or lw < _WF_INLINE_MIN_W:
+            return
+        if _overlaps_any((lx0, ly, lx1 + 1, ly + 1), ctx.active_rects):
+            return
+        row_spans = used_spans.setdefault(ly, [])
+        if any(lx0 <= end and lx1 >= start for start, end in row_spans):
+            return
+        row_spans.append((lx0, lx1))
+        lcol = pal.mix(colour, pal.BODY if is_hdr else pal.DIM, 0.35)
+        end_x = canvas.put(lx0, ly, fit(snippet, lw), lcol, pal.VOID, bold=is_hdr)
+        if not ctx.narrow and end_x + 1 <= lx1:
+            canvas.hline(end_x + 1, ly, lx1 - end_x, "─", pal.mix(pal.VOID, colour, 0.42), pal.VOID)
         return
-    colour = pal.NEON if is_act else _EL_COLORS.get(el.label, pal.BLUE)
-    if bh <= _MIN_BOX_DIM and not is_act:
-        canvas.put(bx0, by0, "─" * bw, colour, pal.VOID)
-        canvas.put(bx0, by0, fit(el.text or el.label, bw), pal.DIM, pal.VOID)
+
+    bx0, by0, bw, bh = _project_box_with_min(el, ctx.rect, ctx.page_size, (_WF_BOX_MIN_W, _WF_BOX_MIN_H))
+    if _overlaps_any((bx0, by0, bx0 + bw, by0 + bh), ctx.active_rects):
         return
-    box_bg = pal.SEL if is_act else pal.VOID
-    canvas.box(bx0, by0, bw, bh, colour, box_bg, style="heavy" if is_act else "round")
-    lbl = f"★ {el.ref}" if is_act else el.label
-    canvas.put(
-        bx0 + 1,
-        by0,
-        fit(lbl, max(1, bw - 2)),
-        pal.WHITE if is_act else colour,
-        pal.NEON if is_act else pal.VOID,
-        bold=is_act,
-    )
-    if bh >= _MIN_ACTIVE_BOX_H and bw >= _MIN_PREVIEW_BOX_W:
-        preview = el.text or (f"[FIGURE {ctx.figure_size_str}]" if ctx.figure_size_str else "[FIGURE]")
-        canvas.put(
-            bx0 + 2,
-            by0 + 1,
-            fit(preview, max(1, bw - 4)),
-            pal.ICE if is_act else pal.DIM,
-            box_bg,
-            bold=is_act,
+    canvas.box(bx0, by0, bw, bh, colour, pal.VOID, style="round")
+    lbl = "hdr" if (is_hdr and bw >= _WF_PIC_SHORT_LBL_W) else ("" if ctx.narrow else el.label)
+    if lbl:
+        canvas.put(bx0 + 1, by0, fit(lbl, max(1, bw - 2)), colour, pal.VOID)
+    if bh >= _WF_BOX_MIN_H and bw >= _MIN_PREVIEW_BOX_W and el.text:
+        inner_col = pal.mix(colour, pal.DIM, 0.45)
+        inner_w = max(1, bw - 2)
+        if not ctx.narrow and bh >= _WF_WRAP_MIN_H:
+            canvas.wrap_text(bx0 + 1, by0 + 1, inner_w, bh - 2, el.text, inner_col, pal.VOID)
+        else:
+            canvas.put(bx0 + 1, by0 + 1, fit(el.text, inner_w), inner_col, pal.VOID)
+
+
+def _draw_active_wireframe_box(
+    canvas: DeckCanvas,
+    el: DeckElement,
+    box: tuple[int, int, int, int],
+    ctx: _WireframeContext,
+) -> None:
+    bx0, by0, bw, bh = box
+    canvas.box(bx0, by0, bw, bh, pal.NEON, pal.SEL, style="heavy")
+    raw_tag = f"★ {el.ref}"
+    chosen_tag = raw_tag if cell_w(raw_tag) <= max(1, bw - 2) else _compact_proof_tag(el.ref)
+    canvas.put(bx0 + 1, by0, fit(chosen_tag, max(1, bw - 2)), pal.WHITE, pal.NEON, bold=True)
+    if bh < _MIN_ACTIVE_BOX_H or bw < _MIN_PREVIEW_BOX_W:
+        return
+    pad_x = 2 if bw >= _WF_PAD_WIDE_W else 1
+    inner_w = max(1, bw - 2 * pad_x)
+    if el.label == "picture":
+        interior_rect = (bx0 + 1, by0 + 1, bx0 + bw - 1, by0 + 2)
+        if _overlaps_any(interior_rect, ctx.active_text_rects):
+            return
+        preview = el.text or (
+            f"[FIGURE {ctx.figure_size_str}]"
+            if ctx.figure_size_str and inner_w >= _WF_FIG_FULL_W + len(ctx.figure_size_str) + 1
+            else ("[FIGURE]" if inner_w >= _WF_FIG_FULL_W else "[FIG]")
         )
+        canvas.put(bx0 + pad_x, by0 + 1, fit(preview, inner_w), pal.ICE, pal.SEL, bold=True)
+        return
+    preview = el.text or el.ref
+    if not ctx.narrow and bh >= _WF_WRAP_MIN_H:
+        canvas.wrap_text(bx0 + pad_x, by0 + 1, inner_w, bh - 2, preview, pal.ICE, pal.SEL, bold=True)
+    else:
+        canvas.put(bx0 + pad_x, by0 + 1, fit(preview, inner_w), pal.ICE, pal.SEL, bold=True)
 
 
 def paint_crop_wireframe(  # noqa: PLR0913
@@ -1217,36 +1602,6 @@ def paint_crop_wireframe(  # noqa: PLR0913
         canvas.put(cx + 2, cy + 3, fit(f"crop {norm_str}", inner), pal.DIM, pal.VOID)
     if ch >= _MIN_CROP_HINT_H:
         canvas.put(cx + 2, cy + 4, fit(f"img {size_str}", inner), pal.CYAN, pal.VOID)
-
-
-def _project_box(
-    el: DeckElement,
-    rect: tuple[int, int, int, int],
-    pw: float,
-    ph: float,
-    *,
-    active: bool,
-) -> tuple[int, int, int, int]:
-    mx, my, mw, mh = rect
-    left = _finite(el.left)
-    top = _finite(el.top)
-    right = _finite(el.right, left)
-    bottom = _finite(el.bottom, top)
-    x0 = mx + 1 + round((left / pw) * (mw - 2))
-    y0 = my + 1 + round((top / ph) * (mh - 2))
-    x1 = mx + 1 + round((right / pw) * (mw - 2))
-    y1 = my + 1 + round((bottom / ph) * (mh - 2))
-    x0 = max(mx + 1, min(mx + mw - 3, x0))
-    y0 = max(my + 1, min(my + mh - 3, y0))
-    min_w = min(_MIN_ACTIVE_BOX_W, mw - 2) if active else 4
-    min_h = _MIN_ACTIVE_BOX_H if active else 2
-    bw = max(min_w, min(mx + mw - 1 - x0, x1 - x0))
-    bh = max(min_h, min(my + mh - 1 - y0, y1 - y0))
-    if x0 + bw > mx + mw - 1:
-        x0 = max(mx + 1, mx + mw - 1 - bw)
-    if y0 + bh > my + mh - 1:
-        y0 = max(my + 1, my + mh - 1 - bh)
-    return x0, y0, bw, bh
 
 
 def _overlaps_any(
