@@ -17,7 +17,12 @@ from chaos_to_model.cli.deck._layout import (
     Rect,
     build_layout,
 )
-from chaos_to_model.cli.deck.cassette_model import CassetteLayout, build_cassette_layout
+from chaos_to_model.cli.deck.cassette_model import (
+    CASSETTE_MIN_H,
+    CASSETTE_MIN_W,
+    CassetteLayout,
+    build_cassette_layout,
+)
 from chaos_to_model.cli.deck.fft_engine import (
     eval_fft_at,
     fft_bar_color,
@@ -39,6 +44,7 @@ type RevealMode = Literal["calm_fade", "rows"]
 type OrganKind = Literal["rect_morph", "reel_marker", "crown_lock", "fft_glide", "lcd_glide"]
 type MirrorMode = Literal["none", "src_and_ctrls", "crown"]
 type TransitionKind = Literal["cascade", "opening_to_cassette", "provenance_seal"]
+type VerifySource = Literal["show", "cassette"]
 
 _REF_W = 160.0
 _REF_H = 45.0
@@ -512,6 +518,7 @@ class TransitionPlan:
     chrome_length: float = _CHROME_LEN
     opening_banner: Rect | None = None
     kind: TransitionKind = "cascade"
+    verify_source: VerifySource = "show"
 
 
 def _clone_canvas(source: cv.DeckCanvas) -> cv.DeckCanvas:
@@ -2494,6 +2501,24 @@ def _verify_show_retracts(show: DeckLayout, width: int, height: int, dur: float)
     return tuple(retracts)
 
 
+def _verify_cassette_retracts(
+    cas: CassetteLayout, width: int, height: int, dur: float
+) -> tuple[RetractSpec, ...]:
+    def _clip(rect: Rect) -> Rect:
+        return _clamp_rect(rect, width, height)
+
+    return (
+        RetractSpec(_clip(cas.manifest), 0.00 * dur, 0.25 * dur, "left", pal.LINE, pal.CYAN),
+        RetractSpec(_clip(cas.jcard), 0.02 * dur, 0.27 * dur, "left", pal.LINE, pal.LILAC),
+        RetractSpec(_clip(cas.tuner), 0.00 * dur, 0.23 * dur, "top", pal.LINE, pal.TEAL),
+        RetractSpec(_clip(cas.deck), 0.01 * dur, 0.28 * dur, "top", pal.LINE, pal.NEON),
+        RetractSpec(_clip(cas.progress), 0.03 * dur, 0.24 * dur, "bottom", pal.LINE, pal.BLUE),
+        RetractSpec(_clip(cas.levels), 0.01 * dur, 0.25 * dur, "right", pal.LINE, pal.GREEN),
+        RetractSpec(_clip(cas.live_page), 0.01 * dur, 0.31 * dur, "right", pal.LINE, pal.GOLD),
+        RetractSpec(_clip(cas.ticker), 0.03 * dur, 0.26 * dur, "right", pal.LINE, pal.CYAN),
+    )
+
+
 def _verify_bays(geom: _VerifyTargetGeom, dur: float) -> tuple[BayRevealSpec, ...]:
     bays: list[BayRevealSpec] = [
         BayRevealSpec(geom.left, 0.56 * dur, 0.42 * dur, 0.54, 0.36, pal.CYAN, mode="split_h", reveal="rows"),
@@ -2523,20 +2548,25 @@ def _verify_bays(geom: _VerifyTargetGeom, dur: float) -> tuple[BayRevealSpec, ..
     return tuple(bays)
 
 
-@functools.lru_cache(maxsize=8)
-def provenance_seal_cascade_plan(width: int, height: int) -> TransitionPlan:
-    """Build the Act 6 Show -> Verify Architectural Provenance Seal Cascade plan."""
+@functools.lru_cache(maxsize=16)
+def provenance_seal_cascade_plan(width: int, height: int, *, source: VerifySource = "show") -> TransitionPlan:
+    """Build the Act 6 Show or Cassette -> Verify Architectural Provenance Seal Cascade plan."""
     w = max(1, width)
     h = max(1, height)
-    show = build_layout(w, h)
     geom = _verify_target_geom(w, h)
     dur = PROVENANCE_SEAL_DURATION
+    use_cassette = source == "cassette" and w >= CASSETTE_MIN_W and h >= CASSETTE_MIN_H
+    retracts = (
+        _verify_cassette_retracts(build_cassette_layout(w, h), w, h, dur)
+        if use_cassette
+        else _verify_show_retracts(build_layout(w, h), w, h, dur)
+    )
     return TransitionPlan(
         name="Provenance Seal Cascade",
         duration=dur,
         width=w,
         height=h,
-        retracts=_verify_show_retracts(show, w, h, dur),
+        retracts=retracts,
         bays=_verify_bays(geom, dur),
         void_start=0.08 * dur,
         void_length=0.64 * dur,
@@ -2544,6 +2574,7 @@ def provenance_seal_cascade_plan(width: int, height: int) -> TransitionPlan:
         chrome_start=0.04 * dur,
         chrome_length=0.78 * dur,
         kind="provenance_seal",
+        verify_source="cassette" if use_cassette else "show",
     )
 
 
@@ -2776,7 +2807,9 @@ def _paint_verify_artifact_cascade(
             _put_void_safe(out, round(cx) - 2, round(cy), diamond)
 
 
-def _paint_verify_page_morph(out: cv.DeckCanvas, show: DeckLayout, geom: _VerifyTargetGeom, p: float) -> None:
+def _paint_verify_page_morph(
+    out: cv.DeckCanvas, src_page: Rect | None, geom: _VerifyTargetGeom, p: float
+) -> None:
     km = cv.span(p, _VERIFY_MORPH_START, _VERIFY_MORPH_LEN)
     if km <= _TRACE_EPS or km >= _ALPHA_OPAQUE:
         return
@@ -2784,8 +2817,8 @@ def _paint_verify_page_morph(out: cv.DeckCanvas, show: DeckLayout, geom: _Verify
     if env <= _FFT_FRAME_MIN_A:
         return
     rm = cv.ease_io(cv.span(km, 0.0, 0.88))
-    if show.page_panel is not None:
-        pg_x, pg_y, pg_w, pg_h = show.page_panel
+    if src_page is not None:
+        pg_x, pg_y, pg_w, pg_h = src_page
         sx, sy, sw, sh = pg_x + 5, pg_y + 3, max(8, pg_w - 7), max(6, pg_h - 7)
     else:
         sx, sy, sw, sh = (out.width * 3) // 5, 6, max(10, out.width // 3), max(6, out.height // 2)
@@ -2848,7 +2881,7 @@ def _paint_verify_crest(out: cv.DeckCanvas, proof: Rect, center: tuple[int, int]
 
 
 def _paint_verify_reels_and_seal(
-    out: cv.DeckCanvas, show: DeckLayout, geom: _VerifyTargetGeom, p: float
+    out: cv.DeckCanvas, reel_src: tuple[int, int, int], geom: _VerifyTargetGeom, p: float
 ) -> None:
     px, py, pw, ph = geom.proof
     crest_cx = px + pw // 2
@@ -2866,11 +2899,7 @@ def _paint_verify_reels_and_seal(
         glide_u = cv.ease_io(cv.span(p, _VERIFY_REELS_START, 0.26))
         reel_a = cv.smooth(cv.span(p, _VERIFY_REELS_START, 0.08)) * (1.0 - cv.smooth(cv.span(p, 0.62, 0.12)))
         if reel_a > _FFT_FRAME_MIN_A:
-            if show.crown_reels is not None:
-                rx0, ry0, rw0, _ = show.crown_reels
-                src_lx, src_rx, src_y = rx0 + 1, rx0 + rw0 - 2, ry0 + 1
-            else:
-                src_lx, src_rx, src_y = max(2, out.width - 18), max(6, out.width - 4), 2
+            src_lx, src_rx, src_y = reel_src
             dst_lx = max(px + 2, crest_x0 - 4)
             dst_rx = min(px + pw - 3, crest_x1 + 4)
             lx = round(src_lx + (dst_lx - src_lx) * glide_u)
@@ -2954,6 +2983,22 @@ def _paint_verify_bay_borders(
             _trace_box(out, bay.rect, tk, style)
 
 
+def _verify_source_anchors(
+    width: int, height: int, show: DeckLayout, source: VerifySource
+) -> tuple[Rect | None, tuple[int, int, int]]:
+    if source == "cassette" and width >= CASSETTE_MIN_W and height >= CASSETTE_MIN_H:
+        cas = build_cassette_layout(width, height)
+        rlx, rly, rlw, rlh = cas.reel_l
+        rrx, _, rrw, _ = cas.reel_r
+        return cas.live_page, (rlx + rlw // 2, rrx + rrw // 2, rly + rlh // 2)
+    if show.crown_reels is not None:
+        rx0, ry0, rw0, _ = show.crown_reels
+        reels = (rx0 + 1, rx0 + rw0 - 2, ry0 + 1)
+    else:
+        reels = (max(2, width - 18), max(6, width - 4), 2)
+    return show.page_panel, reels
+
+
 def _render_provenance_seal(  # noqa: PLR0913
     out: cv.DeckCanvas,
     src_old: cv.DeckCanvas,
@@ -2966,11 +3011,12 @@ def _render_provenance_seal(  # noqa: PLR0913
 ) -> None:
     show = build_layout(out.width, out.height)
     geom = _verify_target_geom(out.width, out.height)
+    src_page, reel_src = _verify_source_anchors(out.width, out.height, show, plan.verify_source)
     tau = p * max(0.0, plan.duration)
 
     _paint_void_ticks(out, plan, tau)
     if has_old:
-        if show.page_panel is not None and p < _VERIFY_GUTTER_END:
+        if plan.verify_source == "show" and show.page_panel is not None and p < _VERIFY_GUTTER_END:
             gut_a = 1.0 - cv.smooth(cv.span(p, 0.0, 0.05))
             if gut_a > _ALPHA_EPS:
                 pg_x, pg_y, _pg_w, pg_h = show.page_panel
@@ -2983,13 +3029,13 @@ def _render_provenance_seal(  # noqa: PLR0913
     if seam_a > _ALPHA_EPS and 1 <= geom.sep_x < out.width - 1:
         _copy_rect_fade(out, new, (geom.sep_x - 1, geom.body_y, 3, geom.body_h), seam_a)
 
-    _paint_verify_page_morph(out, show, geom, p)
+    _paint_verify_page_morph(out, src_page, geom, p)
     _paint_verify_bay_borders(out, new, plan, top_fks, tau)
     _paint_verify_stage_cascade(out, show, geom, p)
     _paint_verify_hop_cascade(out, show, geom, p)
     _paint_verify_artifact_cascade(out, show, geom, p)
     _paint_verify_bulkhead(out, geom, p)
-    _paint_verify_reels_and_seal(out, show, geom, p)
+    _paint_verify_reels_and_seal(out, reel_src, geom, p)
     _paint_chrome_calm_void(out, src_old if has_old else None, new, plan, tau)
 
 
@@ -3101,6 +3147,7 @@ __all__ = [
     "TileCascadeSpec",
     "TileItem",
     "TransitionPlan",
+    "VerifySource",
     "cassette_to_show_plan",
     "ledger_tile_cascade",
     "opening_to_cassette_plan",

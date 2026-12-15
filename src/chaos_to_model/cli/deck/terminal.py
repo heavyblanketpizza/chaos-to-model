@@ -42,6 +42,7 @@ from chaos_to_model.cli.deck.transition import (
     OPEN_CASCADE_DURATION,
     PROVENANCE_SEAL_DURATION,
     TransitionPlan,
+    VerifySource,
     cassette_to_show_plan,
     ledger_tile_cascade,
     provenance_seal_cascade_plan,
@@ -535,6 +536,7 @@ class _VerifyLoopCtx:
     allow_back: bool
     allow_show: bool
     allow_motion: bool
+    source: VerifySource = "show"
 
 
 def _animate_verify_seal(
@@ -544,7 +546,7 @@ def _animate_verify_seal(
     *,
     offsets: tuple[int, int],
 ) -> cv.DeckCanvas:
-    plan = provenance_seal_cascade_plan(target.width, target.height)
+    plan = provenance_seal_cascade_plan(target.width, target.height, source=ctx.source)
     began = due = time.monotonic()
     current = initial
     while not _stopped_by_signal(ctx.caught) and tty_io.RESIZED not in ctx.caught:
@@ -648,6 +650,7 @@ def browse_verify(  # noqa: PLR0913
     alt_screen: bool = True,
     allow_back: bool = False,
     allow_show: bool = False,
+    source: VerifySource = "show",
 ) -> VerifyExit:
     """Run the interactive Act 6 Verify & Audit Console (`b` deck, `i` show, `q` quit)."""
     keys = _keys_fd()
@@ -682,6 +685,7 @@ def browse_verify(  # noqa: PLR0913
                 allow_back=allow_back,
                 allow_show=allow_show,
                 allow_motion=allow_motion,
+                source=source,
             )
             try:
                 outcome, drawn_h = _run_verify_loop(ctx, settled_state, initial_canvas=initial_canvas)
@@ -712,6 +716,7 @@ class _BrowseState:
     snap: DeckSnapshot
     proto: InlineProtocol
     inline_on: bool
+    has_media: bool = False
     entry_transition: InitialTransition | None = None
     row_offset: int = 1
     col_offset: int = 1
@@ -1314,6 +1319,7 @@ def _init_browse(
         snap=replace(initial, row_index=pos, row_total=len(ids)),
         proto=proto,
         inline_on=inline_on,
+        has_media=request.media is not None,
     )
 
 
@@ -1474,6 +1480,11 @@ def _handle_browse_key(
         state.toast_until = time.monotonic() + _TOAST_DURATION_S
         return True, False
     if key in ("i", "I"):
+        if not state.has_media:
+            state.inline_on = False
+            state.toast_text = "i wireframe only"
+            state.toast_until = time.monotonic() + _TOAST_DURATION_S
+            return True, False
         if state.proto == "none":
             state.proto = inline_protocol(env, force=True)
         state.inline_on = not state.inline_on

@@ -12,7 +12,9 @@ import termios
 import threading
 import time
 import zlib
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -1883,3 +1885,54 @@ def test_annotate_page_png_dual_proof_active_tags_do_not_overlap() -> None:
     assert overlap_x <= 0 or overlap_y <= 0, (
         f"dual-proof tags overlap: tag1={(x0a, y0a, x1a, y1a)} tag2={(x0b, y0b, x1b, y1b)}"
     )
+
+
+def test_browse_show_i_key_without_media_stays_wireframe_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snap = _sample_snapshot()
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=True, color_system="truecolor", width=160, height=45)
+
+    @contextmanager
+    def _fake_signals() -> Generator[list[int]]:
+        yield []
+
+    @contextmanager
+    def _fake_cbreak(_fd: int) -> Generator[None]:
+        yield
+
+    queued = iter(["i", "q"])
+
+    def _always_tty(*_args: object, **_kwargs: object) -> bool:
+        return True
+
+    def _fixed_viewport(*_args: object, **_kwargs: object) -> tuple[int, int]:
+        return (160, 45)
+
+    def _fake_read_key(*_args: object, **_kwargs: object) -> str:
+        return next(queued, "q")
+
+    monkeypatch.setattr(deck_terminal, "_keys_fd", lambda: 0)
+    monkeypatch.setattr(tty_io, "is_foreground_tty", _always_tty)
+    monkeypatch.setattr(tty_io, "held_signals", _fake_signals)
+    monkeypatch.setattr(tty_io, "cbreak_keys", _fake_cbreak)
+    monkeypatch.setattr(deck_terminal, "viewport_size", _fixed_viewport)
+    monkeypatch.setattr(deck_terminal, "_read_key", _fake_read_key)
+
+    request = deck_terminal.BrowseRequest(
+        snapshot=snap,
+        console=console,
+        row_ids=(snap.row_id,),
+        load_snapshot=lambda _rid: snap,
+        media=None,
+    )
+    outcome = deck_terminal.browse_show(
+        request,
+        env={"TERM": "xterm-kitty", "KITTY_WINDOW_ID": "1"},
+        alt_screen=True,
+    )
+    assert outcome == "quit"
+    plain = _ANSI_CSI.sub("", buf.getvalue())
+    assert "wireframe only" in plain
+    assert "inline PNG" not in plain

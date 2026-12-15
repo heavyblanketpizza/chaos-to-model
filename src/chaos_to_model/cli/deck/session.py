@@ -1096,6 +1096,7 @@ class CassetteSession:
             alt_screen=True,
             allow_back=True,
             allow_show=allow_show,
+            source="cassette",
         )
 
     def _maybe_run_act4(self) -> None:

@@ -706,3 +706,48 @@ def test_browse_verify_key_handling_quit_back_and_show(monkeypatch: pytest.Monke
     )
     assert browse_verify(state, fallback_console, alt_screen=False) == "quit"
     assert "VERIFY & AUDIT" in _ANSI_ALL.sub("", buf_fallback.getvalue())
+
+
+def test_provenance_seal_cassette_source_retracts_cassette_bays() -> None:
+    from chaos_to_model.cli.deck.cassette_model import build_cassette_layout  # noqa: PLC0415
+
+    cas_layout = build_cassette_layout(160, 45)
+    plan_cas = provenance_seal_cascade_plan(160, 45, source="cassette")
+    plan_show = provenance_seal_cascade_plan(160, 45, source="show")
+
+    assert plan_cas.verify_source == "cassette"
+    assert plan_show.verify_source == "show"
+    retract_rects = {r.rect for r in plan_cas.retracts}
+    assert cas_layout.manifest in retract_rects
+    assert cas_layout.deck in retract_rects
+    assert cas_layout.live_page in retract_rects
+    assert retract_rects != {r.rect for r in plan_show.retracts}
+
+    # Narrower than CASSETTE_MIN_W falls back cleanly to Show retracts
+    narrow_plan = provenance_seal_cascade_plan(100, 28, source="cassette")
+    assert narrow_plan.verify_source == "show"
+
+    old_canvas = cv.DeckCanvas(160, 45, fill_bg=pal.BG)
+    old_canvas.put(10, 10, "DECK", pal.CYAN, pal.BG, bold=True)
+    verify_state = VerifyState(
+        workspace_label="demo-ws",
+        profile="public",
+        export_dir="exports/public/abcdef0123456789",
+        export_id="abcdef0123456789" * 4,
+        signed_by="162c4f08af9868b9" * 4,
+        verified_files=3,
+        total_bytes=4096,
+        signature_bytes=256,
+        documents=1,
+        works=1,
+        chars=2048,
+        rows_total=2,
+        rows_by_split={"train": 2},
+        languages={"en": 2048},
+    )
+    new_canvas = render_verify(verify_state, width=160, height=45)
+    assert run_transition(old_canvas, new_canvas, 0.0, plan_cas).ch == old_canvas.ch
+    assert run_transition(old_canvas, new_canvas, 1.0, plan_cas).ch == new_canvas.ch
+    mid = run_transition(old_canvas, new_canvas, 0.55, plan_cas)
+    assert "◈" in mid.ch
+    assert "SHA-256" in mid.text()
