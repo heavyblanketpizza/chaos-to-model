@@ -1,6 +1,6 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/hero-dark.png">
-  <img alt="CHAOS to MODEL. Messy documents in. Model-ready datasets out. Every row has a way back. The word CHAOS is printed across a pile of messy papers. Beside it, a page from an 1895 French book shows the boxes c2m found on it. A line runs from the number 1789 on that page, through a tangle, to a tag that reads: the way back, 1789, box 115,206 to 398,250, page 1, signed." src="docs/assets/brand/hero-light.png" width="880">
+  <img alt="CHAOS to MODEL. Messy documents in. Model-ready datasets out. Every row has a way back. The word CHAOS is printed across a pile of messy papers. Beside it, a page from an 1895 French book shows the boxes c2m found on it. A line runs from the number 1789 on that page, through a tangle, to a tag that reads the way back, 1789, box 115,206 to 398,250, page 1, signed." src="docs/assets/brand/hero-light.png" width="880">
 </picture>
 
 <p align="center">
@@ -17,7 +17,7 @@
   <a href="https://heavyblanketpizza.github.io/chaos-to-model-overview/"><b>Demos</b></a>
 </p>
 
-**Chaos-to-Model** (`c2m`) takes a messy folder of PDFs, scans, EPUBs, office files, saved web pages, and images and turns them into training datasets for text and vision models. Everything runs on hardware you control, and every single row remembers the exact file, page, and box it came from.
+**Chaos-to-Model** (`c2m`) turns messy folders of PDFs, ebooks, office docs, web pages, Markdown, plain text, LaTeX, and scanned images into training data for text and vision models. Everything runs on hardware you control across all 16 formats, and every row points back to its exact file, page, and box.
 
 **Point it at a folder. Get a clean, signed dataset out.**
 
@@ -25,156 +25,218 @@
 c2m make ~/Downloads
 ```
 
-Run that inside an empty folder. It sets up a workspace right there and runs the whole path from raw files to a signed export. For what still needs a quick hand from you, jump to [Where it stands](#where-it-stands).
+Run that inside an empty folder. It builds a workspace there, ingests, cleans, writes, and signs an export. Want the honest limits first? Read [Where it stands](#where-it-stands).
 
 ## Watch it run
 
 <a href="https://heavyblanketpizza.github.io/chaos-to-model-overview/#live">
-  <img alt="Terminal recording: c2m parses a two-page Korean scan, opens the extracted table beside its source page, compares three tools on the same file, and verifies a signed export." src="docs/assets/films/live-session.gif" width="880">
+  <img alt="Terminal session of the Four-Act Cassette Deck and Signal Deck rendered on 14 public-domain Project Gutenberg EPUBs including Contes pour les bibliophiles from 1895. Act 1 runs hardware and workspace checks. Act 3 runs the 17-track Cassette Deck across Side A and Side B with spinning Braille reels, a 3D cassette flip, and live page previews. Act 4 opens c2m show -i beside the source page and crop, toggles Unicode wireframe mode, and finishes with a status and Ed25519 verification summary for 33 signed files." src="docs/assets/films/live-session.webp" width="880">
 </a>
 
-<sub>Recorded in early November 2026 at 2× speed against the real engine. The scan read, extracted table, source box, and signature check are live runs. The three-tool comparison reads saved benchmark output. Full narrated films live on the <a href="https://heavyblanketpizza.github.io/chaos-to-model-overview/">demo page</a>.</sub>
+<sub>Rendered in December 2026 with the production Cassette Deck views on 14 public-domain Project Gutenberg EPUB runs, including <i>Contes pour les bibliophiles</i> (1895, <code>pg61239</code>). You see Act 1 hardware checks, the 17-track Side A and Side B Cassette Deck with its 3D flip, the <code>c2m show -i</code> dual-proof browser (inline PNG and Unicode wireframe), and a final status and Ed25519 verification summary for 33 signed files. Full narrated films live on the <a href="https://heavyblanketpizza.github.io/chaos-to-model-overview/">demo page</a>.</sub>
+
+`c2m make` runs inside the Four-Act Cassette Deck and Signal Deck terminal view. It checks your hardware and workspace, loads a 17-track cassette that reads and cleans on Side A, flips in 3D, and writes and grades on Side B. Kitty, Ghostty, iTerm2, and WezTerm draw live page previews inline. Multiplexers like tmux and other terminals fall back to Unicode wireframes. When a run settles, press `i` to browse rows beside their source scans in `c2m show -i`, or press `b` to return to the deck. Want less chrome? Set `C2M_DECK=compact` or `C2M_DECK=plain`.
 
 ## At a glance
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/charts/kpis-dark.svg">
-  <img alt="A scanned 310-page guide: c2m extracted 203,577 characters, Unsloth refused the upload, NeMo Curator extracted 309. On 28 scanned pages c2m read 4,337 Korean characters against 162 for each of the other two. In 8 Korean PDFs c2m kept 6,727 table rows against 4,622 and 0. All of c2m's generated questions are in the passage's language, against 92.6% and 29.7%." src="docs/assets/charts/kpis-light.svg" width="880">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/charts/kpis-dark.png">
+  <img alt="Same 12 files across three tools. On a 310-page scanned guide, c2m read 203,577 characters (659x vs NeMo Curator's 309), while Unsloth refused the file after hitting its upload cap. On 28 scanned Korean pages, c2m read 4,337 Korean characters (27x vs 162 for both Unsloth and NeMo Curator). In 8 Korean PDFs, c2m kept 6,727 table rows (+46% vs Unsloth's 4,622, and 0 for NeMo Curator). On generated questions, 100% of c2m's 377 questions matched the source language, against 92.6% for Unsloth and 29.7% for NeMo Curator." src="docs/assets/charts/kpis-light.png" width="880">
 </picture>
 
-<sub>Numbers from the 4 November 2026 benchmark. We gave c2m, Unsloth Data Recipes, and NVIDIA NeMo Curator the same 12 files and had the same local model write datasets from them. These counts show what each tool pulled out, not accuracy. Unsloth ran on default OCR settings, which cap uploads at 20 scanned pages; the rose guide had 37, so the upload was refused. NeMo Curator ran with a plain text-layer reader instead of its GPU PDF parser, so its first three cards show that reader. Full setup, caveats, and raw numbers are in the <a href="https://github.com/heavyblanketpizza/chaos-to-model-overview/blob/main/docs/benchmarks.md">public report</a>.</sub>
+<sub>Numbers from the 4 November 2026 benchmark. We gave c2m, Unsloth Data Recipes, and NVIDIA NeMo Curator the same 12 files and had the same local model write datasets. These counts measure what each tool extracted, not accuracy. Unsloth ran with default OCR settings that cap uploads at 20 scanned pages, so it refused the 37 scanned pages in the rose guide. NeMo Curator ran with a plain text-layer reader instead of its GPU PDF parser, so its first three cards reflect that reader. Setup, caveats, and raw numbers are in the <a href="https://github.com/heavyblanketpizza/chaos-to-model-overview/blob/main/docs/benchmarks.md">public report</a>.</sub>
 
 ## Why this exists
 
-Downloading an open model takes five minutes. Turning your own messy files into good training data is where projects quietly break.
+Downloading an open model takes five minutes. Turning your own messy files into usable training data is where projects break.
 
-- Tables collapse into a wall of loose numbers, and scanned pages come out blank.
-- Two editions of the same book get split across training and testing, so your model cheats on text it already memorized.
-- When a bad training example shows up later, nobody can tell which document or page put it there.
+- Tables collapse into scrambled numbers, and scanned pages come back blank.
+- Two editions of one book land in both train and test, so your model cheats on text it already memorized.
+- A bad training row shows up later, and nobody knows which file or page put it there.
 
-`c2m` keeps the whole job in one place. It reads messy layouts and scans, crops pages and figures for vision training, filters by your rules, and stamps a trail back to the source on every row.
+`c2m` keeps the whole job in one folder. It reads hard scans and tables, crops pages and figures for vision runs, applies your rules, and stamps a source trail onto every row.
 
 ## How it works
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/charts/pipeline-dark.svg">
-  <img alt="Six steps. 1 Ingest: keep every original file untouched and fingerprinted, with parsers in a macOS sandbox. 2 Read and crop: pull out text, tables, and layout, run vision OCR on hard scans, and save cropped pages and figures. 3 Clean and group: fix broken lines and tables, group editions of one book so test files stay out of training, and flag personal info. 4 Write and check: write text and vision Q&A on your Mac or a GPU, drop weak pairs with c2m vet, then grade with another model. 5 Export and sign: filter by your rights rules, screen text and images for test leaks, pack for your trainer, and sign the folder. 6 Inspect and test: open any row beside its source scan with c2m show -i, or train a small model on books it never saw. One command, c2m make FOLDER, runs steps 1 to 5 and resumes where you stopped. Every row keeps its source SHA-256, page and box, and full step history." src="docs/assets/charts/pipeline-light.svg" width="880">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/charts/how-it-works-dark.webp">
+  <img alt="Symmetrical 2 by 2 animated showcase of how Chaos-to-Model works. Panel 01 Drop in your chaos shows a messy Downloads folder of 226 files sorting cleanly into organized folders. Panel 02 Keep layout intact scans page 14 of a Korean rose guide and preserves its heading, 3 by 8 table with 2019 value 247, and bounding box coordinates. Panel 03 Filter duplicates in layers passes mixed colored tokens through three wooden sieves for exact SHA-256 hash matching, near-duplicate MinHash plus LSH, and semantic embedding similarity. Panel 04 Write, check, and sign routes passages and crops through SFT, preference, and RL synthesis plus c2m vet and second-family judging into a signed sft/train.jsonl record sealed with model.sig Ed25519." src="docs/assets/charts/how-it-works-light.webp" width="880">
 </picture>
 
-<sub>Want to run just one step at a time? See the command list under <a href="#run-it">Run it</a>.</sub>
+<sub>Panels 01 and 03 use concept animations from the demo overview. Your source folder stays untouched, since c2m hashes and copies originals into the workspace instead of renaming or deleting them. Exact SHA-256 and near-duplicate MinHash filters run today, while embedding checks currently run for test-leak detection. Need one stage at a time? Open the command list under <a href="#run-it">Run it</a>.</sub>
 
-Three rules hold from start to finish.
+Three rules hold every time.
 
-- **Your machine, your files.** Everything runs on your Mac with open models you download once, or you can point the writing and grading steps at a GPU box you rent. No AI provider sees your documents. Only one command, `c2m metadata describe`, hits the web to look up a title, author, or ISBN, and only when you ask for it.
-- **Stop anytime without losing work.** Hit Ctrl-C whenever you want. The next run picks up right where you stopped. Even after a hard crash, you redo at most about 30 seconds of work. Only the final export folder gets written fresh each time.
-- **Everything lands in one folder.** Search clean passages with `c2m search`, query every table in SQL with `c2m sql`, or inspect rows beside their scans with `c2m show -i`.
+- **Your files stay yours.** Run open models on your Mac, or send writing and grading to a GPU pod you rent. No third-party API sees your files. Only `c2m metadata describe` touches the web to look up a title, author, or ISBN, and only when you call it.
+- **Ctrl-C is safe.** Stop whenever you want. Run the same command again and `c2m` picks up where it left off. Even a hard crash loses at most 30 seconds of work.
+- **One folder holds it all.** Search clean passages with `c2m search`. Run SQL with `c2m sql`. Inspect any row beside its scan with `c2m show -i`.
 
 ## Under the hood
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/charts/architecture-dark.svg">
-  <img alt="Architecture diagram of Chaos-to-Model. Top strip shows three engines: Runner (c2m make and c2m run with crash-safe resume), Local store (Lance, DuckDB, and cas/ in one folder), and Models (Mac MLX or a GPU pod running Docling, OCR, Gemma 4, and Qwen 4.0). Middle data flow takes PDFs, scans, EPUBs, Office, HTML, text, and images through Read and Crop, Clean and Guard, Generate, Check and Grade, and Export and Sign into a verified dataset folder with sft/, preference/, rl/, assets/, and model.sig. Bottom strip shows inspection and measurement commands: c2m show -i, c2m search and c2m sql, and c2m proxy and proxy-arms." src="docs/assets/charts/architecture-light.svg" width="880">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/charts/architecture-dark.webp">
+  <img alt="Control Plane and Data Plane architecture diagram of Chaos-to-Model. The Control Plane links Signal Deck TUI (Boot POST, Cassette, c2m show -i) to Runner (c2m make, c2m run, crash-safe resume) and Local Store (Lance tables/, DuckDB, objects/sha256/, index/), alongside Compute and Models (Mac MLX, GPU Pod, Gemma 4, Qwen4). Below the plane divider, the Data Plane moves 16 formats (PDF and Scans, EPUB and Office, Web and Images) through Ingest and Sandbox (SHA-256, macOS sandbox), Read and Crop (Docling, Vision OCR), Clean Store (Clean tables, Dedup, PII, Work split), Dataset Synthesis (SFT text plus 6 vision recipes, Preference, RL), Vet and Judge (c2m vet, 2nd-family judge, KO, EN, FR), and Signed Export (model.sig, Ed25519), followed by an optional dashed arrow to Proxy Eval (c2m proxy, held-out test). A bottom provenance bus links Ingest, Clean Store, and Signed Export through objects/sha256/, page, box, and step trail." src="docs/assets/charts/architecture-light.webp" width="880">
 </picture>
 
-<sub>One workspace folder holds your untouched originals, cropped figures, Lance and DuckDB tables, and search index. Docling parses files inside a macOS sandbox while PaddleOCR-VL and GLM-OCR handle hard scans. Gemma 4 and Qwen 4.0 handle writing and grading, locally on MLX or on a rented GPU pod.</sub>
+<sub>Untouched originals and cropped assets live in <code>objects/sha256/</code>. Lance tables sit in <code>tables/</code> behind DuckDB SQL views, and full-text search sits in <code>index/</code>.</sub>
+
+On macOS, Docling parses all 16 formats inside a sandbox. Supported inputs are PDF (digital and scanned), EPUB, `DOCX`, `PPTX`, `XLSX`, `ODT`, `ODP`, `ODS`, `HTML`, Markdown, plain text, LaTeX, `PNG`, `JPEG`, `TIFF`, and `WebP`. Hard scans go to PaddleOCR-VL and GLM-OCR.
+
+Gemma 4 and Qwen4 write and grade datasets on Apple Silicon MLX or a rented Linux GPU pod. Seven text recipes run out of the box. Six vision recipes are built in and ready to turn on in `c2m.toml`.
 
 ## Follow one number
 
-Every exported row carries the SHA-256 fingerprint of its source file, its exact spot inside that file, and every step and model that touched it. On a PDF or scan, that means the page and box around the text or figure. On an ebook, web page, or office file, it means the paragraph, figure, or table.
+Every exported row keeps its source SHA-256 hash, its exact spot in that file, and every step and model that touched it. On a PDF or raster scan, you get the page and bounding box. On an ebook, web page, or office doc, you get the paragraph, figure, or table.
 
-Run `c2m show ID` to open any row in the Signal Deck terminal view, or `c2m show -i` to browse rows interactively beside their source scans and cropped figures (inline images work in terminals with Kitty or iTerm2 graphics). Here is one number traveling from a scanned Korean page all the way into a signed export.
+Run `c2m show ID` for one row, or `c2m show -i` to browse rows beside their source page and crop. Here is one number moving from a scanned Korean page into a signed export.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/charts/story-dark.svg">
-  <img alt="A scanned Korean rose guide, page 14: the 2019 cultivated area is 247 hectares. c2m parses the table and keeps its file hash, page, box and processing steps. A training question from the same guide cites its glossary entry on page 301. The research export of 3 November 2026 holding it is signed and verifies." src="docs/assets/charts/story-light.svg" width="880">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/charts/story-dark.png">
+  <img alt="One number tracked from page 14 of a scanned Korean rose guide, where the 2019 cultivated area is 247 hectares. c2m parses the table and keeps its file hash, page, box, and step history. A training question from the same guide cites its glossary entry on page 301. The research export of 3 November 2026 holding it is signed and verifies." src="docs/assets/charts/story-light.png" width="880">
 </picture>
 
 ## What you get
 
-Every export lands in one clean folder you can hand straight to a trainer.
+Each export lands in one clean folder you can hand straight to a trainer.
 
 ```text
 exports/research/765e2d3f08f89a2b/
 ├── assets/                cropped figures and page images (included for vision exports)
-├── data/                  clean text from each file, plus the lessons written from it
+├── data/                  clean text from each file, plus synthetic lessons written from it
 ├── sft/                   questions and answers (text and vision)
 ├── preference/            a stronger answer paired against a weaker one
 ├── rl/                    tasks with an automatic checker that scores each reply
 ├── variants/              rewritten task forms for testing
 ├── questions/             questions written by a second model for testing (optional)
 ├── README.md              plain summary of what is inside
-├── croissant.json         the same summary for automated tools
+├── croissant.json         machine-readable metadata for automated tools
 ├── disclosure.json        where the data came from and how it was built
 ├── decontamination.json   proof that training text and images were checked for test leaks
 ├── manifest.json          every file with its size and SHA-256 hash
-└── model.sig              your cryptographic signature over the whole folder
+└── model.sig              your Ed25519 signature over the whole folder
 ```
 
-The folder layout matches a real export (`assets/` appears when vision rows ship). On the 6 November 2026 text benchmark, 12 documents in Korean, English, and French turned into 3,159 clean passages, 24,033 Q&A pairs, 3,623 preference pairs, and 10,105 checked tasks. Vision exports write directly for `mlx-vlm`, `trl`, `verl`, and `openai`, and check both text and images for near-duplicates of your held-out test set before signing.
+That tree comes from a real export, with `assets/` added when vision rows ship. On the 6 November 2026 text benchmark, 12 files in Korean, English, and French became 3,159 passages, 24,033 Q&A pairs, 3,623 preference pairs, and 10,105 checked tasks. Vision exports pack directly for `mlx-vlm`, `trl`, `verl`, and `openai`, and screen both text and images for test leaks before signing.
 
 ## Run it
 
+Needs Python 3.13+ and `uv`.
+
 ```bash
-uv sync --frozen                    # once: builds .venv (on Linux add --extra cuda)
+uv sync --frozen                    # Mac default (Linux CPU: --extra cpu, NVIDIA GPU: --extra cuda)
 source .venv/bin/activate           # puts c2m on your path
 mkdir ~/c2m-workspace && cd ~/c2m-workspace
-c2m make ~/Downloads                # sets up a workspace here and runs steps 1 to 5
+c2m make ~/Downloads                # creates a workspace here and builds a signed export
 ```
 
-If your writing model is not running yet, the first run stops and tells you what is missing. Start the model, run the same command again, and it picks right back up. Run `c2m doctor` anytime to check your setup, `c2m status` to see your progress, or `c2m show -i` to inspect rows as they land.
+Need the optional LettuceDetect span checker? Add `--extra spans` to `uv sync --frozen`.
+
+If your generator is not running yet, `c2m` stops and tells you what is missing. Start the model, run the same command again, and it picks right back up. Use `c2m doctor` to check your setup, `c2m status` for progress, or `c2m show -i` to inspect rows as they land.
 
 <details>
 <summary><b>Starting the models</b></summary>
 
-Either start a model server yourself (`mlx_lm.server --model MODEL` on a Mac, or `uv run python -m scripts.serve_model run --role generator` on a rented Linux GPU pod for models like Gemma 4 or Qwen 4.0), or let `c2m make` start and stop it by uncommenting the `serve` line under `[generator]` in `c2m.toml`. For hard scans, uncomment the `serve` lines for the OCR readers. For figure descriptions, set `enabled = true` under `[figures]` and uncomment `serve` under `[figures.describer]`, replacing `<checkout>` with the path to this repo. To run `c2m proxy` on a vision (`mlx-vlm`) export, install `mlx-vlm` with `uv pip install mlx-vlm`.
+**Mac (MLX).** Run `sidecar/serve.sh` to start `paddleocr-vl` (`:8002`), `glm-ocr` (`:8001`), and `describer` (`:8003`). Pass one name to start just that server, like `sidecar/serve.sh teacher` (`:8080`), or run `mlx_lm.server --model MODEL` for text-only generation. Want `c2m make` to start and stop servers for you? Uncomment `serve` under `[generator]`, `[judge]`, `[readers.*]`, or `[figures.describer]` in `c2m.toml`, and replace `<checkout>` with this repo path.
+
+**Linux GPU pod (RunPod).** On a Linux host, copy `sidecar/c2m.linux.toml` into your workspace as `c2m.linux.toml` to auto-load Linux vLLM defaults (Qwen4 and Gemma 4). When launching a pod from macOS, set the Linux vLLM `model` and pinned `revision` under `[generator]` or `[judge]` directly in `c2m.toml`, then run a pod job.
+
+```bash
+uv run python -m scripts.serve_model run \
+  --role generator \
+  --workspace ~/c2m-workspace \
+  --then "uv run c2m synthesize"
+```
+
+Use `plan` instead of `run` to preview GPU picks and cost before booting a pod.
+
+**Vision recipes and vision proxy.** Seven text recipes run by default. Six vision recipes (`interleaved_qa`, `cross_modal_bridge`, `visual_solve`, `figure_to_code`, `visual_ground`, `contrastive_abstain`) are ready to turn on in `c2m.toml`. Uncomment them and add them to an export profile. For figure descriptions, set `enabled = true` under `[figures]` and uncomment `serve` under `[figures.describer]`. For `c2m proxy` on a vision export, run `uv pip install mlx-vlm`.
+
+</details>
+
+<details>
+<summary><b>Terminal deck controls</b></summary>
+
+- **Full deck.** On by default on terminals at least 140x40. `c2m make` runs Act 1 checks, the 17-track Cassette Deck, and `c2m show -i` in one session.
+- **Less chrome.** Set `C2M_DECK=compact` for a compact bar, or `C2M_DECK=plain` (or `off`) for plain text. Set `C2M_OPENING=off` to skip the boot animation, or pass `--no-show` to skip the row browser.
+- **Inline graphics.** Kitty, Ghostty, iTerm2, and WezTerm draw pages and crops inline. Multiplexers like tmux and other terminals draw Unicode wireframes.
+- **Keys.** On the finished deck, press `i` to inspect rows or `q` to quit. In `c2m show -i`, use `j` and `k` to move between rows, `i` to toggle inline images, and `e` for HTML inspection. Press `b` to return to the deck when launched from `c2m make`, or `q` to quit.
+
 </details>
 
 <details>
 <summary><b>Picking an export profile</b></summary>
 
-- `quick` is the default for `c2m make`. It accepts files whose rights you have not marked yet and skips the judge model. Keep `quick` exports private and never publish them.
-- `research` is also for private use, and turns on the second-model judge.
-- `public` only includes documents you explicitly marked as public domain or openly licensed with `c2m rights set`.
+- `quick` is the default for `c2m make`. It takes unmarked files and skips the judge. Keep it private.
+- `research` is also private and turns on the second-model judge.
+- `public` ships only files marked public domain or openly licensed with `c2m rights set`.
+
 </details>
 
 <details>
-<summary><b>Running one step at a time</b></summary>
+<summary><b>Command reference</b></summary>
 
-| Step | Command |
-| --- | --- |
-| 1 Ingest | `c2m ingest` |
-| 2 Read and crop, 3 Clean and group | `c2m run` |
-| 4 Write and check | `c2m synthesize`, then `c2m vet` and `c2m judge` |
-| 5 Export and sign | `c2m keygen` (once), then `c2m export PROFILE` and `c2m verify EXPORT_DIR` |
-| 6 Inspect and test | `c2m show -i` or `c2m proxy EXPORT_DIR` |
+| Stage | Command | What it does |
+| --- | --- | --- |
+| Start | `c2m init [DIR]` | Create a workspace, config, store, and empty tables |
+| Start | `c2m make [FOLDERS]` | Run the full path through a signed, verified export |
+| Start | `c2m ingest [PATHS]` | Hash, store, sniff, and triage raw files |
+| Start | `c2m run [--until STAGE] [--only STAGE]` | Run parse, curate, and index stages, or stop at or isolate one stage |
+| Start | `c2m status` | Print counts, `--failures`, `--throughput`, `--corpus`, `--synthesis`, `--vet`, `--judge`, `--metadata`, or `--check` |
+| Start | `c2m doctor` | Check hardware, workspace, readers, generator, and optional services |
+| Inspect | `c2m show -i` or `c2m show ID` | Browse rows in Signal Deck beside source scans and crops |
+| Inspect | `c2m inspect DOC [PAGE] [--open]` | Write an HTML page or document view with element boxes |
+| Inspect | `c2m search QUERY [-k N]` | Full-text search over clean passages |
+| Inspect | `c2m sql QUERY` | Run DuckDB SQL on `t_*` tables and `current_*` views |
+| Write | `c2m synthesize` | Cut passages and generate rows for enabled recipes |
+| Write | `c2m vet` | Drop trivial pairs and check evidence, visual, and prose necessity |
+| Write | `c2m questions` | Have a second model family write held-out test questions |
+| Write | `c2m judge` | Grade Q&A pairs against evidence with another model family |
+| Write | `c2m calibrate` | Label pairs yourself so `c2m` can score the judge against you |
+| Write | `c2m quality` (`label`, `train`, `classifiers`) | Score chunks and train a local 0 to 5 quality classifier |
+| Export | `c2m keygen` | Create your Ed25519 signing key pair once |
+| Export | `c2m export PROFILE` | Write Parquet shards, cards, leak report, manifest, and signature |
+| Export | `c2m verify EXPORT_DIR` | Check every file hash and Ed25519 signature |
+| Export | `c2m proxy EXPORT [OTHER]` | Tune a small student on `sft/` and score it on held-out works |
+| Export | `c2m proxy-arms FIG CAP PAGE` | Compare figure-crop, caption-only, and full-page vision exports |
+| Export | `c2m serve-embeddings` | Serve the local MLX embedding model for semantic leak checks |
+| Govern | `c2m rights set DOC --status STATUS` | Set legal status, license, and evidence on a file |
+| Govern | `c2m sensitivity set DOC --level LEVEL --note WHY` | Mark a file `public`, `personal`, or `private` with a reason |
+| Govern | `c2m review` (`list`, `resolve`) | List OCR disagreements and pick the winning page reading |
+| Govern | `c2m metadata` (`describe`, `set`, `write`, `restore`) | Look up or edit document metadata, rewrite inbox PDFs, or restore originals |
+| Govern | `c2m maintain` | Compact Lance tables, prune versions older than 7 days, and update search |
+
 </details>
 
 ## Where it stands
 
-Honest snapshot as of 11 December 2026 on `main`.
+Honest snapshot as of 15 December 2026.
 
-- **Works end to end today.** All six stages and one-command `c2m make FOLDER` with crash-safe resume. Both text and vision datasets run start to finish. That covers page and figure cropping from PDFs, scans, EPUBs, office docs, and HTML, six vision example styles, automatic filtering with `c2m vet` that drops questions solvable without looking at the source text or image, grading with a second model family, signed exports for `mlx-vlm`, `trl`, `verl`, and `openai` with text and image leak checks, and the Signal Deck terminal viewer (`c2m show ID` and `c2m show -i`). Runs in Korean, English, and French on Apple Silicon. Writing, vetting, and grading also run on rented Linux GPU pods, verified end to end with Gemma 4 and Qwen 4.0 on RunPod.
-- **Not proven on Linux yet.** Running steps 1 to 3 (ingest, read, and clean) over a full folder directly on Linux. The test suite passes on Linux CPU and steps 4 to 5 already run against Linux GPU pods, but we have not done a full Linux-hosted ingest and parse run yet.
-- **Still needs a human.** Telling `c2m.toml` how to start your models. Marking what rights you hold on each document with `c2m rights set` before publishing anything. Calling tie-breakers on pages where two OCR readers disagree with `c2m review`. And labeling at least 200 example pairs (at least 50 in each language) with `c2m calibrate` before the judge model is allowed to filter an export, and even then only in languages where it agrees with you closely enough. All other quality and leak checks run automatically.
+- **Works end to end today.** Every stage from ingest through signed export and inspection runs with crash-safe resume across all 16 formats. The Four-Act Cassette Deck and Signal Deck terminal view runs live with inline previews, raster scan previews (`PNG`, `JPEG`, `TIFF`, `WebP`), and Unicode wireframes. Seven text recipes run out of the box, and six vision recipes are ready in `c2m.toml`. Vetting (`c2m vet`), cross-family judging (`c2m judge`), and signed exports for `mlx-vlm`, `trl`, `verl`, and `openai` with text and image leak checks all work today. Verified in Korean, English, and French on Apple Silicon, and verified on RunPod Linux GPU pods with Gemma 4 and Qwen4 for writing, vetting, and grading.
+- **Not proven on Linux yet.** Full-folder runs of ingest, read, and clean directly on Linux are still unproven. The test suite passes on Linux CPU, and synthesis, grading, and export already run on Linux GPU pods.
+- **Still needs a human.** Tell `c2m.toml` how to start your models. Set rights with `c2m rights set` before publishing anything. Resolve OCR ties with `c2m review`. Before the judge can filter an export, label at least 200 pairs overall and 50 per language with `c2m calibrate`. A language passes calibration when both support and correctness reach 0.6 kappa, or 0.7 AC1 when human labels are heavily skewed. The judge must also catch at least 70% of your rejects across 20 bad pairs in that language, with order bias at 0.1 or below. Every other check runs on its own.
 
 ## In this repository
 
 | Path | What it holds |
 | --- | --- |
-| `src/chaos_to_model/` | The engine, pipeline steps, local store, synthesis, export, and the `c2m` CLI |
+| `src/chaos_to_model/` | Engine, pipeline stages, local store, synthesis, export, Cassette Deck TUI, and `c2m` CLI |
 | `tests/` | Unit and integration tests |
-| `sidecar/` | Scripts that serve OCR readers and the optional local web-search helper |
-| `scripts/` | Helpers for rented Linux GPU pods, plus license and security audits |
-| `docs/assets/` | The hero image, live terminal recording, and dark/light charts on this page |
+| `sidecar/` | Model server script (`serve.sh` for OCR, describer, and teacher on MLX or vLLM), Linux GPU overlay (`c2m.linux.toml`), PaddleOCR-VL reader, vLLM project, and optional SearXNG helper |
+| `scripts/` | RunPod GPU pod launchers (`serve_model.py`, `pod_launch.py`), plus license and security advisory audits |
+| `docs/assets/` | Hero images, live terminal recording, and dark and light visualizations on this page |
 
-To work on the engine:
+To hack on the engine:
 
 ```bash
 uv sync --frozen
-make check           # format, lint, types, import rules, tests
-make test-docling    # slower tests that run the real parser
+make check           # format check, lint, strict types, import rules, tests
+make fmt             # format and autofix with ruff
+make test-docling    # slower tests that run the real Docling parser
+make test-server     # integration tests against live model servers
+make audit           # dependency license audit
+make advisories      # security advisory audit
 ```
 
 ---
 
-<sub>Licensed under Apache-2.0 (see <a href="LICENSE">LICENSE</a>); each sidecar and model keeps its own license. Rose guide pages come from the Rural Development Administration (농촌진흥청) 농업기술길잡이 series. The page at the top is page 1 of <i>Contes pour les bibliophiles</i> by Octave Uzanne and Albert Robida (Paris, 1895), as c2m read it. The boxes are regions it found on the scan, the tag shows the page and box it recorded for the heading with 1789, and the export holding that row is signed and verifies. The public overview, with the benchmark report and films, lives at <a href="https://github.com/heavyblanketpizza/chaos-to-model-overview">chaos-to-model-overview</a>.</sub>
+<sub>Licensed under Apache-2.0 (see <a href="LICENSE">LICENSE</a>). Each sidecar and model keeps its own license. Icons embedded inside the flattened benchmark comparison and architecture diagrams are third-party Magnific assets excluded from the Apache-2.0 license. Rose guide pages come from the Rural Development Administration (농촌진흥청) 농업기술길잡이 series. The page at the top and in the live recording is page 1 of <i>Contes pour les bibliophiles</i> by Octave Uzanne and Albert Robida (Paris, 1895, Project Gutenberg <code>pg61239</code>), as c2m read it. The boxes are regions c2m found on the scan, the tag shows the page and box recorded for the heading with 1789, and the export holding that row is signed and verifies. The public overview, with the benchmark report and films, lives at <a href="https://github.com/heavyblanketpizza/chaos-to-model-overview">chaos-to-model-overview</a>.</sub>
