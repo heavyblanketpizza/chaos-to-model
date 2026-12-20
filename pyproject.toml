@@ -3,6 +3,7 @@ name = "chaos-to-model"
 version = "0.1.0"
 description = "Turn a messy folder of documents into lineage-carrying tables for dataset synthesis, on Apple Silicon or a Linux GPU pod."
 license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.13"
 classifiers = [
     "Operating System :: MacOS",
@@ -33,6 +34,7 @@ dependencies = [
     "pylance==14.0.2",
     "pyobjc-framework-naturallanguage>=12.2.2; sys_platform == 'darwin'",
     "pyobjc-framework-vision>=12.2; sys_platform == 'darwin'",
+    "pyopenssl>=26.0.0",
     "pypdf>=6.21.4,<7",
     "pypdfium2>=5.14,<6",
     "pytz>=2025.2",
@@ -50,6 +52,11 @@ spans = ["lettucedetect==0.2.3"]
 
 [project.scripts]
 c2m = "chaos_to_model.cli.app:main"
+
+[project.urls]
+Homepage = "https://heavyblanketpizza.github.io/chaos-to-model-overview/"
+Repository = "https://github.com/heavyblanketpizza/chaos-to-model"
+Issues = "https://github.com/heavyblanketpizza/chaos-to-model/issues"
 
 [dependency-groups]
 dev = [
