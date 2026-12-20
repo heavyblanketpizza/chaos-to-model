@@ -27,6 +27,10 @@ _LORA_RANK = 8
 _LORA_ALPHA = 16.0
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _REPORT = re.compile(r"Iter\s+(\d+):\s+Train loss\s+([0-9eE.+-]+).*?Trained Tokens\s+(\d+)")
+_VLM_ITER = re.compile(r"Training\s+\(iteration\s+(\d+)\):")
+_VLM_LOSS = re.compile(r"\btrain_loss=([0-9eE.+-]+)")
+_VLM_TOKENS = re.compile(r"\btrained_tokens=([0-9,]+)")
+_COLLATE_ATTR = "_collate_arrays"
 _IMAGE_PART_TYPES = frozenset({"image", "image_url", "input_image"})
 _GEMMA4_MODEL_TYPES = frozenset({"gemma4", "gemma4_unified"})
 _SEQ_EXTRA_KEYS = frozenset({"mm_token_type_ids", "token_type_ids"})
@@ -56,8 +60,6 @@ class _LoraBundle:
 
 
 class VlmScorer:
-    """Multimodal scorer backed by a loaded ``mlx_vlm`` model and processor."""
-
     def __init__(  # noqa: PLR0913
         self,
         model: Any,  # noqa: ANN401
@@ -171,8 +173,6 @@ class VlmScorer:
 
 
 class MlxVlmStudent:
-    """Multimodal proxy student backed by optional ``mlx-vlm`` (imported lazily)."""
-
     def version(self) -> str:
         try:
             return f"mlx-vlm {version('mlx-vlm')}"
@@ -208,6 +208,7 @@ class MlxVlmStudent:
             model,
             processor,
             rows,
+            mx=mx,
             adapters=adapters,
             config=config,
             log=log,
@@ -290,6 +291,7 @@ def _maybe_train(  # noqa: PLR0913
     processor: Any,  # noqa: ANN401
     rows: Sequence[Row],
     *,
+    mx: Any,  # noqa: ANN401
     adapters: Path,
     config: ProxyConfig,
     log: Path,
@@ -302,6 +304,7 @@ def _maybe_train(  # noqa: PLR0913
     if bundle is None:
         log.write_text("eval-only: mlx_vlm LoRA trainer is unavailable\n", encoding="utf-8")
         return model, VlmTraining(loss=None, tokens=0)
+    _prepare_rng_and_memory(mx, config.seed)
     with _materialize_rows(rows) as dataset_rows:
         target = getattr(model, "language_model", model)
         linear_names = bundle.find_all_linear_names(target)
@@ -334,7 +337,6 @@ def _maybe_train(  # noqa: PLR0913
         if _accepts_kwarg(bundle.training_args, "learning_rate"):
             args_kwargs["learning_rate"] = config.learning_rate
         training_args = bundle.training_args(**args_kwargs)
-        _prepare_rng_and_memory(config.seed)
         train_kwargs: dict[str, Any] = {
             "model": model,
             "optimizer": optimizer,
@@ -344,10 +346,7 @@ def _maybe_train(  # noqa: PLR0913
             "train_on_completions": True,
         }
         if _model_config(model).get("model_type") in _GEMMA4_MODEL_TYPES:
-            train_kwargs["loss_fn"] = _make_gemma4_loss_fn(
-                importlib.import_module("mlx.core"),
-                importlib.import_module("mlx.nn"),
-            )
+            train_kwargs["loss_fn"] = _make_gemma4_loss_fn(mx, importlib.import_module("mlx.nn"))
         saved_calls = _snapshot_layer_calls(model)
         try:
             with (
@@ -355,8 +354,9 @@ def _maybe_train(  # noqa: PLR0913
                 log.open("w", encoding="utf-8") as written,
             ):
                 stream = _TrainingLog(written, on_step)
-                with redirect_stdout(stream):  # pyright: ignore[reportArgumentType]
+                with redirect_stdout(stream):
                     outcome = bundle.train(**train_kwargs)
+                stream.flush()
         finally:
             for layer_cls, original_call in saved_calls:
                 layer_cls.__call__ = original_call
@@ -421,7 +421,7 @@ def _materialize_rows(rows: Sequence[Row]) -> Generator[list[dict[str, Any]]]:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def _model_config(model: Any) -> dict[str, Any]:  # noqa: ANN401
+def _model_config(model: object) -> dict[str, Any]:
     config = getattr(model, "config", None)
     if isinstance(config, Mapping):
         return dict(config)
@@ -430,7 +430,7 @@ def _model_config(model: Any) -> dict[str, Any]:  # noqa: ANN401
     return {"model_type": "text"}
 
 
-def _stop_token_ids(processor: Any, model: Any) -> set[int]:  # noqa: ANN401
+def _stop_token_ids(processor: object, model: object) -> set[int]:
     tokenizer = getattr(processor, "tokenizer", processor)
     for candidate in (
         getattr(tokenizer, "eos_token_ids", None),
@@ -485,11 +485,11 @@ def _prepare_model_inputs(
     )
 
 
-def _generated_text(result: Any) -> str:  # noqa: ANN401
+def _generated_text(result: object) -> str:
     if isinstance(result, str):
         return result
-    if hasattr(result, "text"):
-        return str(result.text)
+    if (text := getattr(result, "text", None)) is not None:
+        return str(text)
     if isinstance(result, tuple) and result:
         return str(result[0])
     return str(result)
@@ -564,7 +564,7 @@ def _make_gemma4_loss_fn(mx: Any, nn: Any) -> Callable[..., Any]:  # noqa: ANN40
     return _loss_fn
 
 
-def _snapshot_layer_calls(model: Any) -> list[tuple[type[Any], Any]]:  # noqa: ANN401
+def _snapshot_layer_calls(model: object) -> list[tuple[type[Any], Any]]:
     saved: list[tuple[type[Any], Any]] = []
     children = getattr(model, "children", None)
     if callable(children):
@@ -578,7 +578,7 @@ def _snapshot_layer_calls(model: Any) -> list[tuple[type[Any], Any]]:  # noqa: A
     return saved
 
 
-def _accepts_kwarg(target: Any, name: str) -> bool:  # noqa: ANN401
+def _accepts_kwarg(target: Callable[..., object], name: str) -> bool:
     try:
         params = inspect.signature(target).parameters
     except (TypeError, ValueError):
@@ -586,12 +586,8 @@ def _accepts_kwarg(target: Any, name: str) -> bool:  # noqa: ANN401
     return name in params or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
 
 
-def _prepare_rng_and_memory(seed: int) -> None:
+def _prepare_rng_and_memory(mx: object, seed: int) -> None:
     np.random.seed(seed)  # noqa: NPY002
-    try:
-        mx = importlib.import_module("mlx.core")
-    except ModuleNotFoundError:
-        return
     random_mod = getattr(mx, "random", None)
     seed_fn = getattr(random_mod, "seed", None)
     if callable(seed_fn):
@@ -605,21 +601,26 @@ def _prepare_rng_and_memory(seed: int) -> None:
 def _patch_list_collation(train_fn: Callable[..., Any]) -> Generator[None]:
     """Allow mlx-vlm's _collate_arrays to pass through multi-image pixel_values lists."""
     module = inspect.getmodule(train_fn)
-    original = getattr(module, "_collate_arrays", None) if module is not None else None
+    original = getattr(module, _COLLATE_ATTR, None) if module is not None else None
     if module is None or not callable(original):
         yield
         return
 
     def _safe_collate(values: Sequence[Any]) -> Any:  # noqa: ANN401
         if any(isinstance(item, list) for item in values):
-            return [elem for item in values for elem in (item if isinstance(item, list) else [item])]
+            return [
+                elem
+                for item in values
+                if item is not None
+                for elem in (item if isinstance(item, list) else [item])
+            ]
         return original(values)
 
-    module._collate_arrays = _safe_collate  # type: ignore[attr-defined]  # noqa: SLF001
+    setattr(module, _COLLATE_ATTR, _safe_collate)
     try:
         yield
     finally:
-        module._collate_arrays = original  # type: ignore[attr-defined]  # noqa: SLF001
+        setattr(module, _COLLATE_ATTR, original)
 
 
 class _TrainingLog:
@@ -627,6 +628,7 @@ class _TrainingLog:
         self._target = target
         self._on_step = on_step
         self._buffer = ""
+        self._pending_step: int | None = None
         self.loss: float | None = None
         self.tokens = 0
 
@@ -642,15 +644,35 @@ class _TrainingLog:
         if self._buffer:
             self._parse(self._buffer)
             self._buffer = ""
+        self._emit_pending()
         self._target.flush()
+
+    def _emit_pending(self) -> None:
+        if self._pending_step is None:
+            return
+        step = self._pending_step
+        self._pending_step = None
+        if self._on_step is not None:
+            self._on_step(step)
 
     def _parse(self, line: str) -> None:
         cleaned = _ANSI.sub("", line)
-        match = _REPORT.search(cleaned)
-        if match is None:
+        if (match := _REPORT.search(cleaned)) is not None:
+            self._emit_pending()
+            step = int(match.group(1))
+            self.loss = float(match.group(2))
+            self.tokens = int(match.group(3))
+            if self._on_step is not None:
+                self._on_step(step)
             return
-        step = int(match.group(1))
-        self.loss = float(match.group(2))
-        self.tokens = int(match.group(3))
-        if self._on_step is not None:
-            self._on_step(step)
+        if (header := _VLM_ITER.search(cleaned)) is not None:
+            self._emit_pending()
+            self._pending_step = int(header.group(1))
+            return
+        if self._pending_step is None:
+            return
+        if (loss_match := _VLM_LOSS.search(cleaned)) is not None:
+            self.loss = float(loss_match.group(1))
+        if (tokens_match := _VLM_TOKENS.search(cleaned)) is not None:
+            self.tokens = int(tokens_match.group(1).replace(",", ""))
+            self._emit_pending()

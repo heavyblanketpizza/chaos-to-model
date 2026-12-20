@@ -37,7 +37,7 @@ LOGS = "logs"
 def _sidecar_dir() -> Path:
     configured = os.environ.get(_SIDECAR_DIR_ENV, "").strip()
     if configured:
-        return Path(configured).expanduser()
+        return Path(configured).expanduser().resolve()
     return Path(__file__).resolve().parents[3] / "sidecar"
 
 
@@ -57,7 +57,7 @@ def resolve_serve(command: Sequence[str], root: Path) -> tuple[str, ...] | None:
     if "/" not in program:
         found = shutil.which(program)
         return None if found is None else (found, *args)
-    direct = root / Path(program).expanduser()
+    direct = (root / Path(program).expanduser()).resolve()
     if direct.is_file():
         return (str(direct), *args)
     relative = _sidecar_relative(program)

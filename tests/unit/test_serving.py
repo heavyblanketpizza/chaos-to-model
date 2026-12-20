@@ -55,7 +55,23 @@ def test_resolve_serve_prefers_workspace_file_and_respects_sidecar_dir_env(
     local_serve = workspace / "sidecar" / "serve.sh"
     local_serve.parent.mkdir()
     local_serve.write_text("#!/bin/sh\n", encoding="utf-8")
-    assert resolve_serve(("sidecar/serve.sh", "teacher"), workspace) == (str(local_serve), "teacher")
+    assert resolve_serve(("sidecar/serve.sh", "teacher"), workspace) == (
+        str(local_serve.resolve()),
+        "teacher",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("C2M_SIDECAR_DIR", "custom-sidecar")
+    other_ws = tmp_path / "other"
+    other_ws.mkdir()
+    resolved_rel = resolve_serve(("sidecar/serve.sh", "teacher"), other_ws)
+    assert resolved_rel is not None
+    assert resolved_rel == (str(custom_serve.resolve()), "teacher")
+    assert Path(resolved_rel[0]).is_absolute()
+    resolved_rel_root = resolve_serve(("sidecar/serve.sh", "teacher"), Path("workspace"))
+    assert resolved_rel_root is not None
+    assert resolved_rel_root == (str(local_serve.resolve()), "teacher")
+    assert Path(resolved_rel_root[0]).is_absolute()
 
 
 @pytest.mark.parametrize(

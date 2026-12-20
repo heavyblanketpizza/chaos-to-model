@@ -277,9 +277,13 @@ _COUNTS = """
     count(*) filter (where j.correct.passed and not l.correct) as correct_false_pass,
     count(*) filter (where not j.correct.passed and l.correct) as correct_false_fail,
     count(*) filter (where not j.correct.passed and not l.correct) as correct_true_fail,
-    count(*) filter (where p.quotes > 1 and len(j.votes) > 1) as ordered,
-    count(*) filter (where p.quotes > 1 and j.votes[1].passed and not j.votes[2].passed) as first_only,
-    count(*) filter (where p.quotes > 1 and not j.votes[1].passed and j.votes[2].passed) as second_only
+    count(*) filter (where (p.quotes > 1 or p.images > 1) and len(j.votes) > 1) as ordered,
+    count(*) filter (
+        where (p.quotes > 1 or p.images > 1) and j.votes[1].passed and not j.votes[2].passed
+    ) as first_only,
+    count(*) filter (
+        where (p.quotes > 1 or p.images > 1) and not j.votes[1].passed and j.votes[2].passed
+    ) as second_only
 """
 
 
@@ -302,11 +306,19 @@ _JUDGING_VIEWS = (
     """
     create temp view pair_facts as
     select
-        id as pair_id,
-        any_value(language) as language,
-        any_value(generator_model) as generator_model,
-        any_value(len(evidence) + coalesce(len(partner_evidence), 0)) as quotes
-    from t_qa_pairs group by id
+        p.id as pair_id,
+        any_value(p.language) as language,
+        any_value(p.generator_model) as generator_model,
+        any_value(len(p.evidence) + coalesce(len(p.partner_evidence), 0)) as quotes,
+        any_value(
+            len(list_distinct(list_concat(coalesce(c1.asset_ids, []), coalesce(c2.asset_ids, []))))
+        ) as images
+    from t_qa_pairs p
+    left join (select id, any_value(asset_ids) as asset_ids from t_contexts group by id) c1
+        on c1.id = p.context_id
+    left join (select id, any_value(asset_ids) as asset_ids from t_contexts group by id) c2
+        on c2.id = p.partner_context_id
+    group by p.id
     """,
     _agreement("judge_agreement"),
     _agreement("judge_agreement_by_language", "p.language"),

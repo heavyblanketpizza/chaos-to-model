@@ -8,7 +8,20 @@ import pytest
 
 from chaos_to_model.core.metadata import MetadataField, is_placeholder_name, is_placeholder_title
 from chaos_to_model.core.rights import RightsStatus
-from chaos_to_model.store.rows import CatalogRow, DescriptionRow, HeadRow, MetadataDecisionRow, PageRange
+from chaos_to_model.store.rows import (
+    Annotations,
+    CatalogRow,
+    Check,
+    ContextRow,
+    DescriptionRow,
+    Facet,
+    HeadRow,
+    JudgmentRow,
+    MetadataDecisionRow,
+    PageRange,
+    QaPairRow,
+    make_object,
+)
 from chaos_to_model.store.tables import TableStore
 from chaos_to_model.store.views import connect
 from tests import factories
@@ -378,3 +391,93 @@ def test_a_destroyed_copy_stays_destroyed_whatever_a_later_assertion_says(store:
     store.insert_if_absent("rights", [first, destroyed, later])
     found = connect(store).execute("select status, destroyed_at from current_rights").fetchall()
     assert found == [("licensed", NOW)]
+
+
+def test_judge_agreement_counts_multi_image_pairs_in_order_bias(store: TableStore) -> None:
+    lineage = factories.lineage(1)
+    annotations = Annotations(language=P1, pii=P1, quality=P1)
+
+    def _ctx(context_no: int, asset_ids: tuple[str, ...]) -> ContextRow:
+        return make_object(
+            ContextRow,
+            producer=P1,
+            lineage=lineage,
+            doc_sha256=DOC,
+            profile="research",
+            policy="p" * 64,
+            composition="c" * 64,
+            annotations=annotations,
+            context_no=context_no,
+            text=f"Figure passage {context_no}.",
+            text_sha256=f"{context_no}" * 64,
+            chars=18,
+            language="en",
+            block_ids=("b" * 64,),
+            block_starts=(0,),
+            pages=(1,),
+            redactions=0,
+            asset_ids=asset_ids,
+        )
+
+    def _pair(sample: int, ctx_id: str, partner_ctx_id: str | None = None) -> QaPairRow:
+        return make_object(
+            QaPairRow,
+            producer=P1,
+            lineage=lineage,
+            recipe="interleaved_qa",
+            context_id=ctx_id,
+            partner_context_id=partner_ctx_id,
+            doc_sha256=DOC,
+            sample=sample,
+            facets=(Facet(name="question", value="fact"),),
+            question=f"Which figure {sample}?",
+            answer="Species A.",
+            short_answer="Species A",
+            evidence=(),
+            language="en",
+            generator_model="Qwen/Qwen4-35B-A3B-FP8",
+            revision="unpinned",
+            prompt_id="m" * 64,
+            seed=7,
+            generation_id="g" * 64,
+            finish_reason="stop",
+            checks=(Check(name="visual_evidence", passed=True, detail=None),),
+            accepted=True,
+        )
+
+    def _judgment(pair_id: str, votes: tuple[bool, bool, bool]) -> JudgmentRow:
+        return make_object(
+            JudgmentRow,
+            producer=P1,
+            lineage=lineage,
+            pair_id=pair_id,
+            doc_sha256=DOC,
+            judge="google/gemma-4-26B-A4B-it@unpinned",
+            judge_id="j" * 64,
+            verdict=Check(name="supported", passed=votes[0], detail=None),
+            generation_id="g" * 64,
+            votes=tuple(Check(name="supported", passed=v, detail=None) for v in votes),
+            correct=Check(name="correct", passed=True, detail=None),
+        )
+
+    two_img = _ctx(0, ("1" * 64, "2" * 64))
+    one_img = _ctx(1, ("3" * 64,))
+    partner_img = _ctx(2, ("4" * 64,))
+    pair_multi = _pair(0, two_img.id)
+    pair_partner = _pair(1, one_img.id, partner_img.id)
+    pair_single = _pair(2, one_img.id)
+
+    store.insert_if_absent("contexts", [two_img, one_img, partner_img])
+    store.insert_if_absent("qa_pairs", [pair_multi, pair_partner, pair_single])
+    store.insert_if_absent(
+        "judgments",
+        [
+            _judgment(pair_multi.id, (True, False, True)),
+            _judgment(pair_partner.id, (False, True, True)),
+            _judgment(pair_single.id, (True, False, True)),
+        ],
+    )
+    store.upsert_heads([head("judgment", p.id, P1) for p in (pair_multi, pair_partner, pair_single)])
+
+    row = connect(store).execute("select ordered, first_only, second_only from judge_agreement").fetchone()
+    assert row == (2, 1, 1)

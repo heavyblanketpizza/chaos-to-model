@@ -761,6 +761,7 @@ def test_tune_flattens_multi_image_pixel_values_lists_and_restores_collator(
         collate = sys.modules["mlx_vlm.lora"]._collate_arrays
         seen_inside.append(collate([["img_a", "img_b"]]))
         seen_inside.append(collate(["single", ["img_a", "img_b"]]))
+        seen_inside.append(collate([None, ["img_a", "img_b"]]))
         seen_inside.append(collate(["single"]))
 
     _install_fake_runtime(
@@ -781,7 +782,12 @@ def test_tune_flattens_multi_image_pixel_values_lists_and_restores_collator(
     ):
         pass
 
-    assert seen_inside == [["img_a", "img_b"], ["single", "img_a", "img_b"], "stacked"]
+    assert seen_inside == [
+        ["img_a", "img_b"],
+        ["single", "img_a", "img_b"],
+        ["img_a", "img_b"],
+        "stacked",
+    ]
     assert orig_calls == [["single"]]
     assert lora_mod._collate_arrays is _orig_collate
 
@@ -790,8 +796,8 @@ def test_tune_loads_mlx_vlm_trainer_top_level_layout_without_learning_rate_arg(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_mx = _FakeMx()
-    seeds: list[int] = []
-    peak_resets: list[bool] = []
+    events: list[str] = []
+    steps: list[int] = []
     seen_args: list[Any] = []
 
     class _NoLrTrainingArgs:
@@ -822,6 +828,10 @@ def test_tune_loads_mlx_vlm_trainer_top_level_layout_without_learning_rate_arg(
         def eval(self) -> None:
             pass
 
+    def _get_peft(model: Any, *_a: Any, **_kw: Any) -> Any:
+        events.append("get_peft_model")
+        return model
+
     def _fake_train(  # noqa: PLR0913
         *,
         model: Any,
@@ -830,28 +840,48 @@ def test_tune_loads_mlx_vlm_trainer_top_level_layout_without_learning_rate_arg(
         val_dataset: Any,
         args: _NoLrTrainingArgs,
         train_on_completions: bool,
-    ) -> tuple[float, int]:
+    ) -> None:
         del model, optimizer, train_dataset, val_dataset, train_on_completions
         seen_args.append(args)
-        return (0.5, 42)
+        sys.stdout.write(
+            "Training (iteration 10):\n"
+            "train_loss=0.84, learning_rate=1e-05, it_sec=0.5, tokens_sec=120\n"
+            "trained_tokens=1,234, peak_mem=11.2\n"
+            "Training (iteration 20):\n"
+            "train_loss=0.42, learning_rate=1e-05, it_sec=0.5, tokens_sec=125\n"
+            "trained_tokens=2,468, peak_mem=11.5\n"
+        )
+
+    def _seed(value: int) -> None:
+        events.append(f"seed:{value}")
+
+    def _adam(learning_rate: float) -> tuple[str, float]:
+        return ("adam", learning_rate)
+
+    def _linear_names(_model: object) -> list[str]:
+        return ["q_proj"]
 
     _install_fake_runtime(monkeypatch, model_factory=_FakeModel, fake_mx=fake_mx, reply_text="ok")
     mx_mod = sys.modules["mlx.core"]
-    mx_mod.random = SimpleNamespace(seed=seeds.append)  # type: ignore[attr-defined]
-    mx_mod.reset_peak_memory = lambda: peak_resets.append(True)  # type: ignore[attr-defined]
+    monkeypatch.setattr(mx_mod, "random", SimpleNamespace(seed=_seed), raising=False)
+    monkeypatch.setattr(mx_mod, "reset_peak_memory", lambda: events.append("reset_peak"), raising=False)
 
     optim_mod = ModuleType("mlx.optimizers")
-    optim_mod.Adam = lambda learning_rate: ("adam", learning_rate)  # type: ignore[attr-defined]
+    optim_mod.__dict__["Adam"] = _adam
     trainer_mod = ModuleType("mlx_vlm.trainer")
-    trainer_mod.train = _fake_train  # type: ignore[attr-defined]
-    trainer_mod.TrainingArgs = _strict_args  # type: ignore[attr-defined]
-    trainer_mod.VisionDataset = _FakeVisionDataset  # type: ignore[attr-defined]
-    trainer_mod.find_all_linear_names = lambda _model: ["q_proj"]  # type: ignore[attr-defined]
-    trainer_mod.get_peft_model = lambda model, *_a, **_kw: model  # type: ignore[attr-defined]
+    trainer_mod.__dict__.update(
+        {
+            "train": _fake_train,
+            "TrainingArgs": _strict_args,
+            "VisionDataset": _FakeVisionDataset,
+            "find_all_linear_names": _linear_names,
+            "get_peft_model": _get_peft,
+        }
+    )
     monkeypatch.setitem(sys.modules, "mlx.optimizers", optim_mod)
     monkeypatch.setitem(sys.modules, "mlx_vlm.trainer", trainer_mod)
-    monkeypatch.setitem(sys.modules, "mlx_vlm.lora", None)  # type: ignore[arg-type]
-    monkeypatch.setitem(sys.modules, "mlx_vlm.trainer.sft_trainer", None)  # type: ignore[arg-type]
+    monkeypatch.setitem(sys.modules, "mlx_vlm.lora", None)
+    monkeypatch.setitem(sys.modules, "mlx_vlm.trainer.sft_trainer", None)
 
     snap = VlmSnapshot(model="test/vlm", path=tmp_path, revision="rev")
     rows = [[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]]
@@ -859,11 +889,13 @@ def test_tune_loads_mlx_vlm_trainer_top_level_layout_without_learning_rate_arg(
         snap,
         rows,
         adapters=tmp_path / "adapters",
-        config=ProxyConfig(iters=3, seed=17),
+        config=ProxyConfig(iters=20, seed=17),
         log=tmp_path / "train.log",
+        on_step=steps.append,
     ) as (_, training):
-        assert training == VlmTraining(loss=0.5, tokens=42)
+        assert training.loss == pytest.approx(0.42)
+        assert training.tokens == 2468
 
     assert len(seen_args) == 1
-    assert seeds == [17]
-    assert peak_resets == [True]
+    assert steps == [10, 20]
+    assert events == ["seed:17", "reset_peak", "get_peft_model"]
