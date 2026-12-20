@@ -381,7 +381,7 @@ class Exporter:
             sets={kind.value: len(rows) for kind, rows in sorted(assembly.sets.rows.items())},
             missing_recipes=assembly.missing_recipes,
             unlisted_recipes=assembly.unlisted_recipes,
-            judge=summary.judge,
+            judge=assembly.judge,
             unjudged=assembly.tally.synthetic["pairs_unjudged"],
             tokens={} if summary.tokens is None else summary.tokens.splits,
             excluded=summary.excluded,
@@ -559,7 +559,7 @@ class Exporter:
                 metadata_issued=METADATA_ISSUED,
             ),
             metadata=_metadata_summary(connection, assembly),
-            judge=assembly.judge,
+            judge=assembly.judge if assembly.judge is not None and assembly.judge.judges else None,
             tokens=None
             if tokens is None
             else TokensSummary(dtype=ID_DTYPE, end_of_text=tokenizer.end_of_text, files=tokens),
@@ -860,10 +860,27 @@ class _Judging:
     @classmethod
     def read(cls, connection: duckdb.DuckDBPyConnection, policy: JudgeConfig) -> "_Judging":
         agreements = judge_agreements(connection)
-        if not agreements:
-            return cls(None, {}, {})
-        by_language = judge_agreements_by_language(connection)
         gate = policy.gate
+        if not agreements:
+            return cls(
+                JudgeSummary(
+                    judges=(),
+                    trusted=(),
+                    min_labels=gate.min_labels,
+                    min_kappa=gate.min_kappa,
+                    licenses={},
+                    min_ac1=gate.min_ac1,
+                    per_language_labels=gate.per_language_labels,
+                    min_specificity=gate.min_specificity,
+                    min_negatives=gate.min_negatives,
+                    languages=(),
+                    trusted_languages={},
+                    max_position_bias=gate.max_position_bias,
+                ),
+                {},
+                {},
+            )
+        by_language = judge_agreements_by_language(connection)
         trusted_languages = {
             agreement.judge_id: languages
             for agreement in agreements
@@ -1035,10 +1052,13 @@ def _pairs(  # noqa: PLR0913
         if pair.partner_context_id is not None and partner is None:
             continue
         if (judged := judging.judged(pair, assembly.tally)) is not None:
-            images, visuals = resolver.resolve(context, partner)
-            if _is_multimodal_pair(judged, recipe_kinds) and not images:
-                assembly.tally.synthetic["pairs_missing_images"] += 1
-                continue
+            if _is_multimodal_pair(judged, recipe_kinds):
+                images, visuals = resolver.resolve(context, partner)
+                if not images:
+                    assembly.tally.synthetic["pairs_missing_images"] += 1
+                    continue
+            else:
+                images, visuals = (), ()
             verifier_type = next(
                 (facet.value for facet in judged.facets if facet.name == "verifier_type"), None
             )
@@ -1337,11 +1357,23 @@ def _describe(staging: Path, summary: Summary, signed_by: str | None) -> bytes:
 
 
 def _nothing_selected(assembly: _Assembly) -> str:
-    reasons = {
+    raw = {
         **assembly.selection.excluded,
         **assembly.tally.excluded,
         **{f"dropped {reason}": count for reason, count in assembly.tally.dropped.items()},
     }
+    reasons = {reason: count for reason, count in raw.items() if count > 0}
     explained = ", ".join(f"{count} {reason}" for reason, count in sorted(reasons.items())) or "no documents"
-    hint = "; run `c2m run` to finish curating them" if "uncurated" in reasons else ""
+    hints: list[str] = []
+    if not reasons:
+        hints.append(
+            "check the input folder and supported formats, or run `c2m status` to see quarantined files"
+        )
+    if "uncurated" in reasons:
+        hints.append("run `c2m run` to finish curating them")
+    if "rights:unknown" in reasons:
+        hints.append("assert rights with `c2m rights set DOC --status ... --evidence ...`")
+    if "too_short" in reasons:
+        hints.append(f"lower `min_chars` under `[exports.{assembly.name}]` in c2m.toml")
+    hint = f"; {'; '.join(hints)}" if hints else ""
     return f"profile {assembly.name!r} selects no rows: {explained}{hint}"

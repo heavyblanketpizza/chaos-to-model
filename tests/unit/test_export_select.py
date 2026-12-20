@@ -244,3 +244,14 @@ def test_an_uncaptured_edition_comes_after_a_captured_one_and_length_breaks_the_
     assert kept_edition(edition("b", "pdf", captured=3), edition("a", "pdf", captured=3)) == "a", (
         "then digest"
     )
+
+
+def test_best_editions_omits_duplicate_key_when_no_work_has_duplicates() -> None:
+    first = factories.chosen_document(doc_sha256="a" * 64, work_id="w1")
+    second = factories.chosen_document(doc_sha256="b" * 64, work_id="w2")
+    selection = best_editions(
+        Admission(documents={first.doc_sha256: first, second.doc_sha256: second}, excluded=Counter())
+    )
+    assert len(selection.chosen) == 2
+    assert "duplicate" not in selection.excluded
+    assert selection.excluded == {}

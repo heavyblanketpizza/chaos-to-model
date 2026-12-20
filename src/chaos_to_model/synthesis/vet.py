@@ -12,6 +12,7 @@ from chaos_to_model.adapters.generator import ChatRequest, ImageAttachment
 from chaos_to_model.config import CompletionIdentity, GeneratorConfig, GeneratorRole, VetCheck, VetConfig
 from chaos_to_model.core.digest import Digest, digest_of
 from chaos_to_model.core.model import Frozen
+from chaos_to_model.core.synthesis import RecipeKind
 from chaos_to_model.export import verifier
 from chaos_to_model.export.scoring import contains
 from chaos_to_model.export.sets import (
@@ -72,6 +73,16 @@ _TEXT_CAPABLE_CHECKS: frozenset[VetCheck] = frozenset({"answerable_without", "ne
 _VISION_CAPABLE_CHECKS: frozenset[VetCheck] = frozenset(
     {"visual_necessary", "prose_necessary", "difficulty_band"}
 )
+_MULTIMODAL_QA_RECIPES: frozenset[str] = frozenset(
+    {
+        RecipeKind.INTERLEAVED_QA.value,
+        RecipeKind.CROSS_MODAL_BRIDGE.value,
+        RecipeKind.VISUAL_SOLVE.value,
+        RecipeKind.VISUAL_GROUND.value,
+        RecipeKind.CONTRASTIVE_ABSTAIN.value,
+    }
+)
+_PROSE_AND_VISUAL_RECIPES: frozenset[str] = frozenset({RecipeKind.CROSS_MODAL_BRIDGE.value})
 
 _PENDING = """
 select
@@ -82,7 +93,8 @@ select
     coalesce(len(c.asset_ids), 0) > 0,
     coalesce(len(pc.asset_ids), 0) > 0,
     coalesce(len(p.evidence), 0) > 0,
-    p.facets
+    p.facets,
+    p.recipe
 from current_qa_pairs p
 left join document_metadata m using (doc_sha256)
 left join current_contexts c on c.id = p.context_id and c.doc_sha256 = p.doc_sha256
@@ -300,11 +312,18 @@ class VetStage:
             has_partner_assets,
             has_evidence,
             facets,
+            recipe,
         ) in ctx.sql().execute(_PENDING).fetchall():
             verifier_type = next(
                 (str(facet["value"]) for facet in (facets or ()) if facet["name"] == "verifier_type"),
                 None,
             )
+            multimodal_facet = next(
+                (str(facet["value"]) for facet in (facets or ()) if facet["name"] == "multimodal"),
+                None,
+            )
+            recipe_name = str(recipe)
+            is_multimodal = _multimodal_kind(recipe_name, multimodal_facet) is not None
             for check in self.vet.checks:
                 if _skip_check(
                     check,
@@ -313,9 +332,13 @@ class VetStage:
                     has_assets=bool(has_assets),
                     verifier_type=verifier_type,
                     has_evidence=bool(has_evidence),
+                    recipe=recipe_name,
+                    multimodal_kind=multimodal_facet,
                 ):
                     continue
-                has_images = bool(has_assets) or (check == "difficulty_band" and bool(has_partner_assets))
+                has_images = is_multimodal and (
+                    bool(has_assets) or (check == "difficulty_band" and bool(has_partner_assets))
+                )
                 model = self.model_for_check(check, has_images=has_images)
                 inputs = {
                     "check": check,
@@ -342,7 +365,9 @@ class VetStage:
                 if pair.partner_doc_sha256 is not None and pair.partner_context_id is not None
                 else None
             )
-            expects_images = bool(context.asset_ids) or (partner is not None and bool(partner.asset_ids))
+            expects_images = _pair_is_multimodal(pair) and (
+                bool(context.asset_ids) or (partner is not None and bool(partner.asset_ids))
+            )
             prompt_id = _prompt_id(check, verifier_type, multimodal=expects_images)
             model = self.model_for_check(check, has_images=expects_images)
             lineage = pair.lineage.extend(step(ctx, self, tool="chaos-to-model", model=model.label))
@@ -356,6 +381,7 @@ class VetStage:
                 verifier_type=verifier_type,
                 prompt_id=prompt_id,
                 max_images=model.max_images,
+                expects_images=expects_images,
             )
         else:
             is_vision = check in _VISION_ONLY_CHECKS
@@ -412,10 +438,10 @@ class VetStage:
         verifier_type: str | None,
         prompt_id: str,
         max_images: int | None,
+        expects_images: bool,
     ) -> tuple[Check, str | None]:
         assert pair.short_answer is not None  # noqa: S101
-        images = _pair_context_images(ctx, context, partner, max_images=max_images)
-        expects_images = bool(context.asset_ids) or (partner is not None and bool(partner.asset_ids))
+        images = _pair_context_images(ctx, context, partner, max_images=max_images) if expects_images else ()
         if expects_images and not images:
             return (
                 Check(name="difficulty_band", passed=False, detail="context images unavailable in CAS"),
@@ -461,6 +487,17 @@ def _prompt_id(check: VetCheck, verifier_type: str | None = None, *, multimodal:
     return digest_of(payload)
 
 
+def _multimodal_kind(recipe: str | None, multimodal_facet: str | None) -> str | None:
+    if multimodal_facet is not None:
+        return multimodal_facet
+    return recipe if recipe in _MULTIMODAL_QA_RECIPES else None
+
+
+def _pair_is_multimodal(pair: QaPairRow) -> bool:
+    facet = next((f.value for f in pair.facets if f.name == "multimodal"), None)
+    return _multimodal_kind(pair.recipe, facet) is not None
+
+
 def _skip_check(  # noqa: PLR0913
     check: VetCheck,
     *,
@@ -469,13 +506,18 @@ def _skip_check(  # noqa: PLR0913
     has_assets: bool,
     verifier_type: str | None = None,
     has_evidence: bool = True,
+    recipe: str | None = None,
+    multimodal_kind: str | None = None,
 ) -> bool:
     if check == "answerable_without":
         return title is None or verifier_type == "bbox_iou"
     if check == "necessary":
         return bridge or not has_evidence
-    if check in {"visual_necessary", "prose_necessary"}:
-        return not has_assets
+    kind = _multimodal_kind(recipe, multimodal_kind)
+    if check == "visual_necessary":
+        return not has_assets or kind is None
+    if check == "prose_necessary":
+        return not has_assets or kind not in _PROSE_AND_VISUAL_RECIPES
     return False
 
 

@@ -3,7 +3,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from chaos_to_model.config import ExportProfile
 from chaos_to_model.core.digest import digest_of
@@ -798,9 +798,85 @@ class _Builder:
                     self.sets.rows[kind] = [row for row in rows if row.row["id"] not in vis_removed]
                 report = report.model_copy(update={"visual": vis_report})
             self.sets.decontamination = report
+        rl_ids: dict[str, str] = {}
+        for kind, rows in list(self.sets.rows.items()):
+            self.sets.rows[kind] = self._normalize_set(
+                rows,
+                set_name=kind.value,
+                id_map=rl_ids if kind is SetKind.RL else None,
+            )
+        if self.sets.alt:
+            self.sets.alt = self._normalize_set(self.sets.alt, set_name=SetKind.RL.value, id_map=rl_ids)
+        if self.sets.variants:
+            self.sets.variants = self._normalize_variants(self.sets.variants, rl_ids)
         for rows in (*self.sets.rows.values(), self.sets.variants, self.sets.alt):
             rows.sort(key=lambda row: row.row["id"])
         return self.sets
+
+    def _normalize_set(
+        self,
+        rows: list[SetRow],
+        *,
+        set_name: str,
+        id_map: dict[str, str] | None = None,
+    ) -> list[SetRow]:
+        if not any(_row_has_images(row.row) for row in rows):
+            return rows
+        include_images_rejected = any(bool(row.row.get("images_rejected")) for row in rows)
+        normalized: list[SetRow] = []
+        for row in rows:
+            old_id = str(row.row["id"])
+            content = {k: v for k, v in row.row.items() if k != "id"}
+            updated = _normalize_row(
+                content,
+                trainer=self.profile.trainer,
+                include_images=True,
+                include_images_rejected=include_images_rejected,
+            )
+            new_id = digest_of({"set": set_name, "row": updated})
+            if id_map is not None:
+                id_map[old_id] = new_id
+            normalized.append(
+                SetRow(
+                    split=row.split,
+                    row={"id": new_id, **updated},
+                    meta=row.meta.model_copy(update={"id": new_id}),
+                )
+            )
+        return normalized
+
+    def _normalize_variants(self, rows: list[SetRow], id_map: Mapping[str, str]) -> list[SetRow]:
+        has_images = any(_row_has_images(row.row) for row in rows)
+        if not has_images and not id_map:
+            return rows
+        normalized: list[SetRow] = []
+        for row in rows:
+            content = {k: v for k, v in row.row.items() if k != "id"}
+            changed = False
+            of = str(content["of"])
+            if of in id_map and id_map[of] != of:
+                content["of"] = id_map[of]
+                changed = True
+            if has_images:
+                content = _normalize_row(
+                    content,
+                    trainer=self.profile.trainer,
+                    include_images=True,
+                    include_images_rejected=False,
+                )
+                changed = True
+            if not changed:
+                normalized.append(row)
+                continue
+            new_id = digest_of({"set": SetKind.RL.value, "variant": content})
+            normalized.append(
+                SetRow(
+                    split=row.split,
+                    row={"id": new_id, **content},
+                    meta=row.meta.model_copy(update={"id": new_id}),
+                )
+            )
+        return normalized
 
     def _semantic(self, report: Decontamination, targets: Targets, screening: Screening) -> Decontamination:
         update: dict[str, object] = {"benchmarks": screening.benchmarks}
@@ -909,6 +985,78 @@ class _Builder:
         return row_id
 
 
+_MESSAGE_FIELDS = (
+    "prompt",
+    "messages",
+    "completion",
+    "chosen",
+    "rejected",
+    "preferred_output",
+    "non_preferred_output",
+)
+
+
+def _text_block(text: str) -> dict[str, str]:
+    return {"type": "text", "text": text}
+
+
+def _messages_have_images(messages: object) -> bool:
+    if not isinstance(messages, list):
+        return False
+    return any(
+        part.get("type") in ("image", "image_url")
+        for message in cast("list[Message]", messages)
+        if isinstance(content := message.get("content"), list)
+        for part in cast("list[dict[str, Any]]", content)
+    )
+
+
+def _row_has_images(row: Mapping[str, Any]) -> bool:
+    if row.get("images") or row.get("images_rejected"):
+        return True
+    if _messages_have_images(row.get("prompt")) or _messages_have_images(row.get("messages")):
+        return True
+    nested = row.get("input")
+    return isinstance(nested, Mapping) and _messages_have_images(
+        cast("Mapping[str, object]", nested).get("messages")
+    )
+
+
+def _typed_messages(messages: list[Message]) -> list[Message]:
+    return [
+        {**message, "content": [_text_block(message["content"])]}
+        if isinstance(message.get("content"), str)
+        else dict(message)
+        for message in messages
+    ]
+
+
+def _normalize_row(
+    content: dict[str, Any],
+    *,
+    trainer: str,
+    include_images: bool,
+    include_images_rejected: bool,
+) -> dict[str, Any]:
+    updated = dict(content)
+    for field_name in _MESSAGE_FIELDS:
+        value = updated.get(field_name)
+        if isinstance(value, list):
+            updated[field_name] = _typed_messages(cast("list[Message]", value))
+    nested = updated.get("input")
+    if isinstance(nested, dict):
+        nested_map = cast("dict[str, Any]", nested)
+        updated["input"] = {
+            **nested_map,
+            "messages": _typed_messages(cast("list[Message]", nested_map["messages"])),
+        }
+    if include_images and trainer != "openai" and "images" not in updated:
+        updated["images"] = []
+    if include_images_rejected and trainer != "openai" and "images_rejected" not in updated:
+        updated["images_rejected"] = []
+    return updated
+
+
 def _message(role: str, content: Any) -> Message:  # noqa: ANN401
     return {"role": role, "content": content}
 
@@ -923,8 +1071,8 @@ def _prompt(
         if openai
         else [{"type": "image"} for _ in images]
     )
-    parts.append({"type": "text", "text": user})
-    return [_message("system", system), _message("user", parts)]
+    parts.append(_text_block(user))
+    return [_message("system", [_text_block(system)]), _message("user", parts)]
 
 
 def _meta(
