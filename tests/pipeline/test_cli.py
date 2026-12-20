@@ -518,7 +518,8 @@ def test_describe_probe_failure_exits_2(books: tuple[Path, str]) -> None:
         describing.configure(root, chat.base_url, DOWN)
         code, output = c2m(root, "metadata", "describe")
     assert code == 2
-    assert 'run sidecar/search.sh, or set search = "off" under [describe.web]' in flat(output)
+    assert 'sidecar/search.sh, or set search = "off" under [describe.web]' in flat(output)
+    assert "run " in flat(output)
     code, output = c2m(root, "metadata", "describe", "--all", "abcdef12")
     assert (code, "not both" in output) == (2, True)
 

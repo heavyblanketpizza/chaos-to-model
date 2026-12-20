@@ -137,7 +137,8 @@ def test_vet_without_a_generator_is_a_usage_error(library: Path) -> None:
     assert shown.exit_code == 2
     output = " ".join(shown.output.split())
     assert "the generator is not ready" in output
-    assert "uncomment serve in c2m.toml" in output
+    expected_cfg = "c2m.toml" if sys.platform == "darwin" else "c2m.linux.toml"
+    assert f"uncomment serve in {expected_cfg}" in output
     assert "fix [generator] in c2m.toml" in output
     assert ("mlx_lm.server" if sys.platform == "darwin" else "scripts.serve_model") in output
     assert Workspace.open(library).vet_report().checks == {}

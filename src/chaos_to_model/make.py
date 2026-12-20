@@ -8,7 +8,7 @@ from pathlib import Path
 from chaos_to_model.adapters.serving import kept, stop_leftovers
 from chaos_to_model.config import ExportProfile, WorkspaceConfig, load_config
 from chaos_to_model.core.errors import ConfigError, IntegrityError, WorkspaceError
-from chaos_to_model.export.bundle import ExportResult, Verification
+from chaos_to_model.export.bundle import ExportResult, Verification, no_documents_message
 from chaos_to_model.pipeline.runner import ProgressCallback, RunReport
 from chaos_to_model.workspace import CONFIG_FILE, SigningKey, Status, Workspace, ensure_signing_key
 
@@ -264,7 +264,7 @@ def _exported(
     on_progress: ProgressCallback | None = None,
 ) -> tuple[SigningKey | None, ExportResult | None, Verification | None, str | None]:
     if workspace.status().accepted == 0:
-        return None, None, None, f"export: profile {profile!r} selects no rows: no documents"
+        return None, None, None, f"export: {no_documents_message(profile)}"
     if on_progress is not None:
         on_progress("export", 0, 1)
     key = ensure_signing_key(workspace.config.signing) if chosen.sign else None

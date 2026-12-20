@@ -124,7 +124,7 @@ def test_an_export_applies_a_judge_only_in_the_languages_it_agrees_with_your_lab
     with stub_chat(respond, MODELS) as stub:
         workspace = configured(library, stub)
         before = workspace.export("research")
-        assert before.judge is None
+        assert ((before.judge.judges, before.judge.trusted) if before.judge is not None else None) == ((), ())
         workspace.judge()
         found, right = verdicts(workspace), correct(workspace)
         english = [pair for pair in workspace.calibration_queue() if pair.language == "en"]

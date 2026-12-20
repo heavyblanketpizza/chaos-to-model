@@ -683,8 +683,16 @@ def test_judge_pair_images_handles_missing_context_and_vet_routes_vision_checks_
         checks=(),
         accepted=True,
     )
+    bridge_pair = mm_pair.model_copy(
+        update={
+            "id": digest_of({"bridge_pair": doc}),
+            "recipe": "cross_modal_bridge",
+            "facets": (Facet(name="multimodal", value="cross_modal_bridge"),),
+            "question": "How does Figure 1 relate to the prose trend?",
+        }
+    )
     tables = TableStore(root)
-    tables.insert_if_absent("qa_pairs", [mm_pair])
+    tables.insert_if_absent("qa_pairs", [mm_pair, bridge_pair])
     tables.upsert_heads(
         [
             HeadRow(
@@ -693,7 +701,14 @@ def test_judge_pair_images_handles_missing_context_and_vet_routes_vision_checks_
                 producer=mm_pair.producer,
                 run_id="r",
                 updated_at=utcnow(),
-            )
+            ),
+            HeadRow(
+                entity="synthesis",
+                key=f"cross_modal_bridge:{ids['both']}",
+                producer=bridge_pair.producer,
+                run_id="r",
+                updated_at=utcnow(),
+            ),
         ]
     )
 
@@ -706,9 +721,11 @@ def test_judge_pair_images_handles_missing_context_and_vet_routes_vision_checks_
             roles={"bulk": bulk_cfg, "deep": deep_cfg},
         )
         units = list(vet.pending(ctx))
-        checks_queued = {str(unit.inputs["check"]) for unit in units}
-        assert "necessary" not in checks_queued, "empty evidence skips necessary"
-        assert {"answerable_without", "visual_necessary", "prose_necessary"} <= checks_queued
+        by_pair: dict[str, set[str]] = {}
+        for unit in units:
+            by_pair.setdefault(str(unit.inputs["pair_id"]), set()).add(str(unit.inputs["check"]))
+        assert by_pair[mm_pair.id] == {"answerable_without", "visual_necessary"}
+        assert by_pair[bridge_pair.id] == {"answerable_without", "visual_necessary", "prose_necessary"}
         for unit in units:
             out = vet.run(unit, digest_of(unit.inputs), ctx)
             row = out.rows["vettings"][0]
@@ -719,8 +736,8 @@ def test_judge_pair_images_handles_missing_context_and_vet_routes_vision_checks_
             )
             assert getattr(row, "model", None) == expected
         vet.close()
-        assert stub.calls["stub/bulk"] == 1
-        assert stub.calls["stub/deep"] == 2
+        assert stub.calls["stub/bulk"] == 2
+        assert stub.calls["stub/deep"] == 3
 
 
 def test_visual_bbox_normalizes_permille_boxes_and_rejects_invalid_edges() -> None:

@@ -327,7 +327,10 @@ def test_a_new_workspace_is_made_and_public_says_what_it_lacks(
         "questions": "profile public names no second question writer",
         "judge": "profile public exports no question-answer pairs",
     }
-    assert report.stopped == "export: profile 'public' selects no rows: no documents"
+    assert report.stopped == (
+        "export: profile 'public' selects no rows: no documents; "
+        "check the input folder and supported formats, or run `c2m status` to see quarantined files"
+    )
     assert not make(tmp_path / "library", profile="public").created
 
 
@@ -510,7 +513,10 @@ def test_make_empty_folder_creates_no_signing_key_in_home(
     report = make(ws, [empty_docs], profile="quick", here=False)
     assert report.exit_code == 1
     assert report.key is None
-    assert report.stopped == "export: profile 'quick' selects no rows: no documents"
+    assert report.stopped == (
+        "export: profile 'quick' selects no rows: no documents; "
+        "check the input folder and supported formats, or run `c2m status` to see quarantined files"
+    )
     assert not (home / ".config" / "chaos-to-model").exists()
 
 

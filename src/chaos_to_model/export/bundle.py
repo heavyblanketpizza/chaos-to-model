@@ -1356,6 +1356,15 @@ def _describe(staging: Path, summary: Summary, signed_by: str | None) -> bytes:
     return manifest_bytes
 
 
+_NO_DOCUMENTS_HINT = (
+    "check the input folder and supported formats, or run `c2m status` to see quarantined files"
+)
+
+
+def no_documents_message(profile: str) -> str:
+    return f"profile {profile!r} selects no rows: no documents; {_NO_DOCUMENTS_HINT}"
+
+
 def _nothing_selected(assembly: _Assembly) -> str:
     raw = {
         **assembly.selection.excluded,
@@ -1363,12 +1372,10 @@ def _nothing_selected(assembly: _Assembly) -> str:
         **{f"dropped {reason}": count for reason, count in assembly.tally.dropped.items()},
     }
     reasons = {reason: count for reason, count in raw.items() if count > 0}
-    explained = ", ".join(f"{count} {reason}" for reason, count in sorted(reasons.items())) or "no documents"
-    hints: list[str] = []
     if not reasons:
-        hints.append(
-            "check the input folder and supported formats, or run `c2m status` to see quarantined files"
-        )
+        return no_documents_message(assembly.name)
+    explained = ", ".join(f"{count} {reason}" for reason, count in sorted(reasons.items()))
+    hints: list[str] = []
     if "uncurated" in reasons:
         hints.append("run `c2m run` to finish curating them")
     if "rights:unknown" in reasons:
