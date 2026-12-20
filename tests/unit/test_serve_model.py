@@ -309,7 +309,8 @@ def test_sidecar_serve_defaults_match_macos_and_linux_configs(tmp_path: Path) ->
     mlx_judge = run_serve("mlx", "judge")
     assert f"--port 8080 --model {mac.judge.model}" in mlx_judge
     mlx_judge_text = run_serve("mlx", "judge", {"C2M_JUDGE_TEXT_ONLY": "1"})
-    assert f"python -m mlx_lm.server --host 127.0.0.1 --port 8080 --model {mac.judge.model}" in mlx_judge_text
+    assert f"mlx_lm.server --host 127.0.0.1 --port 8080 --model {mac.judge.model}" in mlx_judge_text
+    assert "python -m mlx_lm.server" not in mlx_judge_text
     mlx_describer = run_serve("mlx", "describer")
     assert f"--port 8003 --model {mac.figures.describer.model}" in mlx_describer
     mlx_glm = run_serve("mlx", "glm-ocr")
@@ -337,6 +338,146 @@ def test_sidecar_serve_defaults_match_macos_and_linux_configs(tmp_path: Path) ->
     )
     assert bad.returncode == 2
     assert "judge" in bad.stderr
+
+
+def test_sidecar_serve_validates_role_before_uv_sync(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    invocations = tmp_path / "uv.log"
+    uv_stub = bin_dir / "uv"
+    uv_stub.write_text(
+        f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{invocations}"\n',
+        encoding="utf-8",
+    )
+    uv_stub.chmod(0o755)
+    clean_env = {key: value for key, value in os.environ.items() if not key.startswith("C2M_")}
+    clean_env["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
+    clean_env["C2M_SIDECAR_BACKEND"] = "mlx"
+
+    bad = subprocess.run(
+        ["bash", str(SIDECAR_SERVE), "bogus"],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode == 2
+    assert not invocations.exists(), "uv sync must not run when the role argument is invalid"
+
+
+def test_sidecar_serve_no_arg_syncs_once_skips_describer_and_preserves_caller_shell(
+    tmp_path: Path,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    invocations = tmp_path / "uv.log"
+    uv_stub = bin_dir / "uv"
+    uv_stub.write_text(
+        f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{invocations}"\n',
+        encoding="utf-8",
+    )
+    uv_stub.chmod(0o755)
+    clean_env = {key: value for key, value in os.environ.items() if not key.startswith("C2M_")}
+    clean_env["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
+    clean_env["C2M_SIDECAR_BACKEND"] = "mlx"
+
+    done = subprocess.run(
+        ["bash", "-c", f'"{SIDECAR_SERVE}" && echo CALLER_SURVIVED'],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "CALLER_SURVIVED" in done.stdout
+    lines = invocations.read_text(encoding="utf-8").splitlines()
+    assert lines.count("sync --frozen --quiet") == 1, f"expected 1 root uv sync, saw: {lines}"
+    assert any("--vlm-pid" in line and "paddle/page_reader.py" in line for line in lines)
+    assert not any("--port 8003" in line for line in lines), "describer must be opt-in by default"
+
+    invocations.unlink()
+    with_describer = subprocess.run(
+        ["bash", "-c", f'"{SIDECAR_SERVE}" && echo CALLER_SURVIVED'],
+        env={**clean_env, "C2M_SERVE_DESCRIBER": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert with_describer.returncode == 0, with_describer.stderr
+    assert "CALLER_SURVIVED" in with_describer.stdout
+    lines_with_desc = invocations.read_text(encoding="utf-8").splitlines()
+    assert lines_with_desc.count("sync --frozen --quiet") == 1
+    assert any("--port 8003" in line for line in lines_with_desc)
+
+
+def test_sidecar_serve_paddle_pair_supervises_both_processes(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    vlm_pid_file = tmp_path / "vlm.pid"
+    reader_pid_file = tmp_path / "reader.pid"
+    uv_stub = bin_dir / "uv"
+    uv_stub.write_text(
+        f"""#!/usr/bin/env bash
+case "$*" in
+  sync*) exit 0 ;;
+  *mlx_vlm.server*)
+    echo $$ > "{vlm_pid_file}"
+    if [[ "${{FAKE_VLM_FAIL:-0}}" == "1" ]]; then
+      echo "vlm boom" >&2
+      exit 7
+    fi
+    exec sleep 60 ;;
+  *paddle/page_reader.py*)
+    echo $$ > "{reader_pid_file}"
+    if [[ "${{FAKE_READER_FAIL:-0}}" == "1" ]]; then
+      sleep 0.2
+      echo "reader boom" >&2
+      exit 9
+    fi
+    exec sleep 60 ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    uv_stub.chmod(0o755)
+    clean_env = {key: value for key, value in os.environ.items() if not key.startswith("C2M_")}
+    clean_env["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
+    clean_env["C2M_SIDECAR_BACKEND"] = "mlx"
+
+    # Case 1: page_reader crashes -> serve_paddle must be terminated, not orphaned
+    began = time.monotonic()
+    res1 = subprocess.run(
+        ["bash", str(SIDECAR_SERVE), "paddleocr-vl"],
+        env={**clean_env, "FAKE_READER_FAIL": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert res1.returncode == 9
+    assert time.monotonic() - began < 5.0
+    vlm_pid = int(vlm_pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(vlm_pid, 0)
+
+    # Case 2: serve_paddle crashes -> page_reader must be terminated, not hang 900s
+    vlm_pid_file.unlink()
+    reader_pid_file.unlink(missing_ok=True)
+    began = time.monotonic()
+    res2 = subprocess.run(
+        ["bash", str(SIDECAR_SERVE), "paddleocr-vl"],
+        env={**clean_env, "FAKE_VLM_FAIL": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert res2.returncode == 7
+    assert time.monotonic() - began < 5.0
+    if reader_pid_file.exists():
+        reader_pid = int(reader_pid_file.read_text(encoding="utf-8").strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(reader_pid, 0)
 
 
 def _patch_serve_env(

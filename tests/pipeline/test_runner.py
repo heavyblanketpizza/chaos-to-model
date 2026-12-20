@@ -212,14 +212,16 @@ def test_internal_error_recorded_with_traceback_digest(root: Path, caplog: pytes
     assert "unexpected bug" in caplog.text
 
 
-def test_circuit_breaker_trips_after_five_and_the_runner_continues(root: Path, log: Path) -> None:
+def test_circuit_breaker_trips_after_five_and_halts_downstream_stages(root: Path, log: Path) -> None:
+    ready_seen: list[str] = []
     report = runner(
         root, FlakyStage(20, log, set(range(20)), "transient"), SecondStage(1, root / "log2")
-    ).run()
-    flaky, second = report.stages
+    ).run(ready=lambda stage: ready_seen.append(stage.name))
+    assert [stage.name for stage in report.stages] == ["flaky"]
+    [flaky] = report.stages
     assert (flaky.tripped, flaky.executed, len(executed(log))) == (True, 5, 5)
-    assert not second.tripped
-    assert executed(root / "log2") == ["unit-0"]
+    assert ready_seen == ["flaky"]
+    assert not (root / "log2").exists(), "downstream stages must execute 0 units after a breaker trip"
     assert report.exit_code == 1
 
 

@@ -93,3 +93,62 @@ def test_served_launches_sidecar_command_from_separate_workspace(
         ok, detail = probe_model(config.base_url, model)
         assert ok, detail
     assert gone(port)
+
+
+@pytest.mark.parametrize(
+    ("role", "env_var"),
+    [
+        ("teacher", "C2M_TEACHER_MODEL"),
+        ("judge", "C2M_JUDGE_MODEL"),
+        ("describer", "C2M_DESCRIBER_MODEL"),
+        ("glm-ocr", "C2M_GLM_MODEL"),
+        ("paddleocr-vl", "C2M_PADDLE_MODEL"),
+        ("paddleocr-vl-page", "C2M_PADDLE_MODEL"),
+    ],
+)
+def test_served_propagates_server_model_env_var_to_sidecar_serve_sh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str, env_var: str
+) -> None:
+    port = free_port()
+    custom_model = f"custom/{role}-4b"
+    sidecar_dir = tmp_path / "sidecar"
+    sidecar_dir.mkdir()
+    serve_script = sidecar_dir / "serve.sh"
+    serve_script.write_text(
+        f"#!/bin/sh\n"
+        f'exec {shlex.quote(sys.executable)} {shlex.quote(FAKE)} {port} "${{{env_var}:-MISSING}}"\n',
+        encoding="utf-8",
+    )
+    serve_script.chmod(0o755)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    monkeypatch.setenv("C2M_SIDECAR_DIR", str(sidecar_dir))
+    monkeypatch.setenv(env_var, "stale/from-parent-env")
+
+    config = ReaderConfig(
+        base_url=f"http://127.0.0.1:{port}/v1",
+        model=custom_model,
+        prompt="OCR:",
+        license="MIT",
+        serve=("sidecar/serve.sh", role),
+        serve_timeout_s=30.0,
+    )
+    with served({role: config}, workspace):
+        ok, detail = probe_model(config.base_url, custom_model)
+        assert ok, detail
+    assert gone(port)
+
+
+def test_probe_model_mismatch_lists_currently_served_models() -> None:
+    from chaos_to_model.adapters import chat_http  # noqa: PLC0415
+    from tests.stub_chat import stub_chat  # noqa: PLC0415
+
+    with stub_chat(lambda _: {"content": ""}, models=["stub/model-a", "stub/model-b"]) as stub:
+        ok, detail, _ = chat_http.probe_model(stub.base_url, "stub/missing")
+        assert not ok
+        assert f"{stub.base_url} does not list stub/missing" in detail
+        assert "(currently serving: stub/model-a, stub/model-b)" in detail
+    with stub_chat(lambda _: {"content": ""}, models=[]) as empty_stub:
+        ok, detail, _ = chat_http.probe_model(empty_stub.base_url, "stub/missing")
+        assert not ok
+        assert detail == f"{empty_stub.base_url} does not list stub/missing"

@@ -2,6 +2,14 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+role="${1:-}"
+case "$role" in
+  ""|paddleocr-vl|paddleocr-vl-page|glm-ocr|describer|teacher|judge) ;;
+  *)
+    echo "unknown model '$role': expected paddleocr-vl, paddleocr-vl-page, glm-ocr, describer, teacher, or judge" >&2
+    exit 2 ;;
+esac
+
 host="${C2M_SIDECAR_HOST:-127.0.0.1}"
 case "$(uname -s)" in
   Darwin) backend="${C2M_SIDECAR_BACKEND:-mlx}" ;;
@@ -16,20 +24,57 @@ case "$backend" in
     teacher="${C2M_TEACHER_MODEL:-mlx-community/gemma-4-26B-A4B-it-qat-4bit}"
     judge="${C2M_JUDGE_MODEL:-mlx-community/Qwen4-35B-A3B-4bit}"
     paddle_concurrency="${C2M_PADDLE_CONCURRENCY:-1}"
-    reader_backend=mlx-vlm-server
-    uv sync --frozen --quiet ;;
+    reader_backend=mlx-vlm-server ;;
   vllm)
     glm="${C2M_GLM_MODEL:-zai-org/GLM-OCR}"
     describer="${C2M_DESCRIBER_MODEL:-Qwen/Qwen4-35B-A3B-FP8}"
     teacher="${C2M_TEACHER_MODEL:-Qwen/Qwen4-35B-A3B-FP8}"
     judge="${C2M_JUDGE_MODEL:-google/gemma-4-26B-A4B-it}"
     paddle_concurrency="${C2M_PADDLE_CONCURRENCY:-4}"
-    reader_backend=vllm-server
-    uv sync --frozen --quiet --project vllm ;;
+    reader_backend=vllm-server ;;
   *)
     echo "unknown backend '$backend': C2M_SIDECAR_BACKEND must be mlx or vllm" >&2
     exit 2 ;;
 esac
+
+if [[ "${C2M_SIDECAR_SYNCED:-0}" != "1" ]]; then
+  case "$backend" in
+    mlx) uv sync --frozen --quiet ;;
+    vllm) uv sync --frozen --quiet --project vllm ;;
+  esac
+  export C2M_SIDECAR_SYNCED=1
+fi
+
+stop_pids() {
+  (( $# > 0 )) || return 0
+  local pids=("$@")
+  local pid
+  for pid in "${pids[@]}"; do
+    [[ -n "$pid" ]] || continue
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  local tries=0
+  while (( tries < 50 )); do
+    local alive=0
+    for pid in "${pids[@]}"; do
+      [[ -n "$pid" ]] || continue
+      if kill -0 "$pid" 2>/dev/null; then
+        alive=1
+        break
+      fi
+    done
+    (( alive == 0 )) && break
+    sleep 0.1
+    tries=$((tries + 1))
+  done
+  for pid in "${pids[@]}"; do
+    [[ -n "$pid" ]] || continue
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+    wait "$pid" 2>/dev/null || true
+  done
+}
 
 serve_vllm() {
   local port="$1" model="$2" share="$3" max_len="$4"
@@ -70,7 +115,7 @@ serve_chat() {
   local model="$1" text_only="$2" share="$3"
   if [[ $backend == mlx ]]; then
     if [[ "$text_only" == "1" ]]; then
-      exec uv run --frozen --project "$(cd .. && pwd)" python -m mlx_lm.server --host "$host" --port 8080 \
+      exec uv run --frozen --project "$(cd .. && pwd)" mlx_lm.server --host "$host" --port 8080 \
         --model "$model"
     fi
     serve_mlx_vlm 8080 "$model" 4096
@@ -87,13 +132,73 @@ serve_chat() {
   serve_vllm 8080 "$model" "$share" 32768 --max-num-seqs 8 --trust-remote-code "${extra[@]}"
 }
 
-case "${1:-}" in
+vlm_pid=""
+reader_pid=""
+sleep_pid=""
+
+cleanup_pair() {
+  trap - EXIT INT TERM
+  [[ -n "$sleep_pid" ]] && kill "$sleep_pid" 2>/dev/null || true
+  stop_pids "$reader_pid" "$vlm_pid"
+}
+
+on_pair_signal() {
+  local code="$1"
+  cleanup_pair
+  exit "$code"
+}
+
+serve_paddle_pair() {
+  uv sync --frozen --quiet --project paddle
+  serve_paddle &
+  vlm_pid=$!
+  uv run --frozen --project paddle python paddle/page_reader.py \
+    --host "$host" --port 8002 --vlm-url "http://$host:8000/" --model "$paddle" \
+    --vlm-pid "$vlm_pid" --concurrency "$paddle_concurrency" --backend "$reader_backend" &
+  reader_pid=$!
+
+  trap cleanup_pair EXIT
+  trap 'on_pair_signal 130' INT
+  trap 'on_pair_signal 143' TERM
+
+  while kill -0 "$vlm_pid" 2>/dev/null && kill -0 "$reader_pid" 2>/dev/null; do
+    sleep 0.2 &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
+  done
+
+  local status=0
+  if ! kill -0 "$reader_pid" 2>/dev/null; then
+    wait "$reader_pid" || status=$?
+    if ! kill -0 "$vlm_pid" 2>/dev/null; then
+      local vlm_status=0
+      wait "$vlm_pid" || vlm_status=$?
+      if (( status == 0 && vlm_status != 0 )); then
+        status=$vlm_status
+      fi
+    fi
+  elif ! kill -0 "$vlm_pid" 2>/dev/null; then
+    wait "$vlm_pid" || status=$?
+    if (( status == 0 )); then
+      sleep 0.1
+      if ! kill -0 "$reader_pid" 2>/dev/null; then
+        wait "$reader_pid" || status=$?
+      else
+        echo "paddleocr-vl: model server (pid $vlm_pid) exited unexpectedly" >&2
+        status=1
+      fi
+    else
+      echo "paddleocr-vl: model server (pid $vlm_pid) exited with status $status" >&2
+    fi
+  fi
+  cleanup_pair
+  exit "$status"
+}
+
+case "$role" in
   paddleocr-vl)
-    uv sync --frozen --quiet --project paddle
-    serve_paddle &
-    exec uv run --frozen --project paddle python paddle/page_reader.py \
-      --host "$host" --port 8002 --vlm-url "http://$host:8000/" --model "$paddle" \
-      --concurrency "$paddle_concurrency" --backend "$reader_backend" ;;
+    serve_paddle_pair ;;
   paddleocr-vl-page)
     serve_paddle ;;
   glm-ocr)
@@ -113,9 +218,6 @@ case "${1:-}" in
   judge)
     serve_chat "$judge" "${C2M_JUDGE_TEXT_ONLY:-0}" "${C2M_JUDGE_GPU_MEMORY:-0.41}" ;;
   "") ;;
-  *)
-    echo "unknown model '$1': expected paddleocr-vl, paddleocr-vl-page, glm-ocr, describer, teacher, or judge" >&2
-    exit 2 ;;
 esac
 
 answering() {
@@ -125,15 +227,40 @@ answering() {
   done
 }
 
-start() {
-  ./serve.sh "$1" &
-  [[ $backend == mlx ]] || answering "$2" $!
+child_pids=()
+
+cleanup_children() {
+  trap - EXIT INT TERM
+  if (( ${#child_pids[@]} > 0 )); then
+    stop_pids "${child_pids[@]}"
+  fi
 }
 
-trap 'trap - EXIT INT TERM; kill 0 2>/dev/null || true' EXIT INT TERM
+on_children_signal() {
+  local code="$1"
+  cleanup_children
+  exit "$code"
+}
+
+start() {
+  ./serve.sh "$1" &
+  local pid=$!
+  child_pids+=("$pid")
+  [[ $backend == mlx ]] || answering "$2" "$pid"
+}
+
+trap cleanup_children EXIT
+trap 'on_children_signal 130' INT
+trap 'on_children_signal 143' TERM
+
 start paddleocr-vl 8002
 start glm-ocr 8001
-start describer 8003
-echo "models starting: $paddle's page reader on http://$host:8002/v1 (model on :8000)," \
-  "$glm on http://$host:8001/v1, $describer on http://$host:8003/v1 (Ctrl-C stops them all)"
+if [[ "${C2M_SERVE_DESCRIBER:-0}" == "1" ]]; then
+  start describer 8003
+  echo "models starting: $paddle's page reader on http://$host:8002/v1 (model on :8000)," \
+    "$glm on http://$host:8001/v1, $describer on http://$host:8003/v1 (Ctrl-C stops them all)"
+else
+  echo "models starting: $paddle's page reader on http://$host:8002/v1 (model on :8000)," \
+    "$glm on http://$host:8001/v1 (set C2M_SERVE_DESCRIBER=1 or run sidecar/serve.sh describer for :8003; Ctrl-C stops them all)"
+fi
 wait

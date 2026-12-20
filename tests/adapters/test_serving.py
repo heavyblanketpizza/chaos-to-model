@@ -1,3 +1,4 @@
+import contextlib
 import errno
 import json
 import os
@@ -29,6 +30,7 @@ from chaos_to_model.config import (
     VetConfig,
     WorkspaceConfig,
 )
+from chaos_to_model.core.errors import ConfigError
 from chaos_to_model.pipeline.stage import Stage, StageContext
 from chaos_to_model.stages.common import serving
 from chaos_to_model.stages.escalate import EscalateStage
@@ -126,32 +128,55 @@ def test_a_reader_already_answering_is_left_alone(
     assert not (tmp_path / "logs" / "fake.log").exists()
 
 
-def test_a_server_that_exits_is_reported_not_waited_for(
-    tmp_path: Path, port: int, caplog: pytest.LogCaptureFixture
-) -> None:
-    config = reader(port, (sys.executable, "-c", "raise SystemExit(3)"), timeout_s=60)
+def test_a_server_that_exits_fails_fast_with_status_and_log_tail(tmp_path: Path, port: int) -> None:
+    config = reader(
+        port,
+        (sys.executable, "-c", "import sys; sys.stderr.write('boom: bad model\\n'); raise SystemExit(3)"),
+        timeout_s=60,
+    )
+    entered = False
     started = time.monotonic()
-    with served({"fake": config}, tmp_path):
-        assert not answering(config)
+    with pytest.raises(ConfigError) as caught, served({"fake": config}, tmp_path):
+        entered = True
+    assert not entered
     assert time.monotonic() - started < 30
-    assert "exited with status 3" in caplog.text
+    message = str(caught.value)
+    assert "fake" in message
+    assert "exited with status 3" in message
+    assert "boom: bad model" in message
+    assert not records(tmp_path)
 
 
-def test_a_server_that_never_answers_is_stopped_at_the_timeout(
-    tmp_path: Path, port: int, caplog: pytest.LogCaptureFixture
-) -> None:
-    config = reader(port, (sys.executable, FAKE, str(port), MODEL, "30"), timeout_s=1)
-    with served({"fake": config}, tmp_path):
-        assert not answering(config)
-    assert "did not answer within 1 s" in caplog.text
-    assert f"{config.base_url} is unreachable" in caplog.text
+def test_a_server_that_never_answers_fails_fast_at_the_timeout(tmp_path: Path, port: int) -> None:
+    config = reader(
+        port,
+        (
+            sys.executable,
+            "-c",
+            "import sys, time; print('warming up slowly', flush=True); time.sleep(30)",
+        ),
+        timeout_s=1,
+    )
+    entered = False
+    with pytest.raises(ConfigError) as caught, served({"fake": config}, tmp_path):
+        entered = True
+    assert not entered
+    message = str(caught.value)
+    assert "did not answer within 1 s" in message
+    assert f"{config.base_url} is unreachable" in message
+    assert "warming up slowly" in message
     assert gone(port)
+    assert not records(tmp_path)
 
 
-def test_a_missing_command_is_reported(tmp_path: Path, port: int, caplog: pytest.LogCaptureFixture) -> None:
-    with served({"fake": reader(port, ("no-such-command-c2m",))}, tmp_path):
-        pass
-    assert "could not start" in caplog.text
+def test_a_missing_command_fails_fast(tmp_path: Path, port: int) -> None:
+    entered = False
+    with (
+        pytest.raises(ConfigError, match="could not start"),
+        served({"fake": reader(port, ("no-such-command-c2m",))}, tmp_path),
+    ):
+        entered = True
+    assert not entered
 
 
 def test_the_server_is_stopped_when_the_stage_raises(tmp_path: Path, port: int) -> None:
@@ -398,3 +423,224 @@ def test_a_kept_server_is_stopped_when_the_keeping_is_interrupted(tmp_path: Path
     with pytest.raises(KeyboardInterrupt):
         interrupted()
     assert gone(port)
+
+
+def test_a_missing_sidecar_command_fails_fast_with_sidecar_dir_guidance(
+    tmp_path: Path, port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty_sidecar = tmp_path / "empty-sidecar"
+    empty_sidecar.mkdir()
+    monkeypatch.setenv("C2M_SIDECAR_DIR", str(empty_sidecar))
+    entered = False
+    with (
+        pytest.raises(ConfigError, match="C2M_SIDECAR_DIR"),
+        served({"paddleocr-vl": reader(port, ("sidecar/serve.sh", "paddleocr-vl"))}, tmp_path),
+    ):
+        entered = True
+    assert not entered
+
+
+def test_a_non_executable_command_stops_prior_servers_and_raises_config_error(
+    tmp_path: Path, port: int
+) -> None:
+    other_port = free_port()
+    good = reader(port, (sys.executable, FAKE, str(port), MODEL))
+    broken = tmp_path / "not-executable.sh"
+    broken.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    broken.chmod(0o644)
+    bad = reader(other_port, (str(broken),))
+    with pytest.raises(ConfigError, match="could not start"), served({"good": good, "bad": bad}, tmp_path):
+        pass
+    assert gone(port)
+    assert not records(tmp_path)
+
+
+def test_two_servers_sharing_a_port_in_one_session_fail_fast_before_launch(tmp_path: Path, port: int) -> None:
+    bulk = ReaderConfig(
+        base_url=f"http://127.0.0.1:{port}/v1",
+        model="stub/bulk",
+        prompt="OCR:",
+        license="MIT",
+        serve=(sys.executable, FAKE, str(port), "stub/bulk"),
+    )
+    deep = ReaderConfig(
+        base_url=f"http://127.0.0.1:{port}/v1",
+        model="stub/deep",
+        prompt="OCR:",
+        license="MIT",
+        serve=(sys.executable, FAKE, str(port), "stub/deep"),
+    )
+    entered = False
+    with (
+        pytest.raises(ConfigError, match=r"bulk.*stub/bulk") as caught,
+        served({"bulk": bulk, "deep": deep}, tmp_path),
+    ):
+        entered = True
+    assert not entered
+    assert "deep" in str(caught.value)
+    assert not (tmp_path / "logs").exists(), "neither server should spawn on an endpoint collision"
+
+
+def test_an_external_listener_serving_another_model_blocks_auto_serve(
+    tmp_path: Path, port: int, running: subprocess.Popen[bytes]
+) -> None:
+    other = ReaderConfig(
+        base_url=f"http://127.0.0.1:{port}/v1",
+        model="stub/different-model",
+        prompt="OCR:",
+        license="MIT",
+        serve=(sys.executable, FAKE, str(port), "stub/different-model"),
+    )
+    entered = False
+    with pytest.raises(ConfigError) as caught, served({"judge": other}, tmp_path):
+        entered = True
+    assert not entered
+    message = str(caught.value)
+    assert "judge" in message
+    assert f"currently serving: {MODEL}" in message
+    assert running.poll() is None, "the external listener must be left untouched"
+    assert not (tmp_path / "logs").exists()
+
+
+def test_log_tail_only_reports_output_from_the_failing_launch(tmp_path: Path, port: int) -> None:
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "fake.log").write_text("stale failure from yesterday\n", encoding="utf-8")
+    config = reader(
+        port,
+        (sys.executable, "-c", "import sys; print('fresh crash line', flush=True); sys.exit(2)"),
+    )
+    with pytest.raises(ConfigError) as caught, served({"fake": config}, tmp_path):
+        pass
+    message = str(caught.value)
+    assert "fresh crash line" in message
+    assert "stale failure from yesterday" not in message
+
+
+def test_stop_gives_child_processes_their_full_sigterm_grace_window(tmp_path: Path, port: int) -> None:
+    graceful_marker = tmp_path / "child-graceful.txt"
+    wrapper = tmp_path / "pair_wrapper.py"
+    wrapper.write_text(
+        f"""
+import signal, subprocess, sys, time
+from pathlib import Path
+
+child_code = '''
+import signal, sys, time
+from pathlib import Path
+
+def on_term(_sig, _frame):
+    time.sleep(0.35)
+    Path({str(graceful_marker)!r}).write_text("clean-exit", encoding="utf-8")
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, on_term)
+while True:
+    time.sleep(0.1)
+'''
+child = subprocess.Popen([sys.executable, "-c", child_code])
+reader = subprocess.Popen([sys.executable, {FAKE!r}, str({port}), {MODEL!r}])
+
+def on_term(_sig, _frame):
+    reader.terminate()
+    reader.wait()
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, on_term)
+reader.wait()
+""",
+        encoding="utf-8",
+    )
+    config = reader(port, (sys.executable, str(wrapper)))
+    with served({"fake": config}, tmp_path, grace_s=5.0):
+        assert answering(config), diagnostics(config, tmp_path)
+    assert gone(port)
+    assert graceful_marker.read_text(encoding="utf-8") == "clean-exit"
+
+
+def test_stop_leftovers_terminates_orphaned_children_after_leader_death(tmp_path: Path) -> None:
+    child_pid_file = tmp_path / "child.pid"
+    leader = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import subprocess, sys, time; from pathlib import Path; "
+                f"c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                f"Path({str(child_pid_file)!r}).write_text(str(c.pid), encoding='utf-8'); "
+                "time.sleep(0.2)"
+            ),
+        ],
+        start_new_session=True,
+    )
+    pgid = leader.pid
+    try:
+        since_shown = subprocess.run(
+            ("/bin/ps", "-o", "lstart=", "-p", str(pgid)),
+            capture_output=True,
+            text=True,
+            check=False,
+            env={"LC_ALL": "C"},
+        )
+        leader_since = since_shown.stdout.strip()
+        if sys.platform == "linux":
+            stat = Path(f"/proc/{pgid}/stat").read_text(encoding="utf-8", errors="replace")
+            leader_since = stat.rpartition(")")[2].split()[19]
+        leader.wait(timeout=10)
+        deadline = time.monotonic() + 5.0
+        while not child_pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+        os.kill(child_pid, 0)
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        record_path = logs / f"paddleocr-vl-{pgid}.serving.json"
+        record_path.write_text(
+            json.dumps(
+                {
+                    "name": "paddleocr-vl",
+                    "pid": pgid,
+                    "since": leader_since,
+                    "by": 99999999,
+                    "by_since": "Thu Jan  1 00:00:00 1970",
+                    "serve": ["sidecar/serve.sh", "paddleocr-vl"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert stop_leftovers(tmp_path, grace_s=2.0) == ("paddleocr-vl",)
+        assert not records(tmp_path)
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pgid, 0)
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(pgid, signal.SIGKILL)
+
+
+def test_fake_paddle_pair_aborts_quickly_under_served_when_vlm_crashes(tmp_path: Path, port: int) -> None:
+    vlm_port = free_port()
+    page_reader_script = Path(__file__).resolve().parents[2] / "sidecar" / "paddle" / "page_reader.py"
+    launcher = tmp_path / "fake_paddle_pair.sh"
+    launcher.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+{sys.executable} -c "import sys; sys.stderr.write('vlm crash: OOM\\n'); sys.exit(1)" &
+vlm_pid=$!
+exec {sys.executable} {page_reader_script} \
+  --host 127.0.0.1 --port {port} \
+  --vlm-url http://127.0.0.1:{vlm_port}/ \
+  --model {MODEL} --vlm-timeout 900 --vlm-pid "$vlm_pid"
+""",
+        encoding="utf-8",
+    )
+    launcher.chmod(0o755)
+    config = reader(port, (str(launcher),), timeout_s=900.0)
+    began = time.monotonic()
+    with pytest.raises(ConfigError) as caught, served({"paddleocr-vl": config}, tmp_path):
+        pass
+    elapsed = time.monotonic() - began
+    assert elapsed < 3.0, f"expected fast abort on VLM crash, waited {elapsed:.2f}s"
+    message = str(caught.value)
+    assert "paddleocr-vl" in message
+    assert "vlm crash: OOM" in message or "exited before answering" in message
+    assert not records(tmp_path)
