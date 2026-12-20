@@ -351,7 +351,7 @@ def _run_in_pty(
         (COMPACT_MIN_W, COMPACT_MIN_H),
         (NARROW_MIN_W, NARROW_MIN_H),
     ],
-    ids=["full-160x45", "compact-120x36", "narrow-80x26"],
+    ids=["full-160x45", "compact-120x36", "narrow-80x23"],
 )
 @pytest.mark.parametrize("mode", ["dual", "visual_only", "text_only", "metadata"])
 def test_render_show_fits_all_viewports_and_proof_modes_with_cjk_safety(
@@ -1126,7 +1126,7 @@ def test_ledger_tile_cascade_endpoints_and_determinism(tmp_path: Path) -> None:
         (COMPACT_MIN_W, COMPACT_MIN_H),
         (NARROW_MIN_W, NARROW_MIN_H),
     ],
-    ids=["full-160x45", "compact-120x36", "narrow-80x26"],
+    ids=["full-160x45", "compact-120x36", "narrow-80x23"],
 )
 @pytest.mark.parametrize("ltr", [True, False], ids=["ltr", "rtl"])
 def test_ledger_tile_cascade_cjk_safety_and_ansi_replay(width: int, height: int, ltr: bool) -> None:
@@ -1195,7 +1195,7 @@ def test_ledger_tile_cascade_void_ticks_never_corrupt_wide_cjk_trail_cells() -> 
 @pytest.mark.parametrize(
     ("width", "height"),
     [(COMPACT_MIN_W, COMPACT_MIN_H), (NARROW_MIN_W, NARROW_MIN_H)],
-    ids=["compact-120x36", "narrow-80x26"],
+    ids=["compact-120x36", "narrow-80x23"],
 )
 @pytest.mark.parametrize("table", ["assets", "documents"])
 def test_non_qa_rows_render_cleanly_in_compact_and_narrow_layouts(
@@ -1936,3 +1936,63 @@ def test_browse_show_i_key_without_media_stays_wireframe_only(
     plain = _ANSI_CSI.sub("", buf.getvalue())
     assert "wireframe only" in plain
     assert "inline PNG" not in plain
+
+
+def test_can_show_deck_checks_both_width_and_height(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.delenv("COLUMNS", raising=False)
+    monkeypatch.delenv("LINES", raising=False)
+    ok_80x24 = Console(file=io.StringIO(), width=80, height=24, force_terminal=True, color_system="truecolor")
+    short_80x23 = Console(
+        file=io.StringIO(), width=80, height=23, force_terminal=True, color_system="truecolor"
+    )
+    narrow_60x24 = Console(
+        file=io.StringIO(), width=60, height=24, force_terminal=True, color_system="truecolor"
+    )
+    assert can_show_deck(ok_80x24, env={})
+    assert not can_show_deck(short_80x23, env={})
+    assert not can_show_deck(narrow_60x24, env={})
+    assert can_show_deck(narrow_60x24, force=True, env={})
+
+
+def test_standalone_browse_show_alt_screen_fits_80x24_60x18_and_play_show_bounds_60x18(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    snap1 = _sample_snapshot(mode="dual")
+    snap2 = replace(snap1, row_id="0d0d388c6afff87e", row_full="0d0d388c6afff87e" + "1" * 48, page_no=12)
+    rows = {snap1.row_full: snap1, snap2.row_full: snap2}
+    cuu_re = re.compile(r"\x1b\[(\d*)A")
+
+    for cols, term_rows in ((80, 24), (60, 18)):
+
+        def run_standalone(console: Console) -> None:
+            monkeypatch.setattr("chaos_to_model.cli.deck.terminal._keys_fd", console.file.fileno)
+            monkeypatch.setattr(os, "tcgetpgrp", _same_pgrp)
+            perform_show(
+                BrowseRequest(
+                    snapshot=snap1,
+                    console=console,
+                    row_ids=(snap1.row_full, snap2.row_full),
+                    load_snapshot=rows.__getitem__,
+                    images=False,
+                )
+            )
+
+        raw = _run_in_pty(cols, term_rows, run_standalone, feed=b"jq", feed_delay=0.06)
+        assert tty_io.ALT_ENTER in raw
+        assert tty_io.ALT_EXIT in raw
+        assert tty_io.SHOW_CURSOR in raw
+        assert not cuu_re.findall(raw), f"unexpected relative CUU in alt-screen at {cols}x{term_rows}"
+
+    def run_small_play(console: Console) -> None:
+        monkeypatch.setattr("chaos_to_model.cli.deck.terminal._keys_fd", console.file.fileno)
+        monkeypatch.setattr(os, "tcgetpgrp", _same_pgrp)
+        play_show(ShowRequest(snapshot=snap1, console=console, images=False), env={})
+
+    raw_small = _run_in_pty(60, 18, run_small_play)
+    plain_small = _ANSI_CSI.sub("", raw_small).replace("\r\n", "\n")
+    non_empty = [line for line in plain_small.splitlines() if line.strip()]
+    assert "Resize terminal" in plain_small
+    assert len(plain_small.splitlines()) <= 18
+    assert all(cv.cell_w(line) <= 60 for line in non_empty)

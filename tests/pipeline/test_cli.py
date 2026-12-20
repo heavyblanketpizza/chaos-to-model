@@ -13,6 +13,8 @@ from click import unstyle
 from rich.console import Console
 from typer.testing import CliRunner
 
+from chaos_to_model.adapters import accelerators
+from chaos_to_model.adapters.signing import public_key_path
 from chaos_to_model.cli import render
 from chaos_to_model.cli.app import app, parse_creator
 from chaos_to_model.config import WorkspaceConfig, load_config
@@ -1141,3 +1143,78 @@ def test_doctor_and_status_failures_cli_show_hints_and_details(library: Path) ->
     assert "detail" in output
     assert "figures:describer_down" in output
     assert "connection refused on 127.0.0.1:8003" in output
+
+
+def test_standalone_verify_outside_workspace_and_show_interactive_plain_fallbacks(
+    library: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = tmp_path / "standalone-key.pem"
+    cfg = library / "c2m.toml"
+    cfg.write_text(
+        cfg.read_text(encoding="utf-8").replace(
+            'key = "~/.config/chaos-to-model/signing-key.pem"',
+            f'key = "{key}"',
+        ),
+        encoding="utf-8",
+    )
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "note.txt").write_text(
+        "Standalone verify export content with enough clean text to export. " * 20,
+        encoding="utf-8",
+    )
+    ws = Workspace.open(library, sandbox=False)
+    assert c2m(library, "keygen")[0] == 0
+    assert ws.ingest([docs]).exit_code == 0
+    assert ws.run().exit_code == 0
+    exported = ws.export("quick")
+
+    outside = tmp_path / "not_a_workspace"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    res_plain = runner.invoke(
+        app,
+        ["verify", str(exported.path), "--public-key", str(public_key_path(key)), "--plain"],
+    )
+    assert res_plain.exit_code == 0, res_plain.output
+    assert "verified " in res_plain.output
+
+    doc_sha = ws.first_browse_row_id()
+    assert doc_sha is not None
+    pipe_buf = io.StringIO()
+    pipe_console = Console(file=pipe_buf, width=140, height=40, force_terminal=False)
+    monkeypatch.setattr(render, "out", pipe_console)
+    res_pipe = runner.invoke(app, ["-w", str(library), "show", "-i"])
+    assert res_pipe.exit_code == 0, res_pipe.output
+    pipe_out = pipe_buf.getvalue()
+    assert doc_sha[:12] in pipe_out
+    assert "LIVE DECK" not in pipe_out
+    assert "╭─" not in pipe_out
+
+    tty_buf = io.StringIO()
+    tty_console = Console(file=tty_buf, width=140, height=40, force_terminal=True)
+    monkeypatch.setattr(render, "out", tty_console)
+    monkeypatch.setenv("C2M_DECK", "plain")
+    res_env = runner.invoke(app, ["-w", str(library), "show", "-i"])
+    assert res_env.exit_code == 0, res_env.output
+    env_out = tty_buf.getvalue()
+    assert doc_sha[:12] in env_out
+    assert "LIVE DECK" not in env_out
+    assert "╭─" not in env_out
+
+
+def test_serve_embeddings_help_and_error_before_loading_print(
+    library: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    help_res = runner.invoke(app, ["serve-embeddings", "--help"])
+    assert help_res.exit_code == 0, help_res.output
+    assert "on this Mac" not in unstyle(help_res.output)
+
+    monkeypatch.setattr(accelerators, "mlx_backend", lambda: (False, "no mlx installed"))
+    res = runner.invoke(app, ["-w", str(library), "serve-embeddings"])
+    assert res.exit_code == 2
+    assert "Loading " not in res.output
+    assert "needs MLX" in res.output

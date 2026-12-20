@@ -298,7 +298,7 @@ def figure_row(**changes: object) -> FigureRow:
         "text": "| Month | Apples |\n|---|---|\n| Jan | 12 |",
         "html": "<table><tr><th>Month</th><th>Apples</th></tr><tr><td>Jan</td><td>12</td></tr></table>",
         "language": "en",
-        "model": "PaddlePaddle/PaddleOCR-VL-1.6@unpinned",
+        "model": "PaddlePaddle/PaddleOCR-VL-1.8@unpinned",
         "image_sha256": "c" * 64,
         "width": 1040,
         "height": 1200,

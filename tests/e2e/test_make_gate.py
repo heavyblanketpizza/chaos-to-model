@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from chaos_to_model.config import default_config_toml
+from chaos_to_model.config import default_config_toml, load_config
 from chaos_to_model.make import MakeReport, make
 from tests.corpus import build_curation_corpus
 from tests.making import GENERATOR, JUDGE, configure, respond
@@ -41,12 +41,14 @@ def gate(
         default_config_toml()
         .replace("http://127.0.0.1:8002/v1", pages.base_url)
         .replace("http://127.0.0.1:8001/v1", server.base_url)
-        .replace("PaddlePaddle/PaddleOCR-VL-1.6", pages.model)
+        .replace("PaddlePaddle/PaddleOCR-VL-1.8", pages.model)
         .replace("mlx-community/GLM-OCR-bf16", "stub/glm")
     )
     ports = {"generator": free_port(), "judge": free_port()}
     key = base / "keys" / "signing-key.pem"
     root = configure(base / "library", upstream=stub.base_url, ports=ports, key=key, text=text)
+    cfg = load_config(root / "c2m.toml")
+    assert cfg.readers["paddleocr-vl"].model == pages.model
     return Gate(root, downloads, ports["generator"], make(root, [downloads]))
 
 

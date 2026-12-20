@@ -120,7 +120,7 @@ That tree comes from a real export, with `assets/` added when vision rows ship. 
 
 ## Run it
 
-Needs Python 3.13+ and `uv`.
+Needs Python 3.13+ and `uv` (`sidecar/` projects target Python 3.13). macOS requires Apple Silicon (`arm64`). Linux requires glibc 2.35 or newer (Ubuntu 22.04+ or Debian 12+) for `--extra cpu` and `--extra cuda`, and `x86_64` for `sidecar/paddle`.
 
 ```bash
 uv sync --frozen                    # Mac default (Linux CPU: --extra cpu, NVIDIA GPU: --extra cuda)
@@ -129,16 +129,20 @@ mkdir ~/c2m-workspace && cd ~/c2m-workspace
 c2m make ~/Downloads                # creates a workspace here and builds a signed export
 ```
 
-Need the optional LettuceDetect span checker? Add `--extra spans` to `uv sync --frozen`.
+Optional extras: add `--extra spans` for the LettuceDetect span checker, or `--extra vlm` for vision `c2m proxy` training (on Linux, pair `--extra vlm` with `--extra cuda` or `--extra cpu`).
 
 If your generator is not running yet, `c2m` stops and tells you what is missing. Start the model, run the same command again, and it picks right back up. Use `c2m doctor` to check your setup, `c2m status` for progress, or `c2m show -i` to inspect rows as they land.
 
 <details>
 <summary><b>Starting the models</b></summary>
 
-**Mac (MLX).** Run `sidecar/serve.sh` to start `paddleocr-vl` (`:8002`), `glm-ocr` (`:8001`), and `describer` (`:8003`). Pass one name to start one server on `:8080`, such as `sidecar/serve.sh teacher` for `[generator]` or `sidecar/serve.sh judge` for `[judge]`. For text-only runs on Apple Silicon, run `mlx_lm.server --model MODEL`. To let `c2m` start and stop servers automatically from any workspace directory, uncomment `serve` under `[generator]`, `[judge]`, `[readers.*]`, or `[figures.describer]` in `c2m.toml`. `c2m` resolves `sidecar/serve.sh` from this checkout with no manual path edits. Set `C2M_SIDECAR_DIR` to point at another sidecar folder.
+**Mac (MLX).** Run `sidecar/serve.sh` to start `paddleocr-vl` (`:8002`) and `glm-ocr` (`:8001`). Set `C2M_SERVE_DESCRIBER=1` (or run `sidecar/serve.sh describer`) to start `describer` (`:8003`). Pass one name to start a `:8080` server: `sidecar/serve.sh teacher` for `[generator]` (`gemma-4-26B-A4B-it-qat-4bit`) or `sidecar/serve.sh judge` for `[judge]` (`Qwen4-35B-A3B-4bit`). Qwen4 on macOS runs through `sidecar/serve.sh` (`mlx-vlm`), not `mlx_lm.server`. For text-only runs with a sharded text model on Apple Silicon, `mlx_lm.server --model MODEL` also works; use `sidecar/serve.sh` for multimodal models or single-shard repositories. To let `c2m` start and stop servers automatically from any workspace directory, uncomment `serve` under `[generator]`, `[judge]`, `[readers.*]`, or `[figures.describer]` in `c2m.toml`. `c2m` resolves `sidecar/serve.sh` from this checkout with no manual path edits and passes your configured `model` through the matching `C2M_*_MODEL` variable. Set `C2M_SIDECAR_DIR` to point at another sidecar folder.
 
-**Linux GPU pod (RunPod).** On a Linux host, copy `sidecar/c2m.linux.toml` into your workspace as `c2m.linux.toml` to load Linux vLLM defaults for Qwen4 (`sidecar/serve.sh teacher`) and Gemma 4 (`sidecar/serve.sh judge`). When launching a pod from macOS, set the Linux vLLM `model` and pinned `revision` under `[generator]` or `[judge]` directly in `c2m.toml`, then run a pod job.
+**Memory and smaller Mac presets.** Default Mac models need about 24 GB of unified memory for one `:8080` model at a time, or 48 GB+ when OCR sidecars or `describer` stay resident alongside it. On a 16 GB Mac, set `[generator] model` to a smaller sharded MLX model such as `mlx-community/Qwen3-4B-Instruct-2507-4bit` or `mlx-community/gemma-4-e4b-it-4bit`. A small Qwen `[generator]` works directly with the `quick` profile; for judged runs (`c2m judge` or `--profile research`), keep `[judge]` in a different model family.
+
+**Sidecar environment variables.** `sidecar/serve.sh` reads `C2M_SIDECAR_DIR`, `C2M_SIDECAR_HOST`, `C2M_SIDECAR_BACKEND` (`mlx` or `vllm`), `C2M_SERVE_DESCRIBER=1`, `C2M_TEACHER_MODEL`, `C2M_JUDGE_MODEL`, `C2M_DESCRIBER_MODEL`, `C2M_PADDLE_MODEL`, `C2M_GLM_MODEL`, `C2M_TEACHER_TEXT_ONLY=1`, `C2M_JUDGE_TEXT_ONLY=1`, `C2M_PADDLE_CONCURRENCY`, and `C2M_{PADDLE,GLM,DESCRIBER,TEACHER,JUDGE}_GPU_MEMORY`.
+
+**Linux GPU pod (RunPod).** On a Linux host, copy `sidecar/c2m.linux.toml` into your workspace as `c2m.linux.toml`. That overlay sets `[sandbox] enabled = false`, keeps `[figures]` disabled by default, configures cross-family `[proxy]` and non-MLX `[decontamination.embedding]` defaults, and loads Linux vLLM defaults for Qwen4 (`sidecar/serve.sh teacher`) and Gemma 4 (`sidecar/serve.sh judge`). When launching a pod from macOS, Mac defaults use Gemma 4 for `[generator]` and Qwen4 for `[judge]`, while Linux vLLM swaps them. Set the Linux vLLM `model` and pinned `revision` in `c2m.toml`, and update both `[generator]` and `[judge]` for judged runs so they stay in different model families, then run a pod job.
 
 ```bash
 uv run python -m scripts.serve_model run \
@@ -149,7 +153,7 @@ uv run python -m scripts.serve_model run \
 
 Use `plan` instead of `run` to preview GPU picks and cost before booting a pod.
 
-**Vision recipes and vision proxy.** Seven text recipes run by default. Six vision recipes (`interleaved_qa`, `cross_modal_bridge`, `visual_solve`, `figure_to_code`, `visual_ground`, `contrastive_abstain`) are ready to turn on in `c2m.toml`. Uncomment them and add them to an export profile. For figure descriptions, set `enabled = true` under `[figures]` and uncomment `serve` under `[figures.describer]`. For `c2m proxy` on a vision export, run `uv pip install mlx-vlm`.
+**Vision recipes and vision proxy.** Seven text recipes run by default. Six vision recipes (`interleaved_qa`, `cross_modal_bridge`, `visual_solve`, `figure_to_code`, `visual_ground`, `contrastive_abstain`) are ready to turn on in `c2m.toml`. Serve `[generator]` with `sidecar/serve.sh teacher` (not text-only `mlx_lm.server`, which rejects Gemma 4 image inputs). Uncomment the vision recipes, add them to `[exports.quick]` (for `c2m make`) or pass `--profile research`, optionally add `"visual_necessary"` and `"prose_necessary"` under `[vet] checks`, and set `trainer = "mlx-vlm"` under `[exports.<profile>]` for MLX-VLM training exports. For figure descriptions and chart extraction, set `enabled = true` under `[figures]`, uncomment `serve` under `[figures.describer]`, and enable `[readers.paddleocr-vl]` (or set `reader = ""` under `[figures]` for descriptions only). For `c2m proxy` on a vision export, run `uv sync --frozen --extra vlm` (add `--extra cuda` or `--extra cpu` on Linux) and set a VLM student under `[proxy] model` (the default `Qwen3-4B-Instruct-2507-4bit` is text-only).
 
 </details>
 
@@ -157,7 +161,7 @@ Use `plan` instead of `run` to preview GPU picks and cost before booting a pod.
 <summary><b>Terminal deck controls</b></summary>
 
 - **Full deck.** On by default on terminals at least 140x40. `c2m make` runs Act 1 checks, the 17-track Cassette Deck, and `c2m show -i` in one session.
-- **Less chrome.** Set `C2M_DECK=compact` for a compact bar, or `C2M_DECK=plain` (or `off`) for plain text. Set `C2M_OPENING=off` to skip the boot animation, or pass `--no-show` to skip the row browser.
+- **Less chrome.** Set `C2M_DECK=compact` for a compact bar, or `C2M_DECK=plain` (or `off`) for plain text. Set `C2M_OPENING=off` to skip the boot animation, or pass `--no-show` to skip the row browser while keeping `v` verify available on interactive terminals. Piping stdout skips the settled wait automatically.
 - **Inline graphics.** Kitty, Ghostty, iTerm2, and WezTerm draw pages and crops inline. Multiplexers like tmux and other terminals draw Unicode wireframes.
 - **Keys.** On the finished deck, press `i` to inspect rows, `v` to open the Verify and Audit console when an export exists, or `q` to quit. In `c2m show -i`, use `j` and `k` to move between rows, `i` to toggle inline images, `e` for HTML inspection, and `v` to jump to the Verify and Audit console. Press `b` to return to the deck when launched from `c2m make`, or `q` to quit.
 
@@ -175,6 +179,8 @@ Use `plan` instead of `run` to preview GPU picks and cost before booting a pod.
 <details>
 <summary><b>Command reference</b></summary>
 
+Global flags accepted before any subcommand: `-w, --workspace PATH` (target a workspace outside the current folder) and `--no-sandbox` (parse without macOS Seatbelt).
+
 | Stage | Command | What it does |
 | --- | --- | --- |
 | Start | `c2m init [DIR]` | Create a workspace, config, store, and empty tables |
@@ -183,6 +189,7 @@ Use `plan` instead of `run` to preview GPU picks and cost before booting a pod.
 | Start | `c2m run [--until STAGE] [--only STAGE]` | Run parse, curate, and index stages, or stop at or isolate one stage |
 | Start | `c2m status` | Print counts, `--failures`, `--throughput`, `--corpus`, `--synthesis`, `--vet`, `--judge`, `--metadata`, or `--check` |
 | Start | `c2m doctor` | Check hardware, workspace, readers, generator, and optional services |
+| Start | `c2m opening [--still]` | Play the opening animation, or print it at rest with `--still` |
 | Inspect | `c2m show -i` or `c2m show ID` | Browse rows in Signal Deck beside source scans and crops |
 | Inspect | `c2m inspect DOC [PAGE] [--open]` | Write an HTML page or document view with element boxes |
 | Inspect | `c2m search QUERY [-k N]` | Full-text search over clean passages |
@@ -195,11 +202,11 @@ Use `plan` instead of `run` to preview GPU picks and cost before booting a pod.
 | Write | `c2m quality` (`label`, `train`, `classifiers`) | Score chunks and train a local 0 to 5 quality classifier |
 | Export | `c2m keygen` | Create your ECDSA P-256 signing key pair once |
 | Export | `c2m export PROFILE` | Write Parquet shards, cards, leak report, manifest, and signature |
-| Export | `c2m verify EXPORT_DIR [--deck/--plain]` | Check every file hash and ECDSA P-256 signature (Signal Deck audit console or plain output) |
+| Export | `c2m verify EXPORT_DIR [--public-key KEY] [--deck/--plain]` | Check every file hash and ECDSA P-256 signature (works standalone outside a workspace) |
 | Export | `c2m proxy EXPORT [OTHER]` | Tune a small student on `sft/` and score it on held-out works |
 | Export | `c2m proxy-arms FIG CAP PAGE` | Compare figure-crop, caption-only, and full-page vision exports |
-| Export | `c2m serve-embeddings` | Serve the local MLX embedding model for semantic leak checks |
-| Govern | `c2m rights set DOC --status STATUS` | Set legal status, license, and evidence on a file |
+| Export | `c2m serve-embeddings` | Serve `[decontamination.embedding]` with MLX on Apple Silicon or Linux (`--extra cuda` or `--extra cpu`); enable `enabled = true` in `c2m.toml` |
+| Govern | `c2m rights set DOC --status STATUS --evidence WHY` | Set legal status, license, and required evidence on a file |
 | Govern | `c2m sensitivity set DOC --level LEVEL --note WHY` | Mark a file `public`, `personal`, or `private` with a reason |
 | Govern | `c2m review` (`list`, `resolve`) | List OCR disagreements and pick the winning page reading |
 | Govern | `c2m metadata` (`describe`, `set`, `write`, `restore`) | Look up or edit document metadata, rewrite inbox PDFs, or restore originals |

@@ -253,6 +253,7 @@ def _notify_make_outcome(
     report: "MakeReport",
     *,
     can_show_rows: bool,
+    can_verify_export: bool = True,
 ) -> None:
     if not isinstance(on_progress, _SessionOutcomeSink):
         return
@@ -261,7 +262,7 @@ def _notify_make_outcome(
         on_progress.mark_settled(
             export_id=export_id,
             can_show_rows=can_show_rows,
-            can_verify_export=report.export is not None,
+            can_verify_export=can_verify_export and report.export is not None,
         )
     elif report.exit_code != _INTERRUPTED:
         on_progress.mark_failed(report.stopped or "pipeline step failed")
@@ -285,12 +286,6 @@ def _notify_run_outcome(
         return
     if report.exit_code == 1 and not report.interrupted:
         on_progress.mark_failed(_failed_stage_detail(report))
-
-
-def _validate_make_inputs(paths: Sequence[Path]) -> None:
-    roots = [Path(path).expanduser() for path in paths]
-    if missing := [str(path) for path in roots if not path.exists()]:
-        raise ConfigError(f"nothing to make a dataset of at {', '.join(missing)}")
 
 
 def _load_workspace_verify_state(
@@ -419,7 +414,9 @@ def _open_post_make_browser(
             media=media,
             on_inspect=inspect_current,
             load_verify=load_verify if verify_target is not None else None,
-        )
+        ),
+        alt_screen=True,
+        manage_alt_screen=True,
     )
 
 
@@ -870,7 +867,12 @@ def show(
 
         workspace = _workspace(ctx)
         target = _resolve_show_ident(workspace, ident, interactive=interactive)
-        if not (interactive or deck.can_show_deck(render.out, force=use_deck)):
+        plain_interactive = (
+            interactive
+            and use_deck is not True
+            and (not render.out.is_terminal or deck.deck_mode() in ("off", "plain"))
+        )
+        if plain_interactive or (not interactive and not deck.can_show_deck(render.out, force=use_deck)):
             render.show(workspace.show(target))
             return
         snapshot = workspace.deck_snapshot(target)
@@ -983,7 +985,7 @@ def make_(
     ] = None,
 ) -> None:
     """Take folders to a verified dataset: ingest, run, synthesize, vet, judge, export. Reruns resume."""
-    from chaos_to_model.make import make  # noqa: PLC0415
+    from chaos_to_model.make import make, preflight_make  # noqa: PLC0415
     from chaos_to_model.workspace import nearest  # noqa: PLC0415
 
     options = _options(ctx)
@@ -991,6 +993,9 @@ def make_(
     target_root = found or Path.cwd()
     outcome: list[MakeReport] = []
     shown_in_session = [False]
+    out_is_tty = render.out.is_terminal
+    allow_post_show = show is True or (show is None and out_is_tty)
+    allow_post_verify = show is True or out_is_tty
 
     def _post_verify() -> "VerifyState | None":
         if not outcome or not _make_succeeded(outcome[0]) or outcome[0].export is None:
@@ -1003,7 +1008,7 @@ def make_(
             export_dir=outcome[0].export.path,
             interactive=True,
             can_return_to_cassette=True,
-            can_return_to_show=show is not False,
+            can_return_to_show=allow_post_show,
         )
 
     def _post_show() -> "CassetteBrowseRequest | None":
@@ -1020,15 +1025,21 @@ def make_(
         return req
 
     with _aborts(), _usage_errors():
-        _validate_make_inputs(folders or ())
+        preflight_make(
+            target_root,
+            folders or (),
+            profile,
+            here=found is None,
+            sandbox=options.sandbox,
+        )
         with render.progress(
             command=f"c2m make --profile {profile}",
             workspace_root=target_root,
             input_paths=folders or (),
             profile=profile,
             sandbox=options.sandbox,
-            post_show=None if show is False else _post_show,
-            post_verify=None if show is False else _post_verify,
+            post_show=_post_show if allow_post_show else None,
+            post_verify=_post_verify if allow_post_verify else None,
         ) as on_progress:
             report = make(
                 target_root,
@@ -1040,7 +1051,12 @@ def make_(
                 on_progress=on_progress,
             )
             outcome.append(report)
-            _notify_make_outcome(on_progress, report, can_show_rows=show is not False)
+            _notify_make_outcome(
+                on_progress,
+                report,
+                can_show_rows=allow_post_show,
+                can_verify_export=allow_post_verify,
+            )
     render.made(report)
     if show is True and not shown_in_session[0] and _make_succeeded(report):
         _open_post_make_browser(
@@ -1077,24 +1093,45 @@ def verify(
 ) -> None:
     """Check that an export is exactly what was written and signed."""
     from chaos_to_model.cli import deck  # noqa: PLC0415
+    from chaos_to_model.export.bundle import Exporter  # noqa: PLC0415
 
     with _usage_errors(), _integrity():
-        workspace = _workspace(ctx)
+        workspace: Workspace | None
+        try:
+            workspace = _workspace(ctx)
+        except WorkspaceError:
+            if _options(ctx).workspace is not None:
+                raise
+            workspace = None
+        target = directory.expanduser()
+        key = None if public_key is None else public_key.expanduser()
         if not deck.can_show_deck(render.out, force=use_deck):
-            result = workspace.verify_export(directory, public_key=public_key)
+            result = (
+                workspace.verify_export(target, public_key=key)
+                if workspace is not None
+                else Exporter(target, WorkspaceConfig()).verify(target, key)
+            )
             render.verified(directory, result)
             return
-        audit = workspace.audit_export(directory, public_key=public_key)
+        audit = (
+            workspace.audit_export(target, public_key=key)
+            if workspace is not None
+            else Exporter(target, WorkspaceConfig()).audit(target, key)
+        )
         import duckdb  # noqa: PLC0415
 
-        try:
-            status = workspace.status()
-        except (ConfigError, WorkspaceError, OSError, duckdb.Error):
-            status = None
+        status = None
+        if workspace is not None:
+            try:
+                status = workspace.status()
+            except (ConfigError, WorkspaceError, OSError, duckdb.Error):
+                status = None
         verify_state = deck.build_verify_state(
             audit,
             status=status,
-            workspace_label=workspace.root.name,
+            workspace_label=(
+                workspace.root.name if workspace is not None else (directory.name or target.resolve().name)
+            ),
         )
         deck.play_verify(deck.VerifyRequest(state=verify_state, console=render.out, still=still))
 
@@ -1151,12 +1188,15 @@ def proxy_arms(
 
 @app.command("serve-embeddings")
 def serve_embeddings(ctx: typer.Context) -> None:
-    r"""Serve \[decontamination.embedding]'s model at its base_url with MLX on this Mac, until Ctrl-C."""
+    r"""Serve \[decontamination.embedding] at base_url with MLX (Apple Silicon or Linux), until Ctrl-C."""
     with _usage_errors():
         config = _settings(ctx).decontamination.embedding
-        render.out.print(f"Loading {config.label}", markup=False)
+        from chaos_to_model.adapters.accelerators import mlx_backend  # noqa: PLC0415
         from chaos_to_model.workspace import embedding_server  # noqa: PLC0415
 
+        ok, _detail = mlx_backend()
+        if ok:
+            render.out.print(f"Loading {config.label}", markup=False)
         server = embedding_server(config)
     with server:
         render.out.print(f"Serving {config.model} at {server.url}; Ctrl-C stops it.", markup=False)
