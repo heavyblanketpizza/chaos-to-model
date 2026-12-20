@@ -887,3 +887,50 @@ def test_proxy_extracts_openai_image_urls_routes_to_vlm_and_reports_all_progress
     assert plain_report.family_warnings == ()
     warned = proxy_module.ProxyReport(runs=(result,), comparison=None, family_warnings=("same family",))
     assert warned.family_warnings == ("same family",)
+
+
+def test_proxy_reports_clean_config_error_when_mlx_backend_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sft_rows = [
+        {"id": "s1", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]}
+    ]
+    rl_rows = [
+        {
+            "id": "r1",
+            "messages": [{"role": "system", "content": "S"}, {"role": "user", "content": "Question: What?"}],
+            "answer": "yes",
+        }
+    ]
+    meta = [_make_set_record("r1", qa_id="qa-1", work_id="w1", split="test")]
+    text_dir = _write_export(
+        tmp_path / "text_exp",
+        trainer="mlx",
+        fmt="jsonl",
+        sft_rows=sft_rows,
+        rl_val_rows=[],
+        rl_test_rows=rl_rows,
+        rl_meta=meta,
+    )
+    vlm_dir = _write_export(
+        tmp_path / "vlm_exp",
+        trainer="mlx-vlm",
+        fmt="jsonl",
+        sft_rows=sft_rows,
+        rl_val_rows=[],
+        rl_test_rows=rl_rows,
+        rl_meta=meta,
+    )
+    missing_detail = (
+        "MLX is not installed (No module named 'mlx'); "
+        "`uv sync --frozen --extra cuda` on a GPU, `--extra cpu` without one"
+    )
+    monkeypatch.setattr(
+        "chaos_to_model.adapters.accelerators.mlx_backend",
+        lambda: (False, missing_detail),
+    )
+    cfg = WorkspaceConfig(proxy=ProxyConfig(batch_size=1, iters=1))
+    with pytest.raises(ConfigError, match=r"--extra cuda.*--extra cpu"):
+        Proxy(tmp_path / "ws_text", cfg).run(text_dir)
+    with pytest.raises(ConfigError, match=r"--extra cuda.*--extra cpu"):
+        Proxy(tmp_path / "ws_vlm", cfg).run(vlm_dir)

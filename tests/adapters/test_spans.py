@@ -88,9 +88,9 @@ def test_hhem_loads_once_at_its_snapshot_and_scores_a_pair_at_a_time(monkeypatch
 
 def test_without_the_spans_extra_each_use_says_how_to_install_it(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "lettucedetect.detectors", None)
-    with pytest.raises(ConfigError, match="uv sync --extra spans"):
+    with pytest.raises(ConfigError, match="uv sync --extra spans --frozen"):
         spans.span_request(QUOTES, "How many?", ANSWER, "en", max_tokens=512)
     monkeypatch.setitem(sys.modules, "transformers", None)
-    with pytest.raises(ConfigError, match="uv sync --extra spans"):
+    with pytest.raises(ConfigError, match="uv sync --extra spans --frozen"):
         spans.load_hhem("vectara/hallucination_evaluation_model", "abc123")
     assert spans.lettucedetect_version() == "0.2.3"

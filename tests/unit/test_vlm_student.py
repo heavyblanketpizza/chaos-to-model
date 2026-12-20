@@ -97,14 +97,17 @@ class _FakeMx:
         self.cleared += 1
 
 
-def test_importing_vlm_student_does_not_import_mlx_or_mlx_vlm() -> None:
+def test_importing_mlx_adapters_does_not_import_mlx_packages() -> None:
     repo_src = Path(__file__).resolve().parents[2] / "src"
     code = (
         "import sys; "
-        "import chaos_to_model.adapters.vlm_student as mod; "
-        "assert 'mlx_vlm' not in sys.modules; "
+        "import chaos_to_model.adapters.student as st; "
+        "import chaos_to_model.adapters.vlm_student as vlm; "
+        "import chaos_to_model.adapters.mlx_embedding as emb; "
         "assert 'mlx' not in sys.modules; "
-        "assert hasattr(mod, 'VlmScorer')"
+        "assert 'mlx_lm' not in sys.modules; "
+        "assert 'mlx_vlm' not in sys.modules; "
+        "assert hasattr(st, 'MlxStudent') and hasattr(vlm, 'VlmScorer') and hasattr(emb, 'hub_snapshot')"
     )
     proc = subprocess.run(
         [sys.executable, "-c", code],
@@ -116,19 +119,99 @@ def test_importing_vlm_student_does_not_import_mlx_or_mlx_vlm() -> None:
     assert proc.returncode == 0, proc.stderr
 
 
-def test_missing_mlx_vlm_raises_descriptive_config_error(
+def test_blocked_mlx_raises_clean_config_error_across_all_mlx_adapters(tmp_path: Path) -> None:
+    repo_src = Path(__file__).resolve().parents[2] / "src"
+    code = (
+        "import importlib.abc, pathlib, sys\n"
+        "class BlockMlx(importlib.abc.MetaPathFinder):\n"
+        "    def find_spec(self, fullname, path=None, target=None):\n"
+        "        if fullname == 'mlx' or fullname.startswith('mlx.'):\n"
+        "            raise ModuleNotFoundError(f\"No module named '{fullname}'\", name=fullname)\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, BlockMlx())\n"
+        "from chaos_to_model.adapters.student import MlxStudent, Snapshot\n"
+        "from chaos_to_model.adapters.vlm_student import MlxVlmStudent, VlmSnapshot\n"
+        "from chaos_to_model.adapters.mlx_embedding import LastTokenEmbedder, load_embedder\n"
+        "from chaos_to_model.config import ProxyConfig\n"
+        "from chaos_to_model.core.errors import ConfigError\n"
+        f"root = pathlib.Path({str(tmp_path)!r})\n"
+        "def check(fn, label):\n"
+        "    try:\n"
+        "        fn()\n"
+        "    except ConfigError as err:\n"
+        "        msg = str(err)\n"
+        "        assert '--extra cuda' in msg and '--extra cpu' in msg, (label, msg)\n"
+        "        assert 'mlx-vlm is not installed' not in msg, (label, msg)\n"
+        "    else:\n"
+        "        raise AssertionError(f'{label} did not raise ConfigError')\n"
+        "check(lambda: MlxStudent().version(), 'student.version')\n"
+        "check(\n"
+        "    lambda: MlxStudent().tune(\n"
+        "        Snapshot('m', root, 'r'), [], adapters=root, config=ProxyConfig(), log=root/'a.log'\n"
+        "    ).__enter__(),\n"
+        "    'student.tune',\n"
+        ")\n"
+        "check(lambda: MlxVlmStudent().version(), 'vlm.version')\n"
+        "check(\n"
+        "    lambda: MlxVlmStudent().tune(\n"
+        "        VlmSnapshot('m', root, 'r'), [], adapters=root, config=ProxyConfig(), log=root/'b.log'\n"
+        "    ).__enter__(),\n"
+        "    'vlm.tune',\n"
+        ")\n"
+        "check(lambda: load_embedder('org/emb', None), 'load_embedder')\n"
+        "check(lambda: LastTokenEmbedder(root), 'LastTokenEmbedder')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        check=False,
+        capture_output=True,
+        text=True,
+        env={"PYTHONPATH": str(repo_src)},
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+
+
+def test_missing_or_broken_mlx_vlm_raises_descriptive_config_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def _missing(name: str) -> Any:
-        if name.startswith("mlx"):
-            raise ModuleNotFoundError(name)
-        raise AssertionError(f"unexpected import {name}")
+    monkeypatch.setattr(
+        "chaos_to_model.adapters.accelerators.mlx_backend",
+        lambda: (True, "mlx 0.32.4 on Device(gpu, 0)"),
+    )
+    real_import = __import__("importlib").import_module
 
-    monkeypatch.setattr("chaos_to_model.adapters.vlm_student.importlib.import_module", _missing)
-    with pytest.raises(ConfigError, match="mlx-vlm"):
+    def _missing_vlm(name: str) -> Any:
+        if name == "mlx_vlm":
+            raise ModuleNotFoundError("No module named 'mlx_vlm'", name="mlx_vlm")
+        if name == "mlx.core":
+            return _FakeMx()
+        return real_import(name)
+
+    monkeypatch.setattr("chaos_to_model.adapters.vlm_student.importlib.import_module", _missing_vlm)
+    with pytest.raises(ConfigError, match=r"uv sync --frozen --extra vlm"):
         MlxVlmStudent().version()
     with (
-        pytest.raises(ConfigError, match="mlx-vlm"),
+        pytest.raises(ConfigError, match=r"uv sync --frozen --extra vlm"),
+        MlxVlmStudent().tune(
+            VlmSnapshot(model="test/vlm", path=tmp_path, revision="abc"),
+            [],
+            adapters=tmp_path / "adapters",
+            config=ProxyConfig(iters=0),
+            log=tmp_path / "train.log",
+        ),
+    ):
+        pass
+
+    def _broken_cuda(name: str) -> Any:
+        if name == "mlx_vlm":
+            raise ImportError("libcuda.so.1: cannot open shared object file")
+        if name == "mlx.core":
+            return _FakeMx()
+        return real_import(name)
+
+    monkeypatch.setattr("chaos_to_model.adapters.vlm_student.importlib.import_module", _broken_cuda)
+    with (
+        pytest.raises(ConfigError, match=r"libcuda\.so\.1"),
         MlxVlmStudent().tune(
             VlmSnapshot(model="test/vlm", path=tmp_path, revision="abc"),
             [],
@@ -400,32 +483,21 @@ def test_vlm_scorer_loglik_drops_mask_and_slices_mm_token_type_ids_for_gemma4() 
     assert math.isfinite(scorer.loglik([{"role": "user", "content": "Q?"}], "ok", images=(png,)))
 
 
+def _zero_loss(*_args: Any, **_kwargs: Any) -> float:
+    return 0.0
+
+
 @dataclass
-class _FakeTrainingArgs:
+class _FakeSFTTrainConfig:
     batch_size: int
     iters: int
     steps_per_report: int
-    steps_per_eval: int
+    steps_per_eval: int | None
     steps_per_save: int
     max_seq_length: int
     adapter_file: str
     grad_checkpoint: bool
-    learning_rate: float
-
-
-class _FakeVisionDataset:
-    def __init__(
-        self,
-        dataset: list[dict[str, Any]],
-        config: dict[str, Any],
-        processor: Any,
-        *,
-        train_on_completions: bool = False,
-    ) -> None:
-        self.dataset = dataset
-        self.config = config
-        self.processor = processor
-        self.train_on_completions = train_on_completions
+    train_on_completions: bool
 
 
 def _install_fake_runtime(
@@ -434,8 +506,12 @@ def _install_fake_runtime(
     model_factory: Any,
     fake_mx: _FakeMx,
     reply_text: str,
-    lora_train: Any | None = None,
+    trainer_cls: Any | None = None,
 ) -> None:
+    monkeypatch.setattr(
+        "chaos_to_model.adapters.accelerators.mlx_backend",
+        lambda: (True, "mlx 0.32.4 on Device(gpu, 0)"),
+    )
     vlm_mod = ModuleType("mlx_vlm")
     vlm_mod.load = lambda _path: (  # type: ignore[attr-defined]
         model_factory(),
@@ -453,22 +529,22 @@ def _install_fake_runtime(
     monkeypatch.setitem(sys.modules, "mlx_vlm", vlm_mod)
     monkeypatch.setitem(sys.modules, "mlx_vlm.prompt_utils", prompt_mod)
     monkeypatch.setitem(sys.modules, "mlx.core", mx_mod)
-    if lora_train is None:
+    if trainer_cls is None:
         monkeypatch.setitem(sys.modules, "mlx.optimizers", None)  # type: ignore[arg-type]
+        monkeypatch.setitem(sys.modules, "mlx_vlm.trainer", None)  # type: ignore[arg-type]
         return
-    lora_mod = ModuleType("mlx_vlm.lora")
-    lora_mod.train = lora_train  # type: ignore[attr-defined]
-    lora_mod.TrainingArgs = _FakeTrainingArgs  # type: ignore[attr-defined]
-    lora_mod.VisionDataset = _FakeVisionDataset  # type: ignore[attr-defined]
-    lora_mod.find_all_linear_names = lambda _target: ["q_proj", "v_proj"]  # type: ignore[attr-defined]
-    lora_mod.get_peft_model = lambda model, _modules, **_kwargs: model  # type: ignore[attr-defined]
+    trainer_mod = ModuleType("mlx_vlm.trainer")
+    trainer_mod.Trainer = trainer_cls  # type: ignore[attr-defined]
+    trainer_mod.SFTTrainConfig = _FakeSFTTrainConfig  # type: ignore[attr-defined]
+    trainer_mod.find_all_linear_names = lambda _target: ["q_proj", "v_proj"]  # type: ignore[attr-defined]
+    trainer_mod.get_peft_model = lambda model, _modules, **_kwargs: model  # type: ignore[attr-defined]
     optim_mod = ModuleType("mlx.optimizers")
     optim_mod.Adam = lambda learning_rate: SimpleNamespace(learning_rate=learning_rate)  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "mlx_vlm.lora", lora_mod)
+    monkeypatch.setitem(sys.modules, "mlx_vlm.trainer", trainer_mod)
     monkeypatch.setitem(sys.modules, "mlx.optimizers", optim_mod)
 
 
-def test_tune_falls_back_to_eval_only_when_iters_zero_rows_empty_or_lora_missing(
+def test_tune_runs_eval_only_when_iters_zero_or_rows_empty_and_raises_when_trainer_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_mx = _FakeMx()
@@ -508,15 +584,13 @@ def test_tune_falls_back_to_eval_only_when_iters_zero_rows_empty_or_lora_missing
     assert not (adapters_b / ADAPTERS).exists()
 
     adapters_c, log_c = tmp_path / "adapters_c", tmp_path / "c.log"
-    with MlxVlmStudent().tune(snap, rows, adapters=adapters_c, config=ProxyConfig(iters=5), log=log_c) as (
-        scorer,
-        training,
+    with (
+        pytest.raises(ConfigError, match=r"LoRA trainer is unavailable.*uv sync --frozen --extra vlm"),
+        MlxVlmStudent().tune(snap, rows, adapters=adapters_c, config=ProxyConfig(iters=5), log=log_c),
     ):
-        assert isinstance(scorer, VlmScorer)
-        assert training == VlmTraining(loss=None, tokens=0)
-    assert "unavailable" in log_c.read_text(encoding="utf-8")
-    assert eval_calls == 3
-    assert fake_mx.cleared == 3
+        pass
+    assert eval_calls == 2
+    assert fake_mx.cleared == 2
 
 
 def test_tune_runs_lora_writes_adapters_parses_metrics_and_cleans_temp_images(
@@ -547,37 +621,52 @@ def test_tune_runs_lora_writes_adapters_parses_metrics_and_cleans_temp_images(
 
     model_instance = _FakeModel()
 
-    def _fake_train(  # noqa: PLR0913
-        *,
-        model: Any,
-        optimizer: Any,
-        train_dataset: _FakeVisionDataset,
-        val_dataset: Any,
-        args: _FakeTrainingArgs,
-        train_on_completions: bool,
-    ) -> None:
-        del optimizer, val_dataset
-        assert train_on_completions is True
-        assert len(train_dataset.dataset) == 2
-        _FakeLayer.__call__ = lambda _self, x: x  # type: ignore[method-assign]
-        for item in train_dataset.dataset[0]["images"]:
-            path = Path(item)
-            assert path.is_file()
-            assert path.read_bytes() == png
-            seen_train_images.append(path)
-        sys.stdout.write(
-            "Iter 1: Train loss \x1b[92m0.85000000\x1b[0m, Learning Rate 1.000e-05, Trained Tokens 64\n"
-            "Iter 2: Train loss \x1b[92m0.42000000\x1b[0m, Learning Rate 1.000e-05, Trained Tokens 128\n"
-        )
-        Path(args.adapter_file).write_bytes(b"lora-weights")
-        assert model is model_instance
+    class _FakeTrainer:
+        def __init__(  # noqa: PLR0913
+            self,
+            model: Any,
+            args: _FakeSFTTrainConfig,
+            *,
+            task: str,
+            algorithm: str,
+            train_dataset: list[dict[str, Any]],
+            processing_class: Any,
+            optimizer: Any,
+            training_callback: Any,
+            seed: int,
+        ) -> None:
+            del processing_class, optimizer
+            assert model is model_instance
+            assert (task, algorithm, seed) == ("vlm", "sft", 0)
+            assert args.train_on_completions is True
+            assert args.batch_size == 1, "mixed 1-image + 1-text rows clamp batch_size to fit a media group"
+            assert args.grad_checkpoint is True
+            assert len(train_dataset) == 2
+            self.args = args
+            self.train_dataset = train_dataset
+            self.callback = training_callback
+            self.task = SimpleNamespace(loss=_zero_loss)
+
+        def train(self) -> dict[str, Any]:
+            _FakeLayer.__call__ = lambda _self, x: x  # type: ignore[method-assign]
+            for item in self.train_dataset[0]["images"]:
+                path = Path(item)
+                assert path.is_file()
+                assert path.read_bytes() == png
+                seen_train_images.append(path)
+            sys.stdout.write("Training (iteration 1):\ntrain_loss=0.85, trained_tokens=64\n")
+            sys.stderr.write("Training: 100%|####| 2/2\n")
+            self.callback.on_train_loss_report({"iteration": 1, "train_loss": 0.85, "trained_tokens": 64})
+            self.callback.on_train_loss_report({"iteration": 2, "train_loss": 0.42, "trained_tokens": 128})
+            Path(self.args.adapter_file).write_bytes(b"lora-weights")
+            return {"iteration": 2, "train_loss": 0.42, "trained_tokens": 128}
 
     _install_fake_runtime(
         monkeypatch,
         model_factory=lambda: model_instance,
         fake_mx=fake_mx,
         reply_text="tuned",
-        lora_train=_fake_train,
+        trainer_cls=_FakeTrainer,
     )
 
     snap = VlmSnapshot(model="test/vlm", path=tmp_path, revision="rev")
@@ -612,133 +701,97 @@ def test_tune_runs_lora_writes_adapters_parses_metrics_and_cleans_temp_images(
         assert (adapters / ADAPTERS).read_bytes() == b"lora-weights"
         assert scorer.reply([{"role": "user", "content": "Q?"}], 16) == "tuned"
 
-    assert "Train loss" in log.read_text(encoding="utf-8")
+    log_text = log.read_text(encoding="utf-8")
+    assert "train_loss=0.85" in log_text
+    assert "Training: 100%" in log_text
     assert fake_mx.cleared == 1
 
 
-def _install_fake_loss_ops(monkeypatch: pytest.MonkeyPatch) -> None:
+def _install_fake_pad_op() -> None:
     def _pad(arr: _FakeArray, pad_width: Any, constant_values: float = 0) -> _FakeArray:
         return _FakeArray(np.pad(arr.data, pad_width, constant_values=constant_values))
 
-    def _sum(arr: _FakeArray, axis: int | None = None) -> _FakeArray:
-        return _FakeArray(np.sum(arr.data, axis=axis))
-
-    def _minimum(a: _FakeArray | int, b: _FakeArray | int) -> _FakeArray:
-        lhs = a.data if isinstance(a, _FakeArray) else a
-        rhs = b.data if isinstance(b, _FakeArray) else b
-        return _FakeArray(np.minimum(lhs, rhs))
-
-    def _maximum(a: _FakeArray | int, b: _FakeArray | int) -> _FakeArray:
-        lhs = a.data if isinstance(a, _FakeArray) else a
-        rhs = b.data if isinstance(b, _FakeArray) else b
-        return _FakeArray(np.maximum(lhs, rhs))
-
-    def _arange(n: int) -> _FakeArray:
-        return _FakeArray(np.arange(n))
-
-    def _cross_entropy(logits: _FakeArray, _labels: _FakeArray) -> _FakeArray:
-        return _FakeArray(np.ones((logits.shape[0], logits.shape[1]), dtype=np.float32))
-
     mx_mod = sys.modules["mlx.core"]
     mx_mod.pad = _pad  # type: ignore[attr-defined]
-    mx_mod.sum = _sum  # type: ignore[attr-defined]
-    mx_mod.minimum = _minimum  # type: ignore[attr-defined]
-    mx_mod.maximum = _maximum  # type: ignore[attr-defined]
-    mx_mod.arange = _arange  # type: ignore[attr-defined]
-
-    nn_mod = ModuleType("mlx.nn")
-    nn_mod.losses = SimpleNamespace(cross_entropy=_cross_entropy)  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "mlx.nn", nn_mod)
 
 
-def test_tune_passes_gemma4_loss_fn_that_drops_mask_and_aligns_mm_token_type_ids(
+def test_tune_wraps_gemma4_task_loss_to_normalize_pixels_and_align_mm_token_type_ids(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_mx = _FakeMx()
-    captured_loss_fn: list[Any] = []
-    forward_calls: list[tuple[list[list[int]], Any, list[list[int]], tuple[int, ...]]] = []
+    observed_batches: list[tuple[list[list[int]], tuple[int, ...]]] = []
 
     class _FakeGemma4:
         def __init__(self) -> None:
             self.config = {"model_type": "gemma4"}
-
-        def __call__(
-            self,
-            input_ids: _FakeArray,
-            pixel_values: Any,
-            attention_mask: Any,
-            **extra: Any,
-        ) -> Any:
-            forward_calls.append(
-                (
-                    input_ids.tolist(),
-                    attention_mask,
-                    extra["mm_token_type_ids"].tolist(),
-                    pixel_values.shape,
-                )
-            )
-            logits = np.zeros((1, input_ids.shape[1], 8), dtype=np.float32)
-            return SimpleNamespace(logits=_FakeArray(logits))
 
         def eval(self) -> None:
             pass
 
     model_instance = _FakeGemma4()
 
-    def _fake_train(  # noqa: PLR0913
-        *,
-        model: Any,
-        optimizer: Any,
-        train_dataset: _FakeVisionDataset,
-        val_dataset: Any,
-        args: _FakeTrainingArgs,
-        train_on_completions: bool,
-        loss_fn: Any = None,
-    ) -> None:
-        del optimizer, train_dataset, val_dataset, args, train_on_completions
-        assert loss_fn is not None
-        captured_loss_fn.append(loss_fn)
-        # Simulate iterate_batches right-padding input_ids (len 6) beyond mm_token_type_ids (len 4)
-        # and stacking a same-resolution 2-image tensor into 5D (1, 2, 3, 4, 4)
-        batch = {
-            "input_ids": _FakeArray([[1, 2, 3, 4, 0, 0]]),
-            "attention_mask": _FakeArray([[1, 1, 1, 1, 0, 0]]),
-            "completion_mask": _FakeArray([[0, 0, 1, 1, 0, 0]]),
-            "mm_token_type_ids": _FakeArray([[1, 0, 0, 0]]),
-            "pixel_values": _FakeArray(np.zeros((1, 2, 3, 4, 4), dtype=np.float32)),
-        }
-        loss = loss_fn(model, batch, train_on_completions=True)
-        assert loss.item() == pytest.approx(1.0)
+    def _base_loss(model: Any, batch: Mapping[str, Any]) -> tuple[_FakeArray, dict[str, int]]:
+        assert model is model_instance
+        observed_batches.append((batch["mm_token_type_ids"].tolist(), batch["pixel_values"].shape))
+        return _FakeArray(1.0), {"num_tokens": 3, "weight": 3}
+
+    class _FakeTrainer:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            self.task = SimpleNamespace(loss=_base_loss)
+
+        def train(self) -> dict[str, Any]:
+            # 1) mm_token_type_ids shorter than seq_len (=5) -> padded to 5; 5D pixels -> 4D
+            batch_short = {
+                "input_ids": _FakeArray([[1, 2, 3, 4, 0, 0]]),
+                "attention_mask": _FakeArray([[1, 1, 1, 1, 0, 0]]),
+                "mm_token_type_ids": _FakeArray([[1, 0, 0, 0]]),
+                "pixel_values": _FakeArray(np.zeros((1, 2, 3, 4, 4), dtype=np.float32)),
+            }
+            # 2) mm_token_type_ids longer than seq_len (=5) -> sliced to 5
+            batch_long = {
+                "input_ids": _FakeArray([[1, 2, 3, 4, 5, 6]]),
+                "attention_mask": _FakeArray([[1, 1, 1, 1, 1, 1]]),
+                "mm_token_type_ids": _FakeArray([[1, 1, 0, 0, 0, 0]]),
+                "pixel_values": _FakeArray(np.zeros((2, 3, 4, 4), dtype=np.float32)),
+            }
+            loss_a, _ = self.task.loss(model_instance, batch_short)
+            loss_b, _ = self.task.loss(model_instance, batch_long)
+            assert loss_a.item() == pytest.approx(1.0)
+            assert loss_b.item() == pytest.approx(1.0)
+            return {"iteration": 1, "train_loss": 1.0, "trained_tokens": 6}
 
     _install_fake_runtime(
         monkeypatch,
         model_factory=lambda: model_instance,
         fake_mx=fake_mx,
         reply_text="ok",
-        lora_train=_fake_train,
+        trainer_cls=_FakeTrainer,
     )
-    _install_fake_loss_ops(monkeypatch)
+    _install_fake_pad_op()
 
     snap = VlmSnapshot(model="test/gemma4", path=tmp_path, revision="rev")
     rows = [[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]]
     with MlxVlmStudent().tune(
         snap, rows, adapters=tmp_path / "adapters", config=ProxyConfig(iters=1), log=tmp_path / "train.log"
-    ):
-        pass
+    ) as (_, training):
+        assert training.loss == pytest.approx(1.0)
+        assert training.tokens == 6
 
-    assert len(captured_loss_fn) == 1
-    assert forward_calls == [([[1, 2, 3, 4, 0]], None, [[1, 0, 0, 0, 0]], (2, 3, 4, 4))]
+    assert observed_batches == [
+        ([[1, 0, 0, 0, 0]], (2, 3, 4, 4)),
+        ([[1, 1, 0, 0, 0]], (2, 3, 4, 4)),
+    ]
 
 
 def test_tune_flattens_multi_image_pixel_values_lists_and_restores_collator(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_mx = _FakeMx()
-    orig_calls: list[Any] = []
+    orig_calls: list[tuple[Any, str]] = []
     seen_inside: list[Any] = []
 
-    def _orig_collate(values: Sequence[Any]) -> str:
-        orig_calls.append(values)
+    def _orig_collate(values: Sequence[Any], name: str) -> str:
+        orig_calls.append((values, name))
         return "stacked"
 
     class _FakeModel:
@@ -748,30 +801,27 @@ def test_tune_flattens_multi_image_pixel_values_lists_and_restores_collator(
         def eval(self) -> None:
             pass
 
-    def _fake_train(  # noqa: PLR0913
-        *,
-        model: Any,
-        optimizer: Any,
-        train_dataset: _FakeVisionDataset,
-        val_dataset: Any,
-        args: _FakeTrainingArgs,
-        train_on_completions: bool,
-    ) -> None:
-        del model, optimizer, train_dataset, val_dataset, args, train_on_completions
-        collate = sys.modules["mlx_vlm.lora"]._collate_arrays
-        seen_inside.append(collate([["img_a", "img_b"]]))
-        seen_inside.append(collate(["single"]))
+    runtime_mod = ModuleType("mlx_vlm.trainer.vlm.cross_entropy.runtime")
+    runtime_mod._collate_feature = _orig_collate  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mlx_vlm.trainer.vlm.cross_entropy.runtime", runtime_mod)
+
+    class _FakeTrainer:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            self.task = SimpleNamespace(loss=_zero_loss)
+
+        def train(self) -> dict[str, Any]:
+            collate = sys.modules["mlx_vlm.trainer.vlm.cross_entropy.runtime"]._collate_feature
+            seen_inside.append(collate([["img_a", "img_b"]], "pixel_values"))
+            seen_inside.append(collate(["single"], "pixel_values"))
+            return {"iteration": 1, "train_loss": 0.5, "trained_tokens": 10}
 
     _install_fake_runtime(
         monkeypatch,
         model_factory=_FakeModel,
         fake_mx=fake_mx,
         reply_text="ok",
-        lora_train=_fake_train,
+        trainer_cls=_FakeTrainer,
     )
-    lora_mod = sys.modules["mlx_vlm.lora"]
-    lora_mod._collate_arrays = _orig_collate  # type: ignore[attr-defined]
-    _fake_train.__module__ = lora_mod.__name__
 
     snap = VlmSnapshot(model="test/vlm", path=tmp_path, revision="rev")
     rows = [[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]]
@@ -781,5 +831,5 @@ def test_tune_flattens_multi_image_pixel_values_lists_and_restores_collator(
         pass
 
     assert seen_inside == [["img_a", "img_b"], "stacked"]
-    assert orig_calls == [["single"]]
-    assert lora_mod._collate_arrays is _orig_collate
+    assert orig_calls == [(["single"], "pixel_values")]
+    assert runtime_mod._collate_feature is _orig_collate

@@ -2,21 +2,18 @@
 # pyright: reportMissingTypeStubs=false, reportUnknownParameterType=false, reportMissingParameterType=false
 
 import gc
+import importlib
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
-import mlx.core as mx
 import numpy as np
-from mlx_lm import generate, load
-from mlx_lm.lora import CONFIG_DEFAULTS, train_model
-from mlx_lm.models.cache import make_prompt_cache
-from mlx_lm.tuner.callbacks import TrainingCallback
 
+from chaos_to_model.adapters.accelerators import require_mlx
 from chaos_to_model.adapters.mlx_embedding import hub_snapshot
 from chaos_to_model.config import ProxyConfig
 from chaos_to_model.core.errors import ConfigError
@@ -26,6 +23,7 @@ type Row = Sequence[Message] | str
 ADAPTERS = "adapters.safetensors"
 PREFILL = 2048
 REPORT_EVERY = 10
+_INSTALL = "`uv sync --frozen --extra cuda` on a GPU, or `--extra cpu` without one"
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,17 +39,61 @@ class Training:
     tokens: int
 
 
+@dataclass(frozen=True, slots=True)
+class _MlxLmRuntime:
+    mx: Any
+    generate: Callable[..., Any]
+    load: Callable[..., Any]
+    config_defaults: Mapping[str, Any]
+    train_model: Callable[..., Any]
+    make_prompt_cache: Callable[..., Any]
+
+
+def _import_runtime() -> _MlxLmRuntime:
+    require_mlx("the proxy student")
+    try:
+        mx = importlib.import_module("mlx.core")
+        mlx_lm = importlib.import_module("mlx_lm")
+        lora = importlib.import_module("mlx_lm.lora")
+        cache = importlib.import_module("mlx_lm.models.cache")
+    except (ImportError, OSError) as error:
+        raise ConfigError(f"the proxy student needs MLX and mlx-lm ({error}); run {_INSTALL}") from error
+    return _MlxLmRuntime(
+        mx=mx,
+        generate=mlx_lm.generate,
+        load=mlx_lm.load,
+        config_defaults=lora.CONFIG_DEFAULTS,
+        train_model=lora.train_model,
+        make_prompt_cache=cache.make_prompt_cache,
+    )
+
+
 class Scorer:
-    def __init__(self, model: Any, tokenizer: Any) -> None:  # noqa: ANN401
+    def __init__(
+        self,
+        model: Any,  # noqa: ANN401
+        tokenizer: Any,  # noqa: ANN401
+        *,
+        runtime: _MlxLmRuntime | None = None,
+    ) -> None:
         self._model = model
         self._tokenizer = tokenizer
         self._stops: set[int] = set(tokenizer.eos_token_ids)
+        self._runtime = runtime
+
+    def _rt(self) -> _MlxLmRuntime:
+        if self._runtime is None:
+            self._runtime = _import_runtime()
+        return self._runtime
 
     def reply(self, messages: Sequence[Message], max_tokens: int) -> str:
+        runtime = self._rt()
         prompt = render(self._tokenizer, messages, prompt=True)
-        return str(generate(self._model, self._tokenizer, prompt, max_tokens=max_tokens))
+        return str(runtime.generate(self._model, self._tokenizer, prompt, max_tokens=max_tokens))
 
     def loglik(self, messages: Sequence[Message], answer: str) -> float:
+        runtime = self._rt()
+        mx = runtime.mx
         prompt = render(self._tokenizer, messages, prompt=True)
         full = render(self._tokenizer, [*messages, {"role": "assistant", "content": answer}], prompt=False)
         if full[: len(prompt)] != prompt:
@@ -61,7 +103,7 @@ class Scorer:
         target = full[len(prompt) :]
         end = next((index for index, token in enumerate(target) if token in self._stops), len(target) - 1)
         target = target[: end + 1]
-        cache = make_prompt_cache(self._model)
+        cache = runtime.make_prompt_cache(self._model)
         context = prompt[:-1]
         for start in range(0, len(context), PREFILL):
             self._model(mx.array(context[start : start + PREFILL])[None], cache=cache)
@@ -74,7 +116,11 @@ class Scorer:
 
 class MlxStudent:
     def version(self) -> str:
-        return f"mlx-lm {version('mlx-lm')}"
+        require_mlx("the proxy student")
+        try:
+            return f"mlx-lm {version('mlx-lm')}"
+        except PackageNotFoundError as error:
+            raise ConfigError(f"mlx-lm is not installed; run {_INSTALL} to run proxy evaluation") from error
 
     def snapshot(self, model: str, revision: str | None) -> Snapshot:
         path = hub_snapshot(model, revision, what="the student")
@@ -91,13 +137,14 @@ class MlxStudent:
         log: Path,
         on_step: Callable[[int], None] | None = None,
     ) -> Generator[tuple[Scorer, Training]]:
-        loaded = load(str(snapshot.path))
+        runtime = _import_runtime()
+        loaded = runtime.load(str(snapshot.path))
         model: Any = loaded[0]
         tokenizer = loaded[1]
         rendered = sorted((_example(tokenizer, row) for row in rows), key=lambda example: len(example[0]))
         args = SimpleNamespace(
             **{
-                **CONFIG_DEFAULTS,
+                **runtime.config_defaults,
                 "model": str(snapshot.path),
                 "data": f"{len(rows):,} rows rendered by chaos-to-model",
                 "train": True,
@@ -121,16 +168,19 @@ class MlxStudent:
         np.random.seed(config.seed)  # noqa: NPY002
         try:
             with log.open("w", encoding="utf-8") as written, redirect_stdout(written):
-                train_model(args, model, _Examples(rendered), _Examples([]), progress)
+                runtime.train_model(args, model, _Examples(rendered), _Examples([]), progress)
         finally:
             layer.__call__ = call
         model.eval()
         try:
-            yield Scorer(model, tokenizer), Training(loss=progress.loss, tokens=progress.tokens)
+            yield (
+                Scorer(model, tokenizer, runtime=runtime),
+                Training(loss=progress.loss, tokens=progress.tokens),
+            )
         finally:
             del model
             gc.collect()
-            mx.clear_cache()
+            runtime.mx.clear_cache()
 
 
 def render(tokenizer: Any, messages: Sequence[Message], *, prompt: bool) -> list[int]:  # noqa: ANN401
@@ -155,7 +205,7 @@ class _Examples(list[tuple[list[int], int]]):
         return example
 
 
-class _Progress(TrainingCallback):
+class _Progress:
     def __init__(self, on_step: Callable[[int], None] | None) -> None:
         self._on_step = on_step
         self.loss: float | None = None
@@ -166,3 +216,6 @@ class _Progress(TrainingCallback):
         self.tokens = int(train_info["trained_tokens"])
         if self._on_step is not None:
             self._on_step(int(train_info["iteration"]))
+
+    def on_val_loss_report(self, val_info: dict[str, Any]) -> None:
+        del val_info

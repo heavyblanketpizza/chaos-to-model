@@ -1,23 +1,46 @@
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 
+import importlib
 from pathlib import Path
 from typing import Any
 
-import mlx.core as mx
 from huggingface_hub import snapshot_download
 from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
-from mlx_lm import load
-from mlx_lm.utils import DEFAULT_ALLOW_PATTERNS
 
+from chaos_to_model.adapters.accelerators import require_mlx
 from chaos_to_model.adapters.embedding_server import Embedding
 from chaos_to_model.core.errors import ConfigError
 
 MAX_TOKENS = 8192
 END = "<|endoftext|>"
+_DEFAULT_ALLOW_PATTERNS = (
+    "*.json",
+    "model*.safetensors",
+    "*.py",
+    "tokenizer.model",
+    "*.tiktoken",
+    "tiktoken.model",
+    "*.txt",
+    "*.jsonl",
+    "*.jinja",
+)
+_INSTALL = "`uv sync --frozen --extra cuda` on a GPU, or `--extra cpu` without one"
+
+
+def _import_runtime() -> tuple[Any, Any]:
+    require_mlx("the embedding model")
+    try:
+        mx = importlib.import_module("mlx.core")
+        mlx_lm = importlib.import_module("mlx_lm")
+    except (ImportError, OSError) as error:
+        raise ConfigError(f"the embedding model needs MLX and mlx-lm ({error}); run {_INSTALL}") from error
+    return mx, mlx_lm.load
 
 
 class LastTokenEmbedder:
     def __init__(self, path: Path) -> None:
+        mx, load = _import_runtime()
+        self._mx: Any = mx
         loaded = load(str(path))
         self._model: Any = loaded[0]
         self._tokenizer: Any = loaded[1]
@@ -34,6 +57,7 @@ class LastTokenEmbedder:
         return ids
 
     def __call__(self, text: str) -> Embedding:
+        mx = self._mx
         ids = self.tokens(text)
         last = self._model.model(mx.array([ids]))[0, -1].astype(mx.float32)
         vector = last / mx.linalg.norm(last)
@@ -42,6 +66,7 @@ class LastTokenEmbedder:
 
 
 def load_embedder(model: str, revision: str | None) -> LastTokenEmbedder:
+    require_mlx("the embedding model")
     return LastTokenEmbedder(hub_snapshot(model, revision, what="the embedding model"))
 
 
@@ -49,10 +74,10 @@ def hub_snapshot(model: str, revision: str | None, *, what: str) -> Path:
     try:
         try:
             path = snapshot_download(
-                model, revision=revision, allow_patterns=DEFAULT_ALLOW_PATTERNS, local_files_only=True
+                model, revision=revision, allow_patterns=list(_DEFAULT_ALLOW_PATTERNS), local_files_only=True
             )
         except LocalEntryNotFoundError:
-            path = snapshot_download(model, revision=revision, allow_patterns=DEFAULT_ALLOW_PATTERNS)
+            path = snapshot_download(model, revision=revision, allow_patterns=list(_DEFAULT_ALLOW_PATTERNS))
     except (HfHubHTTPError, OSError) as error:
         raise ConfigError(f"cannot get {what} {model!r} from the Hugging Face Hub: {error}") from None
     return Path(path)
