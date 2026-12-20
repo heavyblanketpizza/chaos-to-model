@@ -397,10 +397,10 @@ def test_verify_scene_full_compact_narrow_signed_unsigned_overflow_and_reveal(
 
     # Full, compact, and narrow layouts render cleanly for both signed and unsigned states
     for width, height, signed_badge, unsigned_badge in (
-        (VERIFY_FULL_W, VERIFY_FULL_H, "ED25519 VERIFIED", "SHA-256 VERIFIED"),
-        (100, 28, "ED25519 VERIFIED", "SHA-256 VERIFIED"),
-        (VERIFY_MIN_W, VERIFY_MIN_H, "ED25519 VERIFIED", "SHA-256 VERIFIED"),
-        (60, 20, "ED25519 OK", "SHA-256 OK"),
+        (VERIFY_FULL_W, VERIFY_FULL_H, "ECDSA VERIFIED", "SHA-256 VERIFIED"),
+        (100, 28, "ECDSA VERIFIED", "SHA-256 VERIFIED"),
+        (VERIFY_MIN_W, VERIFY_MIN_H, "ECDSA VERIFIED", "SHA-256 VERIFIED"),
+        (60, 20, "ECDSA OK", "SHA-256 OK"),
     ):
         signed_canvas = render_verify(signed_state, width=width, height=height)
         unsigned_canvas = render_verify(unsigned_state, width=width, height=height)
@@ -413,7 +413,7 @@ def test_verify_scene_full_compact_narrow_signed_unsigned_overflow_and_reveal(
         signed_txt = signed_canvas.text()
         unsigned_txt = unsigned_canvas.text()
         assert signed_badge in signed_txt
-        assert "SHA-256 · Ed25519" in signed_txt
+        assert "SHA-256 · ECDSA" in signed_txt
         assert unsigned_badge in unsigned_txt
         assert "SHA-256 INTEGRITY" in unsigned_txt
 
@@ -554,7 +554,7 @@ def test_cli_verify_plain_deck_still_signed_unsigned_and_tampered(
     assert signed_deck.exit_code == 0, signed_deck.output
     signed_out = unstyle(signed_deck.output)
     assert "VERIFY & AUDIT" in signed_out
-    assert "ED25519 VERIFIED" in signed_out
+    assert "ECDSA VERIFIED" in signed_out
 
     # --deck --still on unsigned export
     unsigned_deck = _CLI.invoke(
@@ -589,7 +589,7 @@ def test_verify_still_and_play_verify_still_emit_clean_ansi() -> None:
         languages={"en": 2048},
     )
 
-    for signed_by, expected_badge in ((base_state.signed_by, "ED25519 VERIFIED"), (None, "SHA-256 VERIFIED")):
+    for signed_by, expected_badge in ((base_state.signed_by, "ECDSA VERIFIED"), (None, "SHA-256 VERIFIED")):
         state = replace(base_state, signed_by=signed_by, signature_bytes=128 if signed_by else 0)
 
         buf_still = io.StringIO()
@@ -684,7 +684,7 @@ def test_browse_verify_key_handling_quit_back_and_show(monkeypatch: pytest.Monke
     out_quit, plain_quit = _drive([None, "q"], allow_back=True, allow_show=True)
     assert out_quit == "quit"
     assert "VERIFY & AUDIT" in plain_quit
-    assert "ED25519 VERIFIED" in plain_quit
+    assert "ECDSA VERIFIED" in plain_quit
 
     out_back, plain_back = _drive(["b"], allow_back=True, allow_show=False)
     assert out_back == "back"

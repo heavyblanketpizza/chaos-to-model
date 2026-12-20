@@ -243,7 +243,7 @@ def _render_full(
     _draw_toast(scr, opts.toast_text)
 
     pos_tag = f" · row {snap.row_index + 1}/{snap.row_total}" if snap.row_total >= _MULTI_ROW_MIN else ""
-    sig_tag = "Ed25519" if snap.signed else "local"
+    sig_tag = "ECDSA P-256" if snap.signed else "local"
     mode_tag = "KITTY/ITERM" if opts.inline_images else "SSH UNICODE"
     cv.draw_status_bar(
         scr,
@@ -351,7 +351,7 @@ def _draw_full_crown_bays(scr: cv.DeckCanvas, frame: _FullFrame) -> None:
     scr.put(31, 4, " 17-STAGE FM RAIL · ING..JDG ", pal.DIM, pal.BG)
     scr.rput(95, 4, f" {cv.fit(snap.route_short, 24)} ", pal.DIM, pal.BG)
     scr.put(104, 4, cv.fit(f" FOLIO LCD · {snap.printed_page} ", 24), pal.DIM, pal.BG)
-    deck_leg = " TAPE DECK · Ed25519 " if snap.signed else " TAPE DECK · LOCAL "
+    deck_leg = " TAPE DECK · ECDSA " if snap.signed else " TAPE DECK · LOCAL "
     scr.put(135, 4, deck_leg, pal.DIM, pal.BG)
 
 
@@ -703,7 +703,7 @@ def _draw_full_lineage(
         )
 
     scr.hline(2, 41, 92, "─", pal.LINE, pal.PANEL)
-    signer_lbl = f"Ed25519 signer {snap.signer}" if snap.signed else "local workspace (unsigned)"
+    signer_lbl = f"ECDSA P-256 signer {snap.signer}" if snap.signed else "local workspace (unsigned)"
     sha_lbl = f"{snap.doc_sha256[:12]}…" if snap.doc_sha256 else snap.row_id
     scr.put(3, 42, cv.fit(f"{signer_lbl} · sha256 {sha_lbl}", 56), pal.DIM, pal.PANEL)
     hops_ready = settled or t >= _T_REELS_LOCKED

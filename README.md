@@ -113,7 +113,7 @@ exports/research/765e2d3f08f89a2b/
 ├── disclosure.json        where the data came from and how it was built
 ├── decontamination.json   proof that training text and images were checked for test leaks
 ├── manifest.json          every file with its size and SHA-256 hash
-└── model.sig              your Ed25519 signature over the whole folder
+└── model.sig              your ECDSA P-256 signature over the whole folder
 ```
 
 That tree comes from a real export, with `assets/` added when vision rows ship. On the 6 November 2026 text benchmark, 12 files in Korean, English, and French became 3,159 passages, 24,033 Q&A pairs, 3,623 preference pairs, and 10,105 checked tasks. Vision exports pack directly for `mlx-vlm`, `trl`, `verl`, and `openai`, and screen both text and images for test leaks before signing.
@@ -193,9 +193,9 @@ Use `plan` instead of `run` to preview GPU picks and cost before booting a pod.
 | Write | `c2m judge` | Grade Q&A pairs against evidence with another model family |
 | Write | `c2m calibrate` | Label pairs yourself so `c2m` can score the judge against you |
 | Write | `c2m quality` (`label`, `train`, `classifiers`) | Score chunks and train a local 0 to 5 quality classifier |
-| Export | `c2m keygen` | Create your Ed25519 signing key pair once |
+| Export | `c2m keygen` | Create your ECDSA P-256 signing key pair once |
 | Export | `c2m export PROFILE` | Write Parquet shards, cards, leak report, manifest, and signature |
-| Export | `c2m verify EXPORT_DIR [--deck/--plain]` | Check every file hash and Ed25519 signature (Signal Deck audit console or plain output) |
+| Export | `c2m verify EXPORT_DIR [--deck/--plain]` | Check every file hash and ECDSA P-256 signature (Signal Deck audit console or plain output) |
 | Export | `c2m proxy EXPORT [OTHER]` | Tune a small student on `sft/` and score it on held-out works |
 | Export | `c2m proxy-arms FIG CAP PAGE` | Compare figure-crop, caption-only, and full-page vision exports |
 | Export | `c2m serve-embeddings` | Serve the local MLX embedding model for semantic leak checks |

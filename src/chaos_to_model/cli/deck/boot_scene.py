@@ -119,9 +119,9 @@ def default_boot_checks(info: BootRuntimeInfo | None = None) -> tuple[BootCheck,
         else "cross-family grounding judge · 3 votes per pair"
     )
     signer_detail = (
-        f"Ed25519 key {cfg.signer_fp[:16]}… · deterministic manifest + model.sig"
+        f"ECDSA P-256 key {cfg.signer_fp[:16]}… · deterministic manifest + model.sig"
         if cfg.signer_fp
-        else "Ed25519 detached signature · deterministic manifest + model.sig"
+        else "ECDSA P-256 detached signature · deterministic manifest + model.sig"
     )
 
     return (

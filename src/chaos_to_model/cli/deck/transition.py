@@ -2862,19 +2862,19 @@ def _paint_verify_crest(out: cv.DeckCanvas, proof: Rect, center: tuple[int, int]
     frame_col = pal.mix(pal.BG, pal.TEAL, env * 0.65)
     px, _py, pw, ph = proof
     if pw >= _VERIFY_CREST_FULL_MIN_W and ph >= _VERIFY_CREST_FULL_MIN_H:
-        bx = max(px + 2, min(px + pw - 27, crest_cx - 12))
-        out.put(bx, crest_cy - 1, "╭" + "─" * 23 + "╮", frame_col, pal.BG)
-        out.put(bx, crest_cy + 1, "╰" + "─" * 23 + "╯", frame_col, pal.BG)
+        bx = max(px + 2, min(px + pw - 25, crest_cx - 11))
+        out.put(bx, crest_cy - 1, "╭" + "─" * 21 + "╮", frame_col, pal.BG)
+        out.put(bx, crest_cy + 1, "╰" + "─" * 21 + "╯", frame_col, pal.BG)
         out.put(bx, crest_cy, "┤", frame_col, pal.BG)
-        out.put(bx + 24, crest_cy, "├", frame_col, pal.BG)
-        out.fill(bx + 1, crest_cy, 23, 1, " ", em_ink, crest_bg)
+        out.put(bx + 22, crest_cy, "├", frame_col, pal.BG)
+        out.fill(bx + 1, crest_cy, 21, 1, " ", em_ink, crest_bg)
         out.put(bx + 2, crest_cy, "◈", tip_ink, crest_bg, bold=True)
         out.put(bx + 4, crest_cy, "SHA-256", em_ink, crest_bg, bold=True)
         out.put(bx + 12, crest_cy, "·", teal_ink, crest_bg, bold=True)
-        out.put(bx + 14, crest_cy, "Ed25519", em_ink, crest_bg, bold=True)
-        out.put(bx + 22, crest_cy, "◈", tip_ink, crest_bg, bold=True)
+        out.put(bx + 14, crest_cy, "ECDSA", em_ink, crest_bg, bold=True)
+        out.put(bx + 20, crest_cy, "◈", tip_ink, crest_bg, bold=True)
         return
-    label = "◈ SHA-256 · Ed25519 ◈" if pw >= _VERIFY_CREST_COMPACT_MIN_W else "◈ SHA-256 ◈"
+    label = "◈ SHA-256 · ECDSA ◈" if pw >= _VERIFY_CREST_COMPACT_MIN_W else "◈ SHA-256 ◈"
     lw = cv.cell_w(label)
     tx = max(px + 1, min(px + pw - lw - 1, crest_cx - lw // 2))
     out.put(tx, crest_cy, cv.fit(label, max(4, pw - 2)), em_ink, crest_bg, bold=True)
@@ -2887,7 +2887,7 @@ def _paint_verify_reels_and_seal(
     crest_cx = px + pw // 2
     crest_cy = max(py + 2, min(py + ph - 3, py + ph // 2 - 1))
     crest_half = (
-        12
+        11
         if (pw >= _VERIFY_CREST_FULL_MIN_W and ph >= _VERIFY_CREST_FULL_MIN_H)
         else min(10, max(4, (pw - 10) // 2))
     )

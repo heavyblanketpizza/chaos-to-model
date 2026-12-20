@@ -3505,5 +3505,5 @@ def test_cassette_session_settled_v_key_invokes_post_verify_and_browse_verify(
     assert post_verify_calls >= 1
     assert browse_calls == [(True, True)]
     assert "VERIFY & AUDIT" in plain
-    assert "ED25519 VERIFIED" in plain
+    assert "ECDSA VERIFIED" in plain
     assert raw.endswith(tty_io.ALT_EXIT + tty_io.RESTORE_TTY)

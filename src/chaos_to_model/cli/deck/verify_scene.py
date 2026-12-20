@@ -422,9 +422,9 @@ def _draw_top_bar(scr: cv.DeckCanvas, state: VerifyState, u: float) -> None:
     badge = "VERIFY & AUDIT" if scr.width >= VERIFY_MIN_W else "VERIFY"
     x = scr.pill(x + 1, 0, badge, accent, pal.DEEP, bold=True)
 
-    right_label = "ED25519 VERIFIED" if signed else "SHA-256 VERIFIED"
+    right_label = "ECDSA VERIFIED" if signed else "SHA-256 VERIFIED"
     if scr.width < VERIFY_MIN_W:
-        right_label = "ED25519 OK" if signed else "SHA-256 OK"
+        right_label = "ECDSA OK" if signed else "SHA-256 OK"
     lit = u >= _REVEAL_VERIFIED_AT
     right_w = cv.cell_w(right_label) + 2
     right_x = max(x + 2, scr.width - right_w - 1)
@@ -447,7 +447,7 @@ def _draw_top_bar(scr: cv.DeckCanvas, state: VerifyState, u: float) -> None:
 
 def _draw_bottom_bar(scr: cv.DeckCanvas, state: VerifyState) -> None:
     signed = state.signed_by is not None
-    signer_tag = f"Ed25519 {_signer_short(state.signed_by, limit=16)}" if signed else "unsigned"
+    signer_tag = f"ECDSA P-256 {_signer_short(state.signed_by, limit=16)}" if signed else "unsigned"
     msg = (
         f"{state.verified_files}/{state.verified_files} SHA-256 · "
         f"{signer_tag} · {_fmt_bytes(state.total_bytes)}"
@@ -490,7 +490,7 @@ def _draw_bulkhead(
 
 def _draw_kpi_tiles(scr: cv.DeckCanvas, rect: _Rect, state: VerifyState, u: float) -> None:
     signed = state.signed_by is not None
-    signed_val = "Ed25519" if signed else "SHA-256"
+    signed_val = "ECDSA P-256" if signed else "SHA-256"
     signed_sub = _signer_short(state.signed_by, limit=12) if signed else "unsigned"
     splits_note = f"{len(state.rows_by_split)} splits" if state.rows_by_split else f"{state.image_count} imgs"
     tiles: tuple[tuple[str, str, str, int], ...] = (
@@ -692,7 +692,7 @@ def _draw_models_block(scr: cv.DeckCanvas, rect: _Rect, state: VerifyState) -> N
     if y < limit:
         signed = state.signed_by is not None
         signer_val = (
-            f"Ed25519 · {_signer_short(state.signed_by, limit=32)}"
+            f"ECDSA P-256 · {_signer_short(state.signed_by, limit=32)}"
             if signed
             else "unsigned · SHA-256 manifest only"
         )
@@ -712,7 +712,7 @@ def _draw_crest(scr: cv.DeckCanvas, rect: _Rect, *, signed: bool) -> None:
     if rect.w < _MIN_CREST_BOX_W or rect.h < _MIN_CREST_H:
         return
     accent = pal.GREEN if signed else pal.CYAN
-    title = "◈ SHA-256 · Ed25519 ◈" if signed else "◈ SHA-256 INTEGRITY ◈"
+    title = "◈ SHA-256 · ECDSA ◈" if signed else "◈ SHA-256 INTEGRITY ◈"
     sub = "READY FOR TRAINING"
     if rect.h >= _MIN_CREST_FULL_H:
         box_w = min(rect.w, max(cv.cell_w(title) + 8, cv.cell_w(sub) + 8, 36))
@@ -734,7 +734,7 @@ def _draw_proof_panel(scr: cv.DeckCanvas, rect: _Rect, state: VerifyState, u: fl
     signed = state.signed_by is not None
     accent = pal.GREEN if signed else pal.CYAN
     border_col = accent if u >= _REVEAL_CREST_AT else pal.GUTTER
-    right_tag = f"{state.verified_files} files · {'SHA-256 + Ed25519' if signed else 'SHA-256'}"
+    right_tag = f"{state.verified_files} files · {'SHA-256 + ECDSA' if signed else 'SHA-256'}"
     scr.panel(
         rect.x,
         rect.y,
@@ -763,7 +763,7 @@ def _draw_proof_panel(scr: cv.DeckCanvas, rect: _Rect, state: VerifyState, u: fl
         label_w = 11
         val_w = max(4, iw - label_w)
         sig_text = (
-            f"model.sig ({_fmt_bytes(state.signature_bytes)}) · Ed25519 {_signer_short(state.signed_by)}"
+            f"model.sig ({_fmt_bytes(state.signature_bytes)}) · ECDSA P-256 {_signer_short(state.signed_by)}"
             if signed
             else "unsigned · SHA-256 manifest only"
         )
@@ -847,7 +847,7 @@ def _draw_file_tree_panel(scr: cv.DeckCanvas, rect: _Rect, state: VerifyState, u
         size_str = (
             "" if row.item.kind == "dir" and row.item.size_bytes <= 0 else _fmt_bytes(row.item.size_bytes)
         )
-        tag = " [Ed25519]" if row.item.kind == "sig" and iw >= _MIN_SIG_TAG_W else ""
+        tag = " [ECDSA]" if row.item.kind == "sig" and iw >= _MIN_SIG_TAG_W else ""
         fg, is_bold = _file_color(row.item)
         size_fg = pal.SLATE if row.item.kind == "dir" else pal.DIM
         cx = scr.put(ix, ry, row.prefix, pal.SLATE, pal.BG)
@@ -1058,10 +1058,10 @@ def _draw_narrow_proof(scr: cv.DeckCanvas, rect: _Rect, state: VerifyState) -> N
     scr.panel(rect.x, rect.y, rect.w, rect.h, "c2m verify", accent, border=accent, bg=pal.BG)
     ix, iw = rect.x + 2, max(2, rect.w - 4)
     limit = rect.y + rect.h - 1
-    crest = "◈ SHA-256 · Ed25519 ◈" if signed else "◈ SHA-256 INTEGRITY ◈"
+    crest = "◈ SHA-256 · ECDSA ◈" if signed else "◈ SHA-256 INTEGRITY ◈"
     files_line = f"{state.verified_files}/{state.verified_files} SHA-256 OK · {_fmt_bytes(state.total_bytes)}"
     id_line = f"id {_format_export_id(state.export_id, max(4, iw - 3))}"
-    sig_line = f"Ed25519 {_signer_short(state.signed_by, limit=16)}" if signed else "unsigned"
+    sig_line = f"ECDSA P-256 {_signer_short(state.signed_by, limit=16)}" if signed else "unsigned"
     lines: tuple[tuple[str, int, bool], ...] = (
         (crest, accent, True),
         (files_line, pal.GREEN, True),
