@@ -18,7 +18,7 @@ from chaos_to_model.cli.app import app
 from chaos_to_model.config import ExportProfile, QuestionsConfig, default_config_toml
 from chaos_to_model.core.errors import ConfigError
 from chaos_to_model.export.bundle import ExportResult
-from chaos_to_model.make import MakeReport, Step, make, plan
+from chaos_to_model.make import MakeReport, Step, make, plan, preflight_make
 from chaos_to_model.pipeline.runner import StageReport
 from chaos_to_model.stages import parse
 from chaos_to_model.workspace import Workspace
@@ -138,9 +138,11 @@ def starts(root: Path, server: str) -> int:
 
 def test_a_run_whose_generator_goes_down_stops_there_and_says_why(made: Made) -> None:
     report = made.stopped
-    assert report.stopped == (
+    assert report.stopped is not None
+    assert report.stopped.startswith(
         "synthesize: 5 transient failures in a row (a model server down, or units timing out)"
     )
+    assert "model_unavailable" in report.stopped
     assert [step.name for step in report.steps] == ["ingest", "run", "synthesize"]
     assert (report.exit_code, report.export, report.key) == (1, None, None)
     assert made.keyless, "a run that stops before its export makes no key"
@@ -316,8 +318,8 @@ def test_a_new_workspace_is_made_and_public_says_what_it_lacks(
     write(mkdir(tmp_path / "library") / ".DS_Store", b"")
     report = make(tmp_path / "library", profile="public", here=True)
     assert report.created
-    assert report.key is not None
-    assert report.key.private == key
+    assert report.key is None
+    assert not key.exists()
     assert {step.name: step.skipped for step in report.steps if step.skipped} == {
         "ingest": f"no folder named: run reads {tmp_path.resolve() / 'library' / 'raw'}",
         "synthesize": "profile public lists no recipes",
@@ -461,3 +463,71 @@ def test_make_on_illustrated_folder_runs_past_figures_and_gives_start_hint(tmp_p
         else "uv run python -m scripts.serve_model run --role generator"
     )
     assert expected_hint in report.stopped
+
+
+def test_preflight_make_validates_without_mutating_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "fresh_ws"
+    with pytest.raises(ConfigError, match="nothing to make a dataset of"):
+        preflight_make(target, [tmp_path / "missing"], "quick", here=False, sandbox=True)
+    assert not target.exists()
+
+    with pytest.raises(ConfigError, match=r"no export profile 'bogus'"):
+        preflight_make(target, (), "bogus", here=False, sandbox=True)
+    assert not target.exists()
+
+    nonempty = mkdir(tmp_path / "nonempty")
+    write(nonempty / "readme.txt", "hello")
+    with pytest.raises(ConfigError, match="which holds other files"):
+        preflight_make(nonempty, (), "quick", here=True, sandbox=True)
+    assert [p.name for p in nonempty.iterdir()] == ["readme.txt"]
+
+    home = mkdir(tmp_path / "home")
+    monkeypatch.setenv("HOME", str(home))
+    with pytest.raises(ConfigError, match="in your home folder"):
+        preflight_make(home, (), "quick", here=True, sandbox=True)
+    assert list(home.iterdir()) == []
+
+    existing = mkdir(tmp_path / "small_qwen_ws")
+    (existing / "c2m.toml").write_text(
+        '[generator]\nmodel = "mlx-community/Qwen3-4B-Instruct-2507-4bit"\n',
+        encoding="utf-8",
+    )
+    preflight_make(existing, (), "quick", here=False, sandbox=False)
+    with pytest.raises(ConfigError, match=r"judge .*qwen.*deep generator"):
+        preflight_make(existing, (), "research", here=False, sandbox=True)
+    assert not (existing / "tables").exists()
+
+
+def test_make_empty_folder_creates_no_signing_key_in_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = mkdir(tmp_path / "fresh_home")
+    monkeypatch.setenv("HOME", str(home))
+    empty_docs = mkdir(tmp_path / "empty_docs")
+    ws = tmp_path / "ws"
+    report = make(ws, [empty_docs], profile="quick", here=False)
+    assert report.exit_code == 1
+    assert report.key is None
+    assert report.stopped == "export: profile 'quick' selects no rows: no documents"
+    assert not (home / ".config" / "chaos-to-model").exists()
+
+
+def test_questions_and_judge_reuse_one_kept_judge_server(made: Made, stub: ChatStub, tmp_path: Path) -> None:
+    del stub
+    root = copied(made, tmp_path)
+    config = root / "c2m.toml"
+    config.write_text(
+        config.read_text(encoding="utf-8")
+        + '\n[exports.research.questions]\nwriter = "judge"\n'
+        + 'splits = ["train", "validation", "test"]\nsamples = 1\n',
+        encoding="utf-8",
+    )
+    report = make(root, profile="research")
+    assert report.exit_code == 0, report.stopped
+    assert work(report)["questions"] > 0
+    assert work(report)["judge"] > 0
+    assert starts(root, "exports.research.questions") == 1
+    assert starts(root, "judge") == 0, "judge reuses the server questions kept running"
+    assert gone(made.ports["judge"])

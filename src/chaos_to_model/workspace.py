@@ -4,6 +4,7 @@ import getpass
 import importlib.util
 import platform
 import re
+import shlex
 import sys
 import threading
 from contextlib import closing, suppress
@@ -263,9 +264,12 @@ def nearest(start: Path | str = ".") -> Path | None:
 
 
 def embedding_server(config: EmbeddingScreenConfig) -> EmbeddingServer:
-    if sys.platform != "darwin":
+    from chaos_to_model.adapters.accelerators import mlx_backend  # noqa: PLC0415
+
+    ok, detail = mlx_backend()
+    if not ok:
         raise ConfigError(
-            "c2m serve-embeddings runs the model with MLX, on macOS only; elsewhere, point "
+            f"c2m serve-embeddings needs MLX ({detail}); or point "
             "[decontamination.embedding] base_url at another OpenAI-compatible embeddings server"
         )
     from chaos_to_model.adapters.embedding_server import EmbeddingServer  # noqa: PLC0415
@@ -365,11 +369,119 @@ class Workspace:
         roots = [self.inbox] if self.inbox.is_dir() else []
         sandbox = self._sandbox(roots)
         report = self._runner(self._stages(sandbox), argv, on_progress, sandbox).run(
-            until=until, only=only, retry_failed=retry_failed, limit=limit
+            until=until, only=only, retry_failed=retry_failed, limit=limit, ready=self._ready_for_run
         )
         if not report.interrupted:
             self.library(on_progress).refresh()
         return report
+
+    def _ready_for_run(self, stage: Stage) -> None:
+        if stage.name == "escalate":
+            self._ready_escalate()
+        elif stage.name == "figures":
+            self._ready_figures()
+
+    def _probe_reader_ready(
+        self, name: str, *, stage: Literal["escalate", "figures"]
+    ) -> tuple[bool, str, bool]:
+        from chaos_to_model.adapters.docling import probe_reader  # noqa: PLC0415
+
+        reader = self.config.readers[name]
+        ok, detail = probe_reader(reader)
+        if ok:
+            return True, detail, False
+        if reader.serve:
+            starter = "escalate starts it" if stage == "escalate" else "the figures stage starts it"
+            when = "when it has pages" if stage == "escalate" else "for its figures"
+            ok, detail = self._servable(reader.serve, starter, when)
+            return ok, detail, True
+        return False, detail, False
+
+    def _ready_escalate(self) -> None:
+        readers = self.config.escalate.readers[:2]
+        unready: list[tuple[str, str, bool]] = []
+        for name in readers:
+            ok, detail, has_serve = self._probe_reader_ready(name, stage="escalate")
+            if not ok:
+                unready.append((name, detail, has_serve))
+        if not unready:
+            return
+        name, detail, has_serve = unready[0]
+        reader = self.config.readers[name]
+        port_busy = _port_in_use_hint(reader.base_url, detail, fix=f"[readers.{name}]")
+        start = (
+            ""
+            if has_serve
+            else _start_hint(reader.base_url, reader.model, kind="reader", sidecar=name, root=self.root)
+        )
+        also = ""
+        if len(unready) > 1:
+            other, _, other_serve = unready[1]
+            other_cmd = _sidecar_command("serve.sh", self.root, other)
+            also = (
+                f" (also not ready: {other!r}; fix [readers.{other}] or drop it from [escalate] preference)"
+                if other_serve
+                else f" (also not ready: {other!r}; start with `{other_cmd}`, set serve under "
+                f"[readers.{other}], or drop {other!r} from [escalate] preference)"
+            )
+        if start:
+            tail = (
+                f", or drop {name!r} from [escalate] preference in c2m.toml"
+                if name != readers[0]
+                else f", or fix [readers.{name}] in c2m.toml"
+            )
+            raise ConfigError(f"escalate needs reader {name!r}: {detail}{port_busy}{start}{tail}{also}")
+        raise ConfigError(
+            f"escalate needs reader {name!r}: {detail}{port_busy}; fix [readers.{name}] in c2m.toml{also}"
+        )
+
+    def _ready_figures(self) -> None:
+        describer = self.config.figures.describer
+        ok, detail = self._answers(describer, "the figures stage starts it", "for its figures")
+        if not ok:
+            port_busy = _port_in_use_hint(describer.base_url, detail, fix="[figures.describer]")
+            start = (
+                ""
+                if describer.serve
+                else _start_hint(
+                    describer.base_url,
+                    describer.model,
+                    kind="describer",
+                    sidecar="describer",
+                    root=self.root,
+                )
+            )
+            if start:
+                raise ConfigError(
+                    f"figures needs the figures describer: {detail}{port_busy}{start}, "
+                    "or set [figures] enabled = false in c2m.toml"
+                )
+            raise ConfigError(
+                f"figures needs the figures describer: {detail}{port_busy}; "
+                "fix [figures.describer] or set [figures] enabled = false in c2m.toml"
+            )
+        if not self.config.figures.reader:
+            return
+        name = self.config.figures.reader
+        ok, detail, has_serve = self._probe_reader_ready(name, stage="figures")
+        if ok:
+            return
+        reader = self.config.readers[name]
+        port_busy = _port_in_use_hint(reader.base_url, detail, fix=f"[readers.{name}]")
+        start = (
+            ""
+            if has_serve
+            else _start_hint(reader.base_url, reader.model, kind="reader", sidecar=name, root=self.root)
+        )
+        if start:
+            raise ConfigError(
+                f"figures needs reader {name!r}: {detail}{port_busy}{start}, "
+                'or set reader = "" (or enabled = false) under [figures] in c2m.toml'
+            )
+        raise ConfigError(
+            f"figures needs reader {name!r}: {detail}{port_busy}; "
+            f'fix [readers.{name}] or set reader = "" (or enabled = false) under [figures] in c2m.toml'
+        )
 
     def synthesize(
         self,
@@ -449,6 +561,7 @@ class Workspace:
     ) -> RunReport:
         from chaos_to_model.synthesis.judge import JudgeStage  # noqa: PLC0415
 
+        self.config.validate_judge_family()
         with closing(JudgeStage(self.config.judge)) as stage:
             return self._runner([stage], argv, on_progress).run(
                 retry_failed=retry_failed,
@@ -558,7 +671,7 @@ class Workspace:
             raise ConfigError("give documents or --all, not both")
         named = [self.expand(doc) for doc in docs]
         settings = self.config.describe
-        window = describe_window(settings)
+        window = describe_window(settings, root=self.root)
         stage = DescribeStage(
             settings,
             docs=documents_to_describe(connect(self._tables), settings, docs=named, every=every),
@@ -599,6 +712,9 @@ class Workspace:
         from chaos_to_model.export.bundle import Exporter  # noqa: PLC0415
         from chaos_to_model.pipeline.lock import workspace_lock  # noqa: PLC0415
 
+        chosen = self.config.exports.get(profile)
+        if chosen is not None and chosen.judge:
+            self.config.validate_judge_family()
         with workspace_lock(self.root):
             exporter = Exporter(self.root, self.config)
             return exporter.export(profile, None if out is None else Path(out).expanduser())
@@ -1136,7 +1252,8 @@ class Workspace:
             ok, detail = False, f"the probe failed: {error}"
         except ConfigError as error:
             ok, detail = False, str(error)
-        checks.append(Check("sandbox", ok, detail))
+        sandbox_optional = sys.platform != "darwin" and not self.config.sandbox.enabled
+        checks.append(Check("sandbox", ok, detail, optional=sandbox_optional))
         try:
             self._tables.verify_schemas()
             checks.append(Check("tables", ok=True, detail="every table matches its row model"))
@@ -1147,13 +1264,12 @@ class Workspace:
         checks.append(_mlx_vlm_check(optional=not needs_vlm))
         for warning in self._proxy_family_warnings():
             checks.append(Check("proxy student family", ok=False, detail=warning, optional=True))
-        describe = describe_checks(self.config.describe)
+        describe = describe_checks(self.config.describe, root=self.root)
         checks.extend(Check(name, ok, detail, optional=True) for name, ok, detail in describe)
         return checks
 
     def _service_checks(self) -> list[Check]:
         from chaos_to_model.adapters.docling import probe_reader  # noqa: PLC0415
-        from chaos_to_model.adapters.generator import probe_model  # noqa: PLC0415
 
         checks: list[Check] = []
         for name, reader in self.config.readers.items():
@@ -1161,13 +1277,26 @@ class Workspace:
             if not ok and reader.serve:
                 ok, detail = self._servable(reader.serve, "escalate starts it", "when it has pages")
             elif not ok:
-                detail += _start_hint(reader.base_url, reader.model, kind="reader", sidecar=name)
+                detail += _port_in_use_hint(reader.base_url, detail, fix=f"[readers.{name}]")
+                detail += _start_hint(
+                    reader.base_url, reader.model, kind="reader", sidecar=name, root=self.root
+                )
             checks.append(Check(f"reader {name}", ok, detail))
         describer = self.config.figures.describer
         ok, detail = self._answers(describer, "the figures stage starts it", "for its figures")
         if not ok and not describer.serve:
-            detail += _start_hint(describer.base_url, describer.model, kind="describer", sidecar="describer")
+            detail += _port_in_use_hint(describer.base_url, detail, fix="[figures.describer]")
+            detail += _start_hint(
+                describer.base_url, describer.model, kind="describer", sidecar="describer", root=self.root
+            )
         checks.append(Check("figures describer", ok, detail, optional=not self.config.figures.enabled))
+        checks.extend(self._model_service_checks())
+        checks.extend(self._aux_service_checks())
+        return checks
+
+    def _model_service_checks(self) -> list[Check]:
+        vision = _vision_enabled(self.config)
+        checks: list[Check] = []
         generators = {
             "generator": self.config.generator,
             **{f"{role} generator": model for role, model in self.config.generator_roles.items()},
@@ -1175,20 +1304,53 @@ class Workspace:
         for who, model in generators.items():
             ok, detail = self._answers(model)
             if not ok and not model.serve:
-                detail += _start_hint(model.base_url, model.model, kind="model")
+                table = "[generator]" if who == "generator" else f"[generators.{who.split()[0]}]"
+                detail += _port_in_use_hint(model.base_url, detail, fix=table)
+                detail += _start_hint(
+                    model.base_url, model.model, kind="model", root=self.root, vision=vision
+                )
             checks.append(Check(who, ok, detail))
+            if vision and _uses_mlx_lm_server(model.serve):
+                cmd = _sidecar_command("serve.sh", self.root, "teacher")
+                checks.append(
+                    Check(
+                        f"{who} vision",
+                        ok=False,
+                        detail=(
+                            f"{who} serve uses text-only mlx_lm.server, which rejects image_url inputs; "
+                            f'use `{cmd}` (or serve = ["sidecar/serve.sh", "teacher"]) for vision recipes'
+                        ),
+                        optional=True,
+                    )
+                )
         ok, detail = self._answers(self.config.judge)
         if not ok and not self.config.judge.serve:
+            detail += _port_in_use_hint(self.config.judge.base_url, detail, fix="[judge]")
             detail += _start_hint(
-                self.config.judge.base_url, self.config.judge.model, kind="model", role="judge"
+                self.config.judge.base_url,
+                self.config.judge.model,
+                kind="model",
+                role="judge",
+                root=self.root,
             )
         checks.append(Check("judge", ok, detail, optional=True))
+        return checks
+
+    def _aux_service_checks(self) -> list[Check]:
+        from chaos_to_model.adapters.generator import probe_model  # noqa: PLC0415
+
+        checks: list[Check] = []
         if self.config.spans.enabled:
             ok, detail = probe_model(self.config.spans.base_url, self.config.spans.model)
             checks.append(Check("span checker", ok, detail))
         if self.config.decontamination.embedding.enabled:
             embedding = self.config.decontamination.embedding
             ok, detail = probe_model(embedding.base_url, embedding.model)
+            if not ok and urlsplit(embedding.base_url).hostname in _LOCAL_HOSTS:
+                detail += (
+                    "; start it with `c2m serve-embeddings` or point [decontamination.embedding] base_url "
+                    "at another OpenAI-compatible embeddings server"
+                )
             checks.append(Check("decontamination embedding", ok, detail))
         return checks
 
@@ -1199,15 +1361,25 @@ class Workspace:
         ready, detail = self._answers(model) if startable else probe_model(model.base_url, model.model)
         if not ready:
             role: Literal["generator", "judge"] = "judge" if fix == "[judge]" else "generator"
+            port_busy = _port_in_use_hint(model.base_url, detail, fix=fix)
             start = (
-                _start_hint(model.base_url, model.model, kind="model", role=role)
+                _start_hint(
+                    model.base_url,
+                    model.model,
+                    kind="model",
+                    role=role,
+                    root=self.root,
+                    vision=_vision_enabled(self.config),
+                )
                 if startable and not model.serve
                 else ""
             )
             if start:
-                raise ConfigError(f"{who} is not ready: {detail}{start}, or fix {fix} in c2m.toml")
+                raise ConfigError(f"{who} is not ready: {detail}{port_busy}{start}, or fix {fix} in c2m.toml")
             hint = " (with a serve command there, c2m starts it)" if startable and not model.serve else ""
-            raise ConfigError(f"{who} is not ready: {detail}; start it, or fix {fix} in c2m.toml{hint}")
+            raise ConfigError(
+                f"{who} is not ready: {detail}{port_busy}; start it, or fix {fix} in c2m.toml{hint}"
+            )
 
     def _answers(
         self,
@@ -1567,41 +1739,106 @@ class Workspace:
 
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _DEFAULT_MLX_PORT = 8080
+_VISION_RECIPES = frozenset(
+    {
+        "interleaved_qa",
+        "cross_modal_bridge",
+        "visual_solve",
+        "figure_to_code",
+        "visual_ground",
+        "contrastive_abstain",
+    }
+)
+_VISION_VET_CHECKS = frozenset({"visual_necessary", "prose_necessary"})
 
 
-def _start_hint(
+def _vision_enabled(config: WorkspaceConfig) -> bool:
+    return any(recipe.kind in _VISION_RECIPES for recipe in config.recipes.values()) or any(
+        check in _VISION_VET_CHECKS for check in config.vet.checks
+    )
+
+
+def _uses_mlx_lm_server(command: Sequence[str]) -> bool:
+    if not command:
+        return False
+    return Path(command[0]).name == "mlx_lm.server" or "mlx_lm.server" in command
+
+
+def _sidecar_command(script: str, root: Path | None, *args: str) -> str:
+    from chaos_to_model.adapters.serving import resolve_serve  # noqa: PLC0415
+
+    raw = (f"sidecar/{script}", *args)
+    resolved = resolve_serve(raw, root or Path.cwd())
+    return shlex.join(resolved if resolved is not None else raw)
+
+
+def _port_in_use_hint(base_url: str, detail: str, *, fix: str) -> str:
+    if "does not list" not in detail:
+        return ""
+    parsed = urlsplit(base_url)
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    where = f" on :{port}" if port is not None else ""
+    return (
+        f" (another model is already serving{where}; stop it first, give {fix} its own port, "
+        "or configure serve on both roles so c2m swaps them)"
+    )
+
+
+def _darwin_model_hint(
+    port_num: int | None,
+    model: str,
+    *,
+    role: Literal["generator", "judge"],
+    root: Path | None,
+    vision: bool,
+) -> str:
+    if vision and role == "generator":
+        cmd = _sidecar_command("serve.sh", root, "teacher")
+        return f"; start it with `{cmd}` (for vision recipes) or uncomment serve in c2m.toml"
+    if role == "judge" and "qwen4" in model.lower():
+        cmd = _sidecar_command("serve.sh", root, "judge")
+        return f"; start it with `{cmd}` or uncomment serve in c2m.toml"
+    port = f" --port {port_num}" if port_num is not None and port_num != _DEFAULT_MLX_PORT else ""
+    return f"; start it with `mlx_lm.server --model {model}{port}` or uncomment serve in c2m.toml"
+
+
+def _start_hint(  # noqa: PLR0913
     base_url: str,
     model: str,
     *,
     kind: Literal["reader", "describer", "model"],
     sidecar: str | None = None,
     role: Literal["generator", "judge"] = "generator",
+    root: Path | None = None,
+    vision: bool = False,
 ) -> str:
     parsed = urlsplit(base_url)
     if parsed.hostname not in _LOCAL_HOSTS:
         return ""
     if kind == "reader":
         name = sidecar or "paddleocr-vl"
-        return (
-            f"; start it with `sidecar/serve.sh {name}` or uncomment serve under [readers.{name}] in c2m.toml"
-        )
+        cmd = _sidecar_command("serve.sh", root, name)
+        return f"; start it with `{cmd}` or uncomment serve under [readers.{name}] in c2m.toml"
     if kind == "describer":
         name = sidecar or "describer"
-        return (
-            f"; start it with `sidecar/serve.sh {name}` "
-            "or uncomment serve under [figures.describer] in c2m.toml"
-        )
+        cmd = _sidecar_command("serve.sh", root, name)
+        return f"; start it with `{cmd}` or uncomment serve under [figures.describer] in c2m.toml"
     if sys.platform == "darwin":
         try:
             port_num = parsed.port
         except ValueError:
             port_num = None
-        port = f" --port {port_num}" if port_num is not None and port_num != _DEFAULT_MLX_PORT else ""
-        return f"; start it with `mlx_lm.server --model {model}{port}` or uncomment serve in c2m.toml"
+        return _darwin_model_hint(port_num, model, role=role, root=root, vision=vision)
     sidecar_role = "judge" if role == "judge" else "teacher"
+    cmd = _sidecar_command("serve.sh", root, sidecar_role)
+    workspace_arg = shlex.quote(str(root)) if root is not None else "<workspace>"
+    then_cmd = "uv run c2m judge" if role == "judge" else "uv run c2m synthesize"
     return (
-        f"; start it with `uv run python -m scripts.serve_model run --role {role}` "
-        f"(or `sidecar/serve.sh {sidecar_role}`) or uncomment serve in c2m.toml"
+        f"; start it with `{cmd}` or `uv run python -m scripts.serve_model run --role {role} "
+        f'--workspace {workspace_arg} --then "{then_cmd}"`, or uncomment serve in c2m.linux.toml'
     )
 
 
@@ -1620,7 +1857,7 @@ def _mlx_vlm_check(*, optional: bool) -> Check:
         return Check(
             "mlx-vlm",
             ok=False,
-            detail="not installed; run `uv pip install mlx-vlm` for multimodal proxy evaluation",
+            detail="not installed; run `uv sync --frozen --extra vlm` for multimodal proxy evaluation",
             optional=optional,
         )
     try:
@@ -1705,8 +1942,10 @@ _ROW_PREFIX_QUERIES = (
     "select distinct id from current_synthetic_texts where id like ? limit 2",
 )
 _BROWSE_QUERIES = {
-    "qa_pairs": "select id from current_qa_pairs order by 1 limit ?",
-    "documents": "select doc_sha256 from current_documents order by 1 limit ?",
+    "qa_pairs": "select id from current_qa_pairs where accepted order by 1 limit ?",
+    "documents": (
+        "select doc_sha256 from current_documents where triage.verdict = 'accepted' order by 1 limit ?"
+    ),
     "contexts": "select id from current_contexts order by 1 limit ?",
     "chunks": "select id from current_chunks order by 1 limit ?",
     "pages": "select id from current_pages order by 1 limit ?",

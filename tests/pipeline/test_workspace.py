@@ -1,6 +1,9 @@
+import importlib.machinery
+import importlib.util
 import re
 import shutil
 import sys
+import types
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -19,15 +22,26 @@ from chaos_to_model import (
     Workspace,
     WriteResult,
 )
+from chaos_to_model.adapters.embedding_server import Embedding
 from chaos_to_model.adapters.pdfmeta import read_back
 from chaos_to_model.core.digest import sha256_file
 from chaos_to_model.core.errors import ConfigError, WorkspaceError
+from chaos_to_model.metadata_ops import describe_window
 from chaos_to_model.pipeline.seatbelt import endpoint_of
 from chaos_to_model.store.cas import ObjectStore
-from chaos_to_model.store.rows import Candidate, HeadRow, LedgerRow, MetadataDecisionRow, make_event
+from chaos_to_model.store.rows import (
+    Annotations,
+    Candidate,
+    HeadRow,
+    LedgerRow,
+    MetadataDecisionRow,
+    PageSummary,
+    make_event,
+)
 from chaos_to_model.store.tables import TableStore
-from chaos_to_model.workspace import Check
-from tests import corpus, factories
+from chaos_to_model.workspace import Check, embedding_server
+from tests import corpus, factories, figures
+from tests.curation import Seed, seed_workspace
 from tests.describing import (
     BOOK,
     BOOK_RECORD,
@@ -285,7 +299,7 @@ def test_doctor_reports_unreachable_readers_and_marks_the_describe_checks_option
         else "uv run python -m scripts.serve_model run --role generator"
     )
     expected_judge_hint = (
-        "mlx_lm.server --model"
+        "sidecar/serve.sh judge"
         if sys.platform == "darwin"
         else "uv run python -m scripts.serve_model run --role judge"
     )
@@ -605,10 +619,292 @@ def test_doctor_linux_start_hint_uses_serve_model_roles_and_sidecar(
     checks = doctor(offline)
     gen_detail = checks["generator"].detail
     judge_detail = checks["judge"].detail
-    assert "uv run python -m scripts.serve_model run --role generator" in gen_detail
+    assert f"uv run python -m scripts.serve_model run --role generator --workspace {offline}" in gen_detail
+    assert '--then "uv run c2m synthesize"' in gen_detail
+    assert "c2m.linux.toml" in gen_detail
     assert "sidecar/serve.sh teacher" in gen_detail
-    assert "uv run python -m scripts.serve_model run --role judge" in judge_detail
+    assert f"uv run python -m scripts.serve_model run --role judge --workspace {offline}" in judge_detail
+    assert '--then "uv run c2m judge"' in judge_detail
+    assert "c2m.linux.toml" in judge_detail
     assert "sidecar/serve.sh judge" in judge_detail
+
+
+def test_doctor_linux_parity_exits_zero_with_overlay_and_fails_when_sandbox_forced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = Path(__file__).resolve().parents[2]
+    root = tmp_path / "linux_ws"
+    root.mkdir()
+    (root / "c2m.toml").write_text("", encoding="utf-8")
+    shutil.copyfile(repo / "sidecar" / "c2m.linux.toml", root / "c2m.linux.toml")
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(
+        "chaos_to_model.workspace._linux_checks",
+        lambda: [Check("linux", ok=True, detail="Linux test"), Check("ocr", ok=True, detail="RapidOCR")],
+    )
+    with stub_chat(lambda _: {"content": "ok"}, models=("Qwen/Qwen4-35B-A3B-FP8",)) as chat:
+        (root / "c2m.toml").write_text(
+            f'[generator]\nbase_url = "{chat.base_url}"\n',
+            encoding="utf-8",
+        )
+        checks = doctor(root)
+    assert checks["sandbox"].ok is False
+    assert checks["sandbox"].optional is True
+    assert "proxy student family" not in checks
+    assert checks["figures describer"].optional is True
+    assert all(check.ok or check.optional for check in checks.values()), [
+        (c.name, c.detail) for c in checks.values() if not c.ok and not c.optional
+    ]
+
+    (root / "c2m.linux.toml").write_text(
+        (root / "c2m.linux.toml").read_text(encoding="utf-8").replace("enabled = false", "enabled = true", 1),
+        encoding="utf-8",
+    )
+    forced = doctor(root)
+    assert forced["sandbox"].ok is False
+    assert forced["sandbox"].optional is False
+
+
+def test_doctor_and_hints_cover_vision_embeddings_vlm_resolved_paths_and_busy_port(
+    offline: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    real_find_spec = importlib.util.find_spec
+
+    def _find_spec(name: str, package: str | None = None) -> importlib.machinery.ModuleSpec | None:
+        return None if name == "mlx_vlm" else real_find_spec(name, package)
+
+    monkeypatch.setattr(importlib.util, "find_spec", _find_spec)
+    checks = doctor(offline)
+    assert "uv sync --frozen --extra vlm" in checks["mlx-vlm"].detail
+    match = re.search(r"`([^`]+) paddleocr-vl`", checks["reader paddleocr-vl"].detail)
+    assert match is not None
+    assert Path(match.group(1)).is_file()
+    search_match = re.search(r"start it with ([^\s]+)", checks["search (optional)"].detail)
+    assert search_match is not None
+    assert Path(search_match.group(1)).is_file()
+
+    with stub_chat(lambda _: {"content": "ok"}, models=("other/model",)) as busy:
+        ws = Workspace.open(offline)
+        cfg = ws.config.describe.model_copy(update={"base_url": busy.base_url, "model": "other/model"})
+        with pytest.raises(ConfigError, match=r"sidecar/search\.sh") as err:
+            describe_window(cfg, root=offline)
+        desc_match = re.search(r"run ([^,]+), or set", str(err.value))
+        assert desc_match is not None
+        assert Path(desc_match.group(1)).is_file()
+
+        busy_judge = ws.config.judge.model_copy(update={"base_url": busy.base_url})
+        with pytest.raises(ConfigError, match="another model is already serving") as judge_err:
+            ws._ready(busy_judge, "the judge", "[judge]")  # pyright: ignore[reportPrivateUsage]
+        assert "stop it first" in str(judge_err.value)
+        assert "configure serve on both roles" in str(judge_err.value)
+
+    text = (offline / "c2m.toml").read_text(encoding="utf-8")
+    head, marker, tail = text.partition("[decontamination.embedding]")
+    assert marker
+    vision_toml = (
+        head
+        + "\n[recipes.interleaved_qa]\nkind = 'interleaved_qa'\n\n"
+        + marker
+        + tail.replace("enabled = false", "enabled = true", 1)
+    )
+    (offline / "c2m.toml").write_text(vision_toml, encoding="utf-8")
+    vision_checks = doctor(offline)
+    gen_detail = vision_checks["generator"].detail
+    assert "sidecar/serve.sh teacher" in gen_detail
+    assert "mlx_lm.server" not in gen_detail
+    teacher_match = re.search(r"`([^`]+) teacher`", gen_detail)
+    assert teacher_match is not None
+    assert Path(teacher_match.group(1)).is_file()
+    assert "c2m serve-embeddings" in vision_checks["decontamination embedding"].detail
+
+    serving(offline, 'serve = ["mlx_lm.server", "--model", "mlx-community/gemma-4-26B-A4B-it-qat-4bit"]')
+    warned = doctor(offline)
+    assert "generator vision" in warned
+    assert warned["generator vision"].ok is False
+    assert warned["generator vision"].optional is True
+    assert "sidecar/serve.sh teacher" in warned["generator vision"].detail
+
+
+def test_embedding_server_uses_mlx_backend_check_for_linux_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _FakeEmbedder:
+        revision = "0" * 40
+
+        def __call__(self, text: str) -> Embedding:
+            return Embedding(vector=[float(len(text))], tokens=1)
+
+    def _load_embedder(_model: str, _rev: str | None) -> _FakeEmbedder:
+        return _FakeEmbedder()
+
+    fake = types.ModuleType("chaos_to_model.adapters.mlx_embedding")
+    fake.load_embedder = _load_embedder  # pyright: ignore[reportAttributeAccessIssue]
+    monkeypatch.setitem(sys.modules, fake.__name__, fake)
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    ws = Workspace.init(tmp_path / "emb")
+    cfg = ws.config.decontamination.embedding.model_copy(update={"base_url": "http://127.0.0.1:0/v1"})
+
+    monkeypatch.setattr(
+        "chaos_to_model.adapters.accelerators.mlx_backend",
+        lambda: (True, "mlx 0.32.4 on Device(gpu, 0)"),
+    )
+    with embedding_server(cfg) as server:
+        assert server.model == cfg.model
+
+    monkeypatch.setattr(
+        "chaos_to_model.adapters.accelerators.mlx_backend",
+        lambda: (False, "MLX is not installed; `uv sync --extra cuda` on a GPU, `--extra cpu` without one"),
+    )
+    with pytest.raises(ConfigError, match=r"--extra cuda.*--extra cpu"):
+        embedding_server(cfg)
+
+
+def test_run_preflights_escalate_and_figures_before_launching_workers(tmp_path: Path) -> None:
+    root = tmp_path / "escalate_ws"
+    Workspace.init(root)
+    close_services(root)
+    tables = TableStore(root)
+    tables.insert_if_absent("documents", [factories.document_row()])
+    page = factories.page_row(1, producer="1" * 64).model_copy(
+        update={"flags": ("scanned",), "route": "standard_force_ocr"}
+    )
+    summary = PageSummary(
+        page_no=1,
+        char_count=100,
+        has_table=True,
+        has_formula=False,
+        layout_score=0.9,
+        ocr_score=0.95,
+        dominant_script="Latin",
+    )
+    parse = factories.parse_row(route="standard_force_ocr", producer="1" * 64).model_copy(
+        update={"page_summaries": (summary,)}
+    )
+    tables.insert_if_absent("pages", [page])
+    tables.insert_if_absent("parses", [parse])
+    tables.upsert_heads(
+        [
+            HeadRow(entity="document", key=DOC, producer=factories.PRODUCER, run_id="r", updated_at=NOW),
+            HeadRow(entity="pages", key=DOC, producer="1" * 64, run_id="r", updated_at=NOW),
+            HeadRow(entity="parse", key=DOC, producer="1" * 64, run_id="r", updated_at=NOW),
+        ]
+    )
+    ws = Workspace.open(root, sandbox=False)
+    with pytest.raises(ConfigError, match=r"escalate needs reader 'paddleocr-vl'") as esc_err:
+        ws.run(only="escalate")
+    esc_match = re.search(r"`([^`]+) paddleocr-vl`", str(esc_err.value))
+    assert esc_match is not None
+    assert Path(esc_match.group(1)).is_file()
+    assert tables.rows("ledger", LedgerRow) == []
+
+    esc_cfg = root / "c2m.toml"
+    esc_cfg.write_text(
+        esc_cfg.read_text(encoding="utf-8").replace(
+            '# serve = ["sidecar/serve.sh", "paddleocr-vl"]',
+            'serve = ["no-such-reader-cmd"]',
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match=r"no-such-reader-cmd"):
+        Workspace.open(root, sandbox=False).run(only="escalate")
+    assert tables.rows("ledger", LedgerRow) == []
+
+    fig_root = tmp_path / "figures_ws"
+    Workspace.init(fig_root)
+    pdf = figures.illustrated_pdf(tmp_path / "a.pdf").read_bytes()
+    seed = Seed(
+        document=figures.parsed_pages([("picture", figures.ILLUSTRATION, "")]),
+        media_type="pdf",
+        original=pdf,
+        route="standard",
+    )
+    seed_workspace(fig_root, {"a.pdf": seed})
+    close_services(fig_root)
+    config_path = fig_root / "c2m.toml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8").replace(
+            'enabled = false\nreader = "paddleocr-vl"', 'enabled = true\nreader = "paddleocr-vl"'
+        ),
+        encoding="utf-8",
+    )
+    fig_ws = Workspace.open(fig_root, sandbox=False)
+    with pytest.raises(ConfigError, match=r"figures needs the figures describer") as fig_err:
+        fig_ws.run(only="figures")
+    assert "enabled = false" in str(fig_err.value)
+    fig_match = re.search(r"`([^`]+) describer`", str(fig_err.value))
+    assert fig_match is not None
+    assert Path(fig_match.group(1)).is_file()
+    assert [row for row in TableStore(fig_root).rows("ledger", LedgerRow) if row.stage == "figures"] == []
+
+    with stub_chat(lambda _: {"content": "{}"}, models=(fig_ws.config.figures.describer.model,)) as chat:
+        config_path.write_text(
+            config_path.read_text(encoding="utf-8").replace(
+                f'base_url = "{DOWN}/v1"  # sidecar/serve.sh describer',
+                f'base_url = "{chat.base_url}"  # sidecar/serve.sh describer',
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigError, match=r"figures needs reader 'paddleocr-vl'") as reader_err:
+            Workspace.open(fig_root, sandbox=False).run(only="figures")
+        assert 'reader = ""' in str(reader_err.value)
+
+
+def test_deck_browse_filters_rejected_qa_pairs_and_quarantined_documents(
+    books: tuple[Path, str], inbox: Path, tmp_path: Path
+) -> None:
+    ws = Workspace.init(tmp_path / "doc_browse")
+    ws.ingest([inbox])
+    empty_sha = sha256_file(inbox / "empty.pdf")
+    prose_sha = sha256_file(inbox / "prose.pdf")
+    doc_ids = ws.deck_row_ids("documents")
+    assert prose_sha in doc_ids
+    assert empty_sha not in doc_ids
+
+    root, book = books
+    tables = TableStore(root)
+    curated_ws = Workspace.open(root)
+    heads = {
+        str(entity): str(producer)
+        for entity, producer in curated_ws.sql(
+            "select entity, producer from t_heads where key = ?", [book]
+        ).fetchall()
+    }
+    ctx_row = factories.context_row(producer="c" * 64, composition=heads["composition"]).model_copy(
+        update={
+            "doc_sha256": book,
+            "annotations": Annotations(
+                language=heads["language"], pii=heads["pii"], quality=heads["quality"]
+            ),
+        }
+    )
+    rejected = factories.qa_pair_row(context_id=ctx_row.id, producer="a" * 64, accepted=False).model_copy(
+        update={"doc_sha256": book, "question": "", "answer": "", "sample": 0}
+    )
+    accepted = factories.qa_pair_row(context_id=ctx_row.id, producer="a" * 64, accepted=True).model_copy(
+        update={"doc_sha256": book, "sample": 1}
+    )
+    tables.insert_if_absent("contexts", [ctx_row])
+    tables.insert_if_absent("qa_pairs", [rejected, accepted])
+    tables.upsert_heads(
+        [
+            HeadRow(entity="contexts", key=f"research:{book}", producer="c" * 64, run_id="r", updated_at=NOW),
+            HeadRow(
+                entity="synthesis", key=f"qa:{ctx_row.id}", producer="a" * 64, run_id="r", updated_at=NOW
+            ),
+        ]
+    )
+    assert curated_ws.deck_row_ids("qa_pairs") == (accepted.id,)
+    assert curated_ws.first_browse_row_id() == accepted.id
+
+    junk_dir = tmp_path / "junk"
+    junk_dir.mkdir()
+    corpus.write(junk_dir / "empty.txt", b"")
+    junk_ws = Workspace.init(tmp_path / "junk_ws")
+    junk_ws.ingest([junk_dir])
+    assert junk_ws.deck_row_ids("documents") == ()
+    assert junk_ws.first_browse_row_id() is None
 
 
 def test_doctor_accepts_sidecar_and_legacy_checkout_serve_from_separate_workspace(

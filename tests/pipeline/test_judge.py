@@ -15,6 +15,7 @@ from chaos_to_model.adapters.signing import generate_key
 from chaos_to_model.cli.app import app
 from chaos_to_model.config import WorkspaceConfig
 from chaos_to_model.core.digest import sha256_file
+from chaos_to_model.core.errors import ConfigError
 from chaos_to_model.export.bundle import ExportResult
 from chaos_to_model.synthesis.judge import SYSTEM
 from chaos_to_model.workspace import Workspace
@@ -323,3 +324,30 @@ def test_a_judge_leaning_towards_the_evidences_own_order_is_not_trusted(tmp_path
         config = root / "c2m.toml"
         config.write_text(config.read_text().replace("[judge]\n", "[judge]\nmax_position_bias = 0.5\n"))
         assert Workspace.open(root).judge_report().trusted == ("en",)
+
+
+def test_same_family_judge_allows_unjudged_export_and_blocks_judge_and_judged_export(
+    library: Path,
+) -> None:
+    config = library / "c2m.toml"
+    text = config.read_text(encoding="utf-8")
+    text = re.sub(
+        r'(\[generator\][^\[]*?model = )"[^"]*"',
+        r'\1"mlx-community/Qwen3-4B-Instruct-2507-4bit"',
+        text,
+        count=1,
+    )
+    text = re.sub(
+        r'(\[judge\][^\[]*?model = )"[^"]*"',
+        r'\1"mlx-community/Qwen4-35B-A3B-4bit"',
+        text,
+        count=1,
+    )
+    config.write_text(text + UNJUDGED + '\n[recipes.solve]\nkind = "solve"\n', encoding="utf-8")
+    workspace = Workspace.open(library)
+    exported = workspace.export("unjudged")
+    assert exported.profile == "unjudged"
+    with pytest.raises(ConfigError, match=r"judge .*qwen.*deep generator"):
+        workspace.judge()
+    with pytest.raises(ConfigError, match=r"judge .*qwen.*deep generator"):
+        workspace.export("research")
