@@ -305,7 +305,8 @@ def test_no_sandbox_is_recorded_on_the_run_and_doctor_calls_it_out(library: Path
     assert "false" in recorded.output
     doctor = runner.invoke(app, ["--workspace", str(library), "--no-sandbox", "doctor"])
     assert doctor.exit_code == 1
-    assert "fail sandbox: disabled" in doctor.output
+    expected_sandbox = "fail sandbox: disabled" if sys.platform == "darwin" else "warn sandbox: disabled"
+    assert expected_sandbox in doctor.output
 
 
 def test_version() -> None:
@@ -770,14 +771,15 @@ def test_doctor_checks_mlx_vlm_embedding_and_proxy_family(
     assert "proxy student family" not in baseline
     assert "decontamination embedding" not in baseline
 
+    cfg = Workspace.open(library).config
     config_path = library / "c2m.toml"
     text = config_path.read_text(encoding="utf-8")
     head, marker, tail = text.partition("[decontamination.embedding]")
     assert marker
     updated = (
         head.replace(
-            'model = "mlx-community/Qwen3-4B-Instruct-2507-4bit"',
-            'model = "mlx-community/gemma-4-e2b-it-4bit"',
+            f'model = "{cfg.proxy.model}"',
+            f'model = "{cfg.generator.model}"',
             1,
         )
         + marker

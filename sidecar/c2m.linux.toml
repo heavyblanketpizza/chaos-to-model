@@ -24,5 +24,8 @@ model = "Qwen/Qwen4-35B-A3B-FP8"
 model = "google/gemma-4-26B-A4B-it"
 # serve = ["sidecar/serve.sh", "judge"]
 
+[proxy]
+model = "mlx-community/gemma-4-e2b-it-4bit"
+
 [describe]
 model = "Qwen/Qwen4-35B-A3B-FP8"

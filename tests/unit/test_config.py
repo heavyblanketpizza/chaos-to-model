@@ -614,6 +614,7 @@ def test_platform_config_toml_writes_linux_defaults_without_touching_macos(tmp_p
     assert linux.figures.describer.model == _QWEN
     assert linux.generator.model == _QWEN
     assert linux.judge.model == _GEMMA
+    assert linux.proxy.model == "mlx-community/gemma-4-e2b-it-4bit"
     assert linux.describe.model == _QWEN
     assert linux.generator.serve == ()
     assert linux.judge.serve == ()

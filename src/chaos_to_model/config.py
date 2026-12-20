@@ -1657,6 +1657,12 @@ _LINUX_DEFAULT_LINES: dict[str, tuple[tuple[str, str], ...]] = {
         ('model = "mlx-community/gemma-4-26B-A4B-it-qat-4bit"', 'model = "Qwen/Qwen4-35B-A3B-FP8"'),
     ),
     "[judge]": (('model = "mlx-community/Qwen4-35B-A3B-4bit"', 'model = "google/gemma-4-26B-A4B-it"'),),
+    "[proxy]": (
+        (
+            'model = "mlx-community/Qwen3-4B-Instruct-2507-4bit"',
+            'model = "mlx-community/gemma-4-e2b-it-4bit"',
+        ),
+    ),
     "[describe]": (
         ('model = "mlx-community/gemma-4-26B-A4B-it-qat-4bit"', 'model = "Qwen/Qwen4-35B-A3B-FP8"'),
     ),
