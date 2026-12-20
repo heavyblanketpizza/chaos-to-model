@@ -3,6 +3,7 @@ import http.client
 import json
 import re
 import sys
+import time
 import tomllib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -12,9 +13,10 @@ from pathlib import Path
 from urllib.parse import quote
 
 from packaging.version import InvalidVersion, Version
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 ROOT = Path(__file__).resolve().parent.parent
+EXCEPTIONS = "scripts/advisory_exceptions.toml"
 LOCKS = {
     "main": "uv.lock",
     "sidecar-mlx": "sidecar/uv.lock",
@@ -30,6 +32,17 @@ _BATCH = 500
 _TIMEOUT_S = 40.0
 _WORKERS = 8
 _SUMMARY_LIMIT = 100
+_ATTEMPTS = 3
+_BACKOFF_S = 1.0
+_RETRY_STATUSES = frozenset(
+    {
+        HTTPStatus.TOO_MANY_REQUESTS,
+        HTTPStatus.INTERNAL_SERVER_ERROR,
+        HTTPStatus.BAD_GATEWAY,
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        HTTPStatus.GATEWAY_TIMEOUT,
+    }
+)
 
 type Fetch = Callable[[str, bytes | None], bytes]
 type Span = tuple[str, str | None, str | None]
@@ -62,6 +75,49 @@ class Finding:
     pin: Pin
     sources: tuple[str, ...]
     advisories: tuple[Advisory, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AdvisoryException:
+    pin: Pin
+    advisory_ids: tuple[str, ...]
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class Waived:
+    exception: AdvisoryException
+    sources: tuple[str, ...]
+    advisories: tuple[Advisory, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ExceptionProblem:
+    pin: Pin
+    advisory_ids: tuple[str, ...]
+    detail: str
+
+
+@dataclass(frozen=True, slots=True)
+class Evaluation:
+    findings: tuple[Finding, ...]
+    waived: tuple[Waived, ...]
+    problems: tuple[ExceptionProblem, ...]
+
+
+class _ExceptionEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    package: str
+    version: str
+    advisory_ids: list[str]
+    reason: str
+
+
+class _ExceptionsFile(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    exceptions: list[_ExceptionEntry] = []
 
 
 class _Listed(BaseModel):
@@ -216,22 +272,98 @@ def audit(pins: Mapping[Pin, tuple[str, ...]], fetch: Fetch) -> list[Finding]:
     return sorted(findings, key=_rank)
 
 
-def render(findings: Sequence[Finding], inventory: Inventory, *, details: bool) -> list[str]:
+def load_exceptions(path: Path) -> tuple[AdvisoryException, ...]:
+    if not path.exists():
+        return ()
+    parsed = _ExceptionsFile.model_validate(tomllib.loads(path.read_text()))
+    seen: set[tuple[Pin, str]] = set()
+    entries: list[AdvisoryException] = []
+    for entry in parsed.exceptions:
+        package = _require_token(entry.package, "package")
+        version = _require_token(entry.version, "version")
+        reason = entry.reason.strip()
+        if not reason:
+            raise ValueError(f"exception for {package} {version} requires a non-empty reason")
+        pin = Pin(normalize(package), version)
+        if not entry.advisory_ids:
+            raise ValueError(f"exception for {pin.name} {pin.version} must list at least one advisory_id")
+        ids = tuple(_require_token(identifier, "advisory_id") for identifier in entry.advisory_ids)
+        for identifier in ids:
+            if (pin, identifier) in seen:
+                raise ValueError(f"duplicate exception for {pin.name} {pin.version} ({identifier})")
+            seen.add((pin, identifier))
+        entries.append(AdvisoryException(pin=pin, advisory_ids=ids, reason=reason))
+    return tuple(entries)
+
+
+def apply_exceptions(
+    findings: Sequence[Finding],
+    exceptions: Sequence[AdvisoryException],
+) -> Evaluation:
+    by_pin: dict[Pin, list[AdvisoryException]] = {}
+    for entry in exceptions:
+        by_pin.setdefault(entry.pin, []).append(entry)
+
+    remaining: list[Finding] = []
+    waived_by_entry: dict[AdvisoryException, list[Advisory]] = {}
+    sources_by_pin: dict[Pin, tuple[str, ...]] = {}
+    problems: list[ExceptionProblem] = []
+    matched: set[tuple[Pin, str]] = set()
+
+    for finding in findings:
+        sources_by_pin[finding.pin] = finding.sources
+        entries = by_pin.get(finding.pin)
+        if not entries:
+            remaining.append(finding)
+            continue
+        kept, waived, found_problems, hits = _match_finding(finding, entries)
+        if kept is not None:
+            remaining.append(kept)
+        for entry, items in waived.items():
+            waived_by_entry.setdefault(entry, []).extend(items)
+        problems.extend(found_problems)
+        matched.update(hits)
+
+    for entry in exceptions:
+        unused = tuple(
+            identifier for identifier in entry.advisory_ids if (entry.pin, identifier) not in matched
+        )
+        if unused:
+            problems.append(ExceptionProblem(entry.pin, unused, "unused exception"))
+
+    waived_list = tuple(
+        Waived(entry, sources_by_pin[entry.pin], tuple(waived_by_entry[entry]))
+        for entry in exceptions
+        if entry in waived_by_entry
+    )
+    return Evaluation(tuple(sorted(remaining, key=_rank)), waived_list, tuple(problems))
+
+
+def render(
+    findings: Sequence[Finding],
+    inventory: Inventory,
+    *,
+    details: bool,
+    waived: Sequence[Waived] = (),
+    problems: Sequence[ExceptionProblem] = (),
+) -> list[str]:
     sources = {source for named in inventory.pins.values() for source in named}
     total = sum(len(finding.advisories) for finding in findings)
+    excepted = len({(item.exception.pin, advisory.ids) for item in waived for advisory in item.advisories})
     checked = f"{len(inventory.pins)} package versions from {len(sources)} sources checked against OSV"
-    lines = [f"{checked}: {len(findings)} with advisories, {total} advisories"]
+    suffix = f" ({excepted} excepted)" if excepted else ""
+    lines = [f"{checked}: {len(findings)} with advisories, {total} advisories{suffix}"]
     if findings:
-        header = ("package", "version", *(severity.lower() for severity in SEVERITIES), "clear from", "where")
-        rows = [header, *(_row(finding) for finding in findings)]
-        widths = [max(len(row[column]) for row in rows) for column in range(len(header))]
+        lines.extend(_render_findings(findings, details=details))
+    if waived:
+        lines.extend(_render_waived(waived, details=details))
+    if problems:
         lines.append("")
-        for finding, row in zip((None, *findings), rows, strict=True):
-            lines.append(
-                "  ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip()
-            )
-            if details and finding is not None:
-                lines.extend(_detail(advisory) for advisory in finding.advisories)
+        lines.extend(
+            f"exception problem: {problem.pin.name} {problem.pin.version} "
+            f"({', '.join(problem.advisory_ids)}): {problem.detail}"
+            for problem in problems
+        )
     if inventory.unchecked:
         lines.append("")
         lines.extend(
@@ -242,17 +374,20 @@ def render(findings: Sequence[Finding], inventory: Inventory, *, details: bool) 
 
 
 def fetch_osv(path: str, body: bytes | None) -> bytes:
-    connection = http.client.HTTPSConnection(_HOST, timeout=_TIMEOUT_S)
-    try:
-        method = "GET" if body is None else "POST"
-        connection.request(method, path, body=body, headers={"Content-Type": "application/json"})
-        response = connection.getresponse()
-        payload = response.read()
-    finally:
-        connection.close()
-    if response.status != HTTPStatus.OK:
-        raise OSError(f"{_HOST}{path} answered {response.status}")
-    return payload
+    for attempt in range(_ATTEMPTS):
+        if attempt:
+            time.sleep(_BACKOFF_S * (2 ** (attempt - 1)))
+        try:
+            status, payload = _request_osv(path, body)
+        except (OSError, http.client.HTTPException):
+            if attempt + 1 == _ATTEMPTS:
+                raise
+            continue
+        if status == HTTPStatus.OK:
+            return payload
+        if status not in _RETRY_STATUSES or attempt + 1 == _ATTEMPTS:
+            raise OSError(f"{_HOST}{path} answered {status}")
+    raise OSError(f"{_HOST}{path} failed after {_ATTEMPTS} attempts")
 
 
 def main(argv: Sequence[str] | None = None, fetch: Fetch = fetch_osv, root: Path = ROOT) -> int:
@@ -263,13 +398,25 @@ def main(argv: Sequence[str] | None = None, fetch: Fetch = fetch_osv, root: Path
     arguments = parser.parse_args(argv)
     inventory = read_inventory(root)
     try:
+        exceptions = load_exceptions(root / EXCEPTIONS)
+    except (OSError, ValueError) as error:
+        print(f"advisory exceptions invalid: {error}", file=sys.stderr)
+        return 2
+    try:
         findings = audit(inventory.pins, fetch)
     except (OSError, http.client.HTTPException, ValueError) as error:
         print(f"advisory lookup failed: {error}", file=sys.stderr)
         return 2
-    for line in render(findings, inventory, details=arguments.details):
+    evaluation = apply_exceptions(findings, exceptions)
+    for line in render(
+        evaluation.findings,
+        inventory,
+        details=arguments.details,
+        waived=evaluation.waived,
+        problems=evaluation.problems,
+    ):
         print(line)
-    return 1 if findings else 0
+    return 1 if evaluation.findings or evaluation.problems else 0
 
 
 def _query(pin: Pin, token: str | None) -> dict[str, object]:
@@ -403,6 +550,89 @@ def _row(finding: Finding) -> tuple[str, ...]:
         clear_from(finding.pin, finding.advisories),
         ", ".join(finding.sources),
     )
+
+
+def _request_osv(path: str, body: bytes | None) -> tuple[int, bytes]:
+    connection = http.client.HTTPSConnection(_HOST, timeout=_TIMEOUT_S)
+    try:
+        method = "GET" if body is None else "POST"
+        connection.request(method, path, body=body, headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        return response.status, response.read()
+    finally:
+        connection.close()
+
+
+def _require_token(value: str, field: str) -> str:
+    if not value or any(character.isspace() for character in value):
+        raise ValueError(f"{field} must be a non-empty token without whitespace")
+    return value
+
+
+def _match_finding(
+    finding: Finding,
+    entries: Sequence[AdvisoryException],
+) -> tuple[
+    Finding | None,
+    dict[AdvisoryException, list[Advisory]],
+    list[ExceptionProblem],
+    set[tuple[Pin, str]],
+]:
+    kept: list[Advisory] = []
+    waived: dict[AdvisoryException, list[Advisory]] = {}
+    problems: list[ExceptionProblem] = []
+    matched: set[tuple[Pin, str]] = set()
+    for advisory in finding.advisories:
+        hits = [
+            (entry, identifier)
+            for entry in entries
+            for identifier in entry.advisory_ids
+            if identifier in advisory.ids
+        ]
+        if not hits:
+            kept.append(advisory)
+            continue
+        matched.update((entry.pin, identifier) for entry, identifier in hits)
+        fixed = clear_from(finding.pin, [advisory])
+        if fixed != NO_FIX:
+            kept.append(advisory)
+            ids = tuple(dict.fromkeys(identifier for _, identifier in hits))
+            problems.append(ExceptionProblem(finding.pin, ids, f"fix listed in OSV ({fixed})"))
+        else:
+            for entry in dict.fromkeys(entry for entry, _ in hits):
+                waived.setdefault(entry, []).append(advisory)
+    remaining = Finding(finding.pin, finding.sources, tuple(kept)) if kept else None
+    return remaining, waived, problems, matched
+
+
+def _render_findings(findings: Sequence[Finding], *, details: bool) -> list[str]:
+    header = ("package", "version", *(severity.lower() for severity in SEVERITIES), "clear from", "where")
+    rows = [header, *(_row(finding) for finding in findings)]
+    widths = [max(len(row[column]) for row in rows) for column in range(len(header))]
+    lines = [""]
+    for finding, row in zip((None, *findings), rows, strict=True):
+        lines.append("  ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip())
+        if details and finding is not None:
+            lines.extend(_detail(advisory) for advisory in finding.advisories)
+    return lines
+
+
+def _render_waived(waived: Sequence[Waived], *, details: bool) -> list[str]:
+    lines = [""]
+    for item in waived:
+        pin = item.exception.pin
+        waived_ids = ", ".join(
+            identifier
+            for identifier in item.exception.advisory_ids
+            if any(identifier in advisory.ids for advisory in item.advisories)
+        )
+        lines.append(
+            f"excepted: {pin.name} {pin.version} ({', '.join(item.sources)}) "
+            f"[{waived_ids}]: {item.exception.reason}"
+        )
+        if details:
+            lines.extend(_detail(advisory) for advisory in item.advisories)
+    return lines
 
 
 def _detail(advisory: Advisory) -> str:

@@ -1,0 +1,10 @@
+[[exceptions]]
+package = "orjson"
+version = "3.13.0"
+advisory_ids = [
+    "CVE-2026-111182",
+    "CVE-2026-111186",
+    "CVE-2026-111189",
+    "CVE-2026-120506",
+]
+reason = "No upstream PyPI fix yet; 3.13.0 is the latest release on PyPI. Pulled in by vllm==0.34.0 in sidecar-vllm, which serves localhost on a Linux GPU pod. Remove once a fixed orjson release or a vllm release off orjson is locked. Reviewed 2026-12-20."

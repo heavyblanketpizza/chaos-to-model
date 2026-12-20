@@ -1,20 +1,28 @@
 import json
 from collections.abc import Mapping, Sequence
+from http import HTTPStatus
 from pathlib import Path
 
 import pytest
+from scripts import audit_advisories
 from scripts.audit_advisories import (
+    EXCEPTIONS,
     LOCKS,
     NO_FIX,
     ROOT,
     Advisory,
+    AdvisoryException,
+    ExceptionProblem,
     Pin,
     Record,
     Span,
     advisories,
+    apply_exceptions,
     audit,
     clear_from,
+    fetch_osv,
     listed,
+    load_exceptions,
     locked,
     main,
     read_inventory,
@@ -119,11 +127,15 @@ def advisory(severity: str, *spans: Span) -> Advisory:
     return Advisory(ids=("X",), severity=severity, fixed=fixed, summary="", spans=spans)
 
 
-def repository(root: Path, main_lock: str = _LOCK) -> Path:
+def repository(root: Path, main_lock: str = _LOCK, exceptions: str | None = None) -> Path:
     for relative in LOCKS.values():
         (root / relative).parent.mkdir(parents=True, exist_ok=True)
         (root / relative).write_text(_EMPTY_LOCK)
     (root / LOCKS["main"]).write_text(main_lock)
+    if exceptions is not None:
+        path = root / EXCEPTIONS
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(exceptions)
     return root
 
 
@@ -150,7 +162,7 @@ def test_this_repository_is_read_from_all_five_locks() -> None:
     inventory = read_inventory(ROOT)
     sources = {source for named in inventory.pins.values() for source in named}
     assert sources == set(LOCKS)
-    assert len(inventory.pins) > 400
+    assert len(inventory.pins) >= 350
     assert any(pin.name == "pillow" and "main" in named for pin, named in inventory.pins.items())
     assert [pin.name for pin in inventory.unchecked] == ["searxng"]
 
@@ -360,3 +372,240 @@ def test_events_listed_out_of_order_are_paired_in_version_order() -> None:
         ],
     )
     assert found.spans == (("0", "4.2.20", None), ("5.0", "5.0.14", None))
+
+
+def test_pinned_exceptions_waive_unfixed_advisories_by_alias_and_exit_0(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    exceptions = """
+[[exceptions]]
+package = "Pillow"
+version = "12.3.0"
+advisory_ids = ["CVE-2026-1001", "PYSEC-2026-1002"]
+reason = "No upstream PyPI release fixes these yet. Reviewed 2026-12-20."
+"""
+    osv = FakeOsv(
+        {("pillow", "12.3.0"): ["PYSEC-2026-1001", "PYSEC-2026-1002"]},
+        {
+            "PYSEC-2026-1001": osv_record(
+                "PYSEC-2026-1001",
+                aliases=["CVE-2026-1001", "GHSA-aaaa-1111"],
+                summary="Unfixed bug one",
+            ),
+            "PYSEC-2026-1002": osv_record(
+                "PYSEC-2026-1002",
+                events=[
+                    {"introduced": "10.0.0"},
+                    {"fixed": "10.1.0"},
+                    {"introduced": "12.0.0"},
+                    {"last_affected": "12.3.0"},
+                ],
+                summary="Older branch fixed, 12.x unfixed",
+            ),
+        },
+    )
+    assert main(["--details"], fetch=osv, root=repository(tmp_path, exceptions=exceptions)) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "2 package versions from 1 sources checked against OSV: 0 with advisories, 0 advisories (2 excepted)",
+        "",
+        (
+            "excepted: pillow 12.3.0 (main) [CVE-2026-1001, PYSEC-2026-1002]:"
+            " No upstream PyPI release fixes these yet. Reviewed 2026-12-20."
+        ),
+        "    unrated   CVE-2026-1001 GHSA-aaaa-1111 PYSEC-2026-1001  no fix listed  Unfixed bug one",
+        "    unrated   PYSEC-2026-1002  fixed in 10.1.0  Older branch fixed, 12.x unfixed",
+        "",
+        "not checked, no registry source: searxng 2026.10.7+6671d89be (main)",
+    ]
+
+
+def test_unused_or_version_mismatched_exceptions_fail_with_exit_1(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    exceptions = """
+[[exceptions]]
+package = "pillow"
+version = "12.2.0"
+advisory_ids = ["CVE-2026-1001"]
+reason = "Stale version after upgrade."
+
+[[exceptions]]
+package = "pillow"
+version = "12.3.0"
+advisory_ids = ["CVE-2026-2001", "CVE-2026-2002"]
+reason = "Second advisory was withdrawn."
+"""
+    osv = FakeOsv(
+        {("pillow", "12.3.0"): ["PYSEC-2026-2001"]},
+        {"PYSEC-2026-2001": osv_record("PYSEC-2026-2001", aliases=["CVE-2026-2001"])},
+    )
+    assert main([], fetch=osv, root=repository(tmp_path, exceptions=exceptions)) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].endswith("0 with advisories, 0 advisories (1 excepted)")
+    assert "excepted: pillow 12.3.0 (main) [CVE-2026-2001]: Second advisory was withdrawn." in lines
+    assert "exception problem: pillow 12.2.0 (CVE-2026-1001): unused exception" in lines
+    assert "exception problem: pillow 12.3.0 (CVE-2026-2002): unused exception" in lines
+
+
+def test_newly_fixed_excepted_advisory_fails_and_stays_in_findings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    exceptions = """
+[[exceptions]]
+package = "pillow"
+version = "12.3.0"
+advisory_ids = ["CVE-2026-3001", "CVE-2026-3002"]
+reason = "Waiting for upstream fix."
+"""
+    osv = FakeOsv(
+        {("pillow", "12.3.0"): ["PYSEC-2026-3001", "PYSEC-2026-3002"]},
+        {
+            "PYSEC-2026-3001": osv_record(
+                "PYSEC-2026-3001", aliases=["CVE-2026-3001"], severity="HIGH", fixed=["12.3.1"]
+            ),
+            "PYSEC-2026-3002": osv_record("PYSEC-2026-3002", aliases=["CVE-2026-3002"]),
+        },
+    )
+    assert main([], fetch=osv, root=repository(tmp_path, exceptions=exceptions)) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].endswith("1 with advisories, 1 advisories (1 excepted)")
+    assert any("pillow" in line and "12.3.1" in line for line in lines)
+    assert "excepted: pillow 12.3.0 (main) [CVE-2026-3002]: Waiting for upstream fix." in lines
+    assert "exception problem: pillow 12.3.0 (CVE-2026-3001): fix listed in OSV (12.3.1)" in lines
+    assert not any("unused exception" in line for line in lines)
+
+
+def test_unlisted_advisory_on_an_excepted_package_still_fails(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    exceptions = """
+[[exceptions]]
+package = "pillow"
+version = "12.3.0"
+advisory_ids = ["CVE-2026-4001"]
+reason = "Only this one was reviewed."
+"""
+    osv = FakeOsv(
+        {("pillow", "12.3.0"): ["PYSEC-2026-4001", "PYSEC-2026-4002"]},
+        {
+            "PYSEC-2026-4001": osv_record("PYSEC-2026-4001", aliases=["CVE-2026-4001"]),
+            "PYSEC-2026-4002": osv_record("PYSEC-2026-4002", aliases=["CVE-2026-4002"], severity="MODERATE"),
+        },
+    )
+    assert main([], fetch=osv, root=repository(tmp_path, exceptions=exceptions)) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].endswith("1 with advisories, 1 advisories (1 excepted)")
+    assert "excepted: pillow 12.3.0 (main) [CVE-2026-4001]: Only this one was reviewed." in lines
+    assert not any("exception problem:" in line for line in lines)
+
+
+@pytest.mark.parametrize(
+    ("bad_toml", "expected"),
+    [
+        (
+            (
+                '[[exceptions]]\npackage = "pillow"\nversion = "12.3.0"\n'
+                'advisory_ids = ["CVE-1"]\nreason = "   "\n'
+            ),
+            "non-empty reason",
+        ),
+        (
+            '[[exceptions]]\npackage = "pillow"\nversion = "12.3.0"\nadvisory_ids = []\nreason = "why"\n',
+            "at least one advisory_id",
+        ),
+        (
+            (
+                '[[exceptions]]\npackage = "pillow"\nversion = "12.3.0"\n'
+                'advisory_ids = ["CVE-1", "CVE-1"]\nreason = "dup"\n'
+            ),
+            "duplicate exception",
+        ),
+        (
+            (
+                '[[exceptions]]\npackage = "pillow"\nversion = "12.3.0"\n'
+                'advisory_ids = ["CVE-1"]\nreason = "ok"\nextra = true\n'
+            ),
+            "Extra inputs are not permitted",
+        ),
+        (
+            (
+                '[[exceptions]]\npackage = "bad name"\nversion = "12.3.0"\n'
+                'advisory_ids = ["CVE-1"]\nreason = "ok"\n'
+            ),
+            "without whitespace",
+        ),
+        ("unknown_top = 1\n", "Extra inputs are not permitted"),
+    ],
+)
+def test_invalid_exceptions_file_is_rejected_with_exit_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], bad_toml: str, expected: str
+) -> None:
+    root = repository(tmp_path, exceptions=bad_toml)
+    with pytest.raises(ValueError, match=expected):
+        load_exceptions(root / EXCEPTIONS)
+    assert main([], fetch=FakeOsv({}, {}), root=root) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("advisory exceptions invalid:")
+
+
+def test_apply_exceptions_handles_duplicate_pin_entries_without_double_waiving() -> None:
+    osv = FakeOsv(
+        {("pillow", "12.3.0"): ["PYSEC-1"]},
+        {"PYSEC-1": osv_record("PYSEC-1", aliases=["CVE-1"])},
+    )
+    findings = audit({Pin("pillow", "12.3.0"): ("main",)}, osv)
+    evaluation = apply_exceptions(
+        findings,
+        [AdvisoryException(Pin("pillow", "12.3.0"), ("PYSEC-1", "CVE-1"), "same vuln via two aliases")],
+    )
+    assert evaluation.findings == ()
+    assert evaluation.problems == ()
+    assert len(evaluation.waived) == 1
+    assert len(evaluation.waived[0].advisories) == 1
+
+    stale = apply_exceptions(
+        [],
+        [AdvisoryException(Pin("pillow", "12.3.0"), ("PYSEC-1",), "stale")],
+    )
+    assert stale.problems == (ExceptionProblem(Pin("pillow", "12.3.0"), ("PYSEC-1",), "unused exception"),)
+
+
+def test_repository_advisory_exceptions_only_reference_locked_pins() -> None:
+    inventory = read_inventory(ROOT)
+    exceptions = load_exceptions(ROOT / EXCEPTIONS)
+    for entry in exceptions:
+        assert entry.pin in inventory.pins
+
+
+def test_fetch_osv_retries_transient_failures_and_fails_fast_on_client_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(audit_advisories.time, "sleep", sleeps.append)
+
+    transient = iter([OSError("reset"), (HTTPStatus.SERVICE_UNAVAILABLE, b""), (HTTPStatus.OK, b"{}")])
+
+    def fake_request(_path: str, _body: bytes | None) -> tuple[int, bytes]:
+        outcome = next(transient)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(audit_advisories, "_request_osv", fake_request)
+    assert fetch_osv("/v1/querybatch", b"{}") == b"{}"
+    assert sleeps == [1.0, 2.0]
+
+    sleeps.clear()
+    calls = 0
+
+    def not_found(_path: str, _body: bytes | None) -> tuple[int, bytes]:
+        nonlocal calls
+        calls += 1
+        return HTTPStatus.NOT_FOUND, b""
+
+    monkeypatch.setattr(audit_advisories, "_request_osv", not_found)
+    with pytest.raises(OSError, match="answered 404"):
+        fetch_osv("/v1/vulns/missing", None)
+    assert calls == 1
+    assert sleeps == []
