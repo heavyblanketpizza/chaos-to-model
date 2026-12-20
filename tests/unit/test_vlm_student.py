@@ -760,6 +760,7 @@ def test_tune_flattens_multi_image_pixel_values_lists_and_restores_collator(
         del model, optimizer, train_dataset, val_dataset, args, train_on_completions
         collate = sys.modules["mlx_vlm.lora"]._collate_arrays
         seen_inside.append(collate([["img_a", "img_b"]]))
+        seen_inside.append(collate(["single", ["img_a", "img_b"]]))
         seen_inside.append(collate(["single"]))
 
     _install_fake_runtime(
@@ -780,6 +781,89 @@ def test_tune_flattens_multi_image_pixel_values_lists_and_restores_collator(
     ):
         pass
 
-    assert seen_inside == [["img_a", "img_b"], "stacked"]
+    assert seen_inside == [["img_a", "img_b"], ["single", "img_a", "img_b"], "stacked"]
     assert orig_calls == [["single"]]
     assert lora_mod._collate_arrays is _orig_collate
+
+
+def test_tune_loads_mlx_vlm_trainer_top_level_layout_without_learning_rate_arg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_mx = _FakeMx()
+    seeds: list[int] = []
+    peak_resets: list[bool] = []
+    seen_args: list[Any] = []
+
+    class _NoLrTrainingArgs:
+        def __init__(self, *, batch_size: int, iters: int, adapter_file: str, **_unused: Any) -> None:
+            del _unused
+            self.batch_size = batch_size
+            self.iters = iters
+            self.adapter_file = adapter_file
+
+    def _strict_args(  # noqa: PLR0913
+        *,
+        batch_size: int,
+        iters: int,
+        steps_per_report: int,
+        steps_per_eval: int,
+        steps_per_save: int,
+        max_seq_length: int,
+        adapter_file: str,
+        grad_checkpoint: bool,
+    ) -> _NoLrTrainingArgs:
+        del steps_per_report, steps_per_eval, steps_per_save, max_seq_length, grad_checkpoint
+        return _NoLrTrainingArgs(batch_size=batch_size, iters=iters, adapter_file=adapter_file)
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self.config = {"model_type": "qwen2_5_vl"}
+
+        def eval(self) -> None:
+            pass
+
+    def _fake_train(  # noqa: PLR0913
+        *,
+        model: Any,
+        optimizer: Any,
+        train_dataset: Any,
+        val_dataset: Any,
+        args: _NoLrTrainingArgs,
+        train_on_completions: bool,
+    ) -> tuple[float, int]:
+        del model, optimizer, train_dataset, val_dataset, train_on_completions
+        seen_args.append(args)
+        return (0.5, 42)
+
+    _install_fake_runtime(monkeypatch, model_factory=_FakeModel, fake_mx=fake_mx, reply_text="ok")
+    mx_mod = sys.modules["mlx.core"]
+    mx_mod.random = SimpleNamespace(seed=seeds.append)  # type: ignore[attr-defined]
+    mx_mod.reset_peak_memory = lambda: peak_resets.append(True)  # type: ignore[attr-defined]
+
+    optim_mod = ModuleType("mlx.optimizers")
+    optim_mod.Adam = lambda learning_rate: ("adam", learning_rate)  # type: ignore[attr-defined]
+    trainer_mod = ModuleType("mlx_vlm.trainer")
+    trainer_mod.train = _fake_train  # type: ignore[attr-defined]
+    trainer_mod.TrainingArgs = _strict_args  # type: ignore[attr-defined]
+    trainer_mod.VisionDataset = _FakeVisionDataset  # type: ignore[attr-defined]
+    trainer_mod.find_all_linear_names = lambda _model: ["q_proj"]  # type: ignore[attr-defined]
+    trainer_mod.get_peft_model = lambda model, *_a, **_kw: model  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mlx.optimizers", optim_mod)
+    monkeypatch.setitem(sys.modules, "mlx_vlm.trainer", trainer_mod)
+    monkeypatch.setitem(sys.modules, "mlx_vlm.lora", None)  # type: ignore[arg-type]
+    monkeypatch.setitem(sys.modules, "mlx_vlm.trainer.sft_trainer", None)  # type: ignore[arg-type]
+
+    snap = VlmSnapshot(model="test/vlm", path=tmp_path, revision="rev")
+    rows = [[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]]
+    with MlxVlmStudent().tune(
+        snap,
+        rows,
+        adapters=tmp_path / "adapters",
+        config=ProxyConfig(iters=3, seed=17),
+        log=tmp_path / "train.log",
+    ) as (_, training):
+        assert training == VlmTraining(loss=0.5, tokens=42)
+
+    assert len(seen_args) == 1
+    assert seeds == [17]
+    assert peak_resets == [True]

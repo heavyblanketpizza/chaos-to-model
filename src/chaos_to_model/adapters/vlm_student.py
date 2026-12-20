@@ -13,6 +13,8 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, TextIO, cast
 
+import numpy as np
+
 from chaos_to_model.config import ProxyConfig
 from chaos_to_model.core.errors import ConfigError
 
@@ -268,6 +270,18 @@ def _load_lora_bundle() -> _LoraBundle | None:
             adam=optim.Adam,
         )
     except (ImportError, AttributeError):
+        pass
+    try:
+        trainer = importlib.import_module("mlx_vlm.trainer")
+        return _LoraBundle(
+            train=trainer.train,
+            training_args=trainer.TrainingArgs,
+            vision_dataset=trainer.VisionDataset,
+            find_all_linear_names=trainer.find_all_linear_names,
+            get_peft_model=trainer.get_peft_model,
+            adam=optim.Adam,
+        )
+    except (ImportError, AttributeError):
         return None
 
 
@@ -307,17 +321,20 @@ def _maybe_train(  # noqa: PLR0913
             train_on_completions=True,
         )
         adapter_file = adapters / ADAPTERS
-        training_args = bundle.training_args(
-            batch_size=min(config.batch_size, len(dataset_rows)),
-            iters=config.iters,
-            steps_per_report=REPORT_EVERY,
-            steps_per_eval=config.iters + 1,
-            steps_per_save=config.iters + 1,
-            max_seq_length=config.max_seq_length,
-            adapter_file=str(adapter_file),
-            grad_checkpoint=True,
-            learning_rate=config.learning_rate,
-        )
+        args_kwargs: dict[str, Any] = {
+            "batch_size": min(config.batch_size, len(dataset_rows)),
+            "iters": config.iters,
+            "steps_per_report": REPORT_EVERY,
+            "steps_per_eval": config.iters + 1,
+            "steps_per_save": config.iters + 1,
+            "max_seq_length": config.max_seq_length,
+            "adapter_file": str(adapter_file),
+            "grad_checkpoint": True,
+        }
+        if _accepts_kwarg(bundle.training_args, "learning_rate"):
+            args_kwargs["learning_rate"] = config.learning_rate
+        training_args = bundle.training_args(**args_kwargs)
+        _prepare_rng_and_memory(config.seed)
         train_kwargs: dict[str, Any] = {
             "model": model,
             "optimizer": optimizer,
@@ -561,6 +578,29 @@ def _snapshot_layer_calls(model: Any) -> list[tuple[type[Any], Any]]:  # noqa: A
     return saved
 
 
+def _accepts_kwarg(target: Any, name: str) -> bool:  # noqa: ANN401
+    try:
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return True
+    return name in params or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
+def _prepare_rng_and_memory(seed: int) -> None:
+    np.random.seed(seed)  # noqa: NPY002
+    try:
+        mx = importlib.import_module("mlx.core")
+    except ModuleNotFoundError:
+        return
+    random_mod = getattr(mx, "random", None)
+    seed_fn = getattr(random_mod, "seed", None)
+    if callable(seed_fn):
+        seed_fn(seed)
+    reset_peak = getattr(mx, "reset_peak_memory", None)
+    if callable(reset_peak):
+        reset_peak()
+
+
 @contextmanager
 def _patch_list_collation(train_fn: Callable[..., Any]) -> Generator[None]:
     """Allow mlx-vlm's _collate_arrays to pass through multi-image pixel_values lists."""
@@ -571,8 +611,8 @@ def _patch_list_collation(train_fn: Callable[..., Any]) -> Generator[None]:
         return
 
     def _safe_collate(values: Sequence[Any]) -> Any:  # noqa: ANN401
-        if values and isinstance(values[0], list):
-            return [item for sublist in values for item in sublist]
+        if any(isinstance(item, list) for item in values):
+            return [elem for item in values for elem in (item if isinstance(item, list) else [item])]
         return original(values)
 
     module._collate_arrays = _safe_collate  # type: ignore[attr-defined]  # noqa: SLF001
