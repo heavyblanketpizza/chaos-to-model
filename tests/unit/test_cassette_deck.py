@@ -3431,6 +3431,13 @@ def test_boot_scene_partial_progress_emits_subcell_eighth_blocks() -> None:
     assert seen_subcells, "expected subcell eighth-block glyphs during partial tape loader progress"
 
 
+def test_boot_checks_reports_unconfined_workers_on_linux(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("chaos_to_model.cli.deck.boot_scene.platform.system", lambda: "Linux")
+    checks = {check.tag: check for check in default_boot_checks(BootRuntimeInfo(sandbox=True))}
+    assert "unconfined" in checks["SANDBOX"].detail
+    assert "denied" not in checks["SANDBOX"].detail
+
+
 def test_cassette_session_settled_v_key_invokes_post_verify_and_browse_verify(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

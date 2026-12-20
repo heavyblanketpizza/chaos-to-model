@@ -13,6 +13,7 @@ from chaos_to_model.config import (
     WorkspaceConfig,
     default_config_toml,
     load_config,
+    platform_config_toml,
 )
 from chaos_to_model.core.curation import SensitivityLevel
 from chaos_to_model.core.digest import digest_of
@@ -577,6 +578,7 @@ def test_linux_sidecar_overlay_merges_over_default_config(tmp_path: Path) -> Non
         (repo / "sidecar" / "c2m.linux.toml").read_text(encoding="utf-8"), encoding="utf-8"
     )
     linux = load_config(path, platform="linux")
+    assert linux.sandbox.enabled is False
     assert linux.generator.model == _QWEN
     assert linux.judge.model == _GEMMA
     assert linux.figures.enabled is True
@@ -584,3 +586,23 @@ def test_linux_sidecar_overlay_merges_over_default_config(tmp_path: Path) -> Non
     assert linux.figures.describer.serve == ("sidecar/serve.sh", "describer")
     assert linux.readers["paddleocr-vl"].serve == ("sidecar/serve.sh", "paddleocr-vl")
     assert linux.readers["glm-ocr"].serve == ("sidecar/serve.sh", "glm-ocr")
+
+
+def test_platform_config_toml_writes_linux_defaults_without_touching_macos(tmp_path: Path) -> None:
+    base = default_config_toml()
+    assert platform_config_toml(base, platform="darwin") == base
+
+    linux_text = platform_config_toml(base, platform="linux")
+    assert '# serve = ["mlx_lm.server"' not in linux_text
+    assert '# serve = ["sidecar/serve.sh", "teacher"]' in linux_text
+    assert '# serve = ["sidecar/serve.sh", "judge"]' in linux_text
+    linux = load_config(_write(tmp_path, linux_text), platform="linux")
+    assert linux.sandbox.enabled is False
+    assert linux.readers["glm-ocr"].model == "zai-org/GLM-OCR"
+    assert linux.figures.enabled is False
+    assert linux.figures.describer.model == _QWEN
+    assert linux.generator.model == _QWEN
+    assert linux.judge.model == _GEMMA
+    assert linux.describe.model == _QWEN
+    assert linux.generator.serve == ()
+    assert linux.judge.serve == ()

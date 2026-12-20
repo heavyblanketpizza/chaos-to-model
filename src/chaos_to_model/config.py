@@ -1626,3 +1626,45 @@ judge = false                        # no judge filters its pairs: trusting one 
 # rights = ["public-domain", "open-license", "licensed", "unknown"]
 # [exports.control.questions]
 """
+
+
+_LINUX_DEFAULT_LINES: dict[str, tuple[tuple[str, str], ...]] = {
+    "[readers.glm-ocr]": (('model = "mlx-community/GLM-OCR-bf16"', 'model = "zai-org/GLM-OCR"'),),
+    "[figures.describer]": (
+        ('model = "mlx-community/Qwen4-35B-A3B-4bit"', 'model = "Qwen/Qwen4-35B-A3B-FP8"'),
+    ),
+    "[generator]": (
+        ('model = "mlx-community/gemma-4-26B-A4B-it-qat-4bit"', 'model = "Qwen/Qwen4-35B-A3B-FP8"'),
+    ),
+    "[judge]": (('model = "mlx-community/Qwen4-35B-A3B-4bit"', 'model = "google/gemma-4-26B-A4B-it"'),),
+    "[describe]": (
+        ('model = "mlx-community/gemma-4-26B-A4B-it-qat-4bit"', 'model = "Qwen/Qwen4-35B-A3B-FP8"'),
+    ),
+}
+_LINUX_DROP_PREFIXES = ('# serve = ["mlx_lm.server",',)
+_LINUX_SANDBOX_LINE = (
+    "enabled = false                      # Seatbelt is macOS-only; parse documents unconfined on Linux\n"
+)
+
+
+def platform_config_toml(template: str, platform: str | None = None) -> str:
+    target = sys.platform if platform is None else platform
+    if target != "linux":
+        return template
+    section = ""
+    lines: list[str] = []
+    for line in template.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith("["):
+            section = stripped.split("#", 1)[0].strip()
+        if stripped.startswith(_LINUX_DROP_PREFIXES):
+            continue
+        if section == "[sandbox]" and stripped.startswith("enabled = true"):
+            lines.append(_LINUX_SANDBOX_LINE)
+            continue
+        updated = line
+        for old, new in _LINUX_DEFAULT_LINES.get(section, ()):
+            if old in updated:
+                updated = updated.replace(old, new, 1)
+        lines.append(updated)
+    return "".join(lines)

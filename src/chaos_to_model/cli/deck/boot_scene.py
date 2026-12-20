@@ -98,11 +98,12 @@ def default_boot_checks(info: BootRuntimeInfo | None = None) -> tuple[BootCheck,
         else f"local {machine or 'cpu'} execution · deterministic workers"
     )
 
-    sandbox_detail = (
-        "workers read with local GPU; network, home, writes denied"
-        if cfg.sandbox
-        else "sandbox disabled by workspace configuration"
-    )
+    if sys_name != "Darwin":
+        sandbox_detail = "unconfined workers (Seatbelt sandbox is macOS-only)"
+    elif cfg.sandbox:
+        sandbox_detail = "workers read with local GPU; network, home, writes denied"
+    else:
+        sandbox_detail = "sandbox disabled by workspace configuration"
     ws_note = f"{cfg.workspace_label} · " if cfg.workspace_label else ""
     storage_detail = f"{ws_note}Lance tables + DuckDB SQL + SHA-256 object store"
     readers_detail = f"{cfg.read_model or 'docling'} · paddleocr-vl / glm-ocr on escalate"

@@ -26,6 +26,7 @@ from chaos_to_model.config import (
     WorkspaceConfig,
     default_config_toml,
     load_config,
+    platform_config_toml,
 )
 from chaos_to_model.core.curation import HEADINGS, SensitivityLevel
 from chaos_to_model.core.errors import ConfigError, UnitError, WorkspaceError
@@ -291,7 +292,7 @@ class Workspace:
         if (root / CONFIG_FILE).exists():
             raise WorkspaceError(f"{root} is already a c2m workspace")
         root.mkdir(parents=True, exist_ok=True)
-        (root / CONFIG_FILE).write_text(default_config_toml(), encoding="utf-8")
+        (root / CONFIG_FILE).write_text(platform_config_toml(default_config_toml()), encoding="utf-8")
         TableStore(root).create_all()
         workspace = cls.open(root, sandbox=sandbox)
         workspace.inbox.mkdir(parents=True, exist_ok=True)
@@ -1136,7 +1137,8 @@ class Workspace:
             ok, detail = False, f"the probe failed: {error}"
         except ConfigError as error:
             ok, detail = False, str(error)
-        checks.append(Check("sandbox", ok, detail))
+        sandbox_optional = sys.platform != "darwin" and not self.config.sandbox.enabled
+        checks.append(Check("sandbox", ok, detail, optional=sandbox_optional))
         try:
             self._tables.verify_schemas()
             checks.append(Check("tables", ok=True, detail="every table matches its row model"))

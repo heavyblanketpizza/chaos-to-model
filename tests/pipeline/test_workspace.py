@@ -20,6 +20,7 @@ from chaos_to_model import (
     WriteResult,
 )
 from chaos_to_model.adapters.pdfmeta import read_back
+from chaos_to_model.config import load_config
 from chaos_to_model.core.digest import sha256_file
 from chaos_to_model.core.errors import ConfigError, WorkspaceError
 from chaos_to_model.pipeline.seatbelt import endpoint_of
@@ -639,3 +640,35 @@ def test_doctor_accepts_sidecar_and_legacy_checkout_serve_from_separate_workspac
     linux_checks = doctor(offline)
     for name in ("reader paddleocr-vl", "reader glm-ocr", "figures describer"):
         assert linux_checks[name].ok, f"{name}: {linux_checks[name].detail}"
+
+
+def test_init_on_linux_writes_linux_models_and_doctor_warns_not_fails_on_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr("chaos_to_model.workspace.load_config", load_config)
+    monkeypatch.setattr(
+        "chaos_to_model.workspace._linux_checks", lambda: [Check("linux", ok=True, detail="ok")]
+    )
+    root = tmp_path / "linux-ws"
+    ws = Workspace.init(root)
+    assert not (root / "c2m.linux.toml").exists()
+    assert ws.config.sandbox.enabled is False
+    assert ws.config.generator.model == "Qwen/Qwen4-35B-A3B-FP8"
+    assert ws.config.judge.model == "google/gemma-4-26B-A4B-it"
+    assert ws.config.readers["glm-ocr"].model == "zai-org/GLM-OCR"
+
+    close_services(root)
+    checks = doctor(root)
+    assert not checks["sandbox"].ok
+    assert checks["sandbox"].optional is True
+    assert "disabled" in checks["sandbox"].detail
+
+    (root / "c2m.toml").write_text(
+        (root / "c2m.toml").read_text(encoding="utf-8").replace("enabled = false", "enabled = true", 1),
+        encoding="utf-8",
+    )
+    strict_checks = doctor(root)
+    assert not strict_checks["sandbox"].ok
+    assert strict_checks["sandbox"].optional is False
+    assert "--no-sandbox" in strict_checks["sandbox"].detail

@@ -21,7 +21,7 @@ from scripts.pod_launch import (
     window_job,
 )
 
-from chaos_to_model.config import default_config_toml, load_config
+from chaos_to_model.config import default_config_toml, load_config, platform_config_toml
 
 ROOT = Path(__file__).resolve().parents[2]
 BOOTSTRAP = ROOT / "scripts" / "serve_pod" / "bootstrap.sh"
@@ -314,6 +314,17 @@ def test_sidecar_serve_defaults_match_macos_and_linux_configs(tmp_path: Path) ->
     assert f"--port 8003 --model {mac.figures.describer.model}" in mlx_describer
     mlx_glm = run_serve("mlx", "glm-ocr")
     assert f"--port 8001 --model {mac.readers['glm-ocr'].model}" in mlx_glm
+
+    linux_init = tmp_path / "linux-init"
+    linux_init.mkdir()
+    (linux_init / "c2m.toml").write_text(
+        platform_config_toml(default_config_toml(), platform="linux"), encoding="utf-8"
+    )
+    linux_fresh = load_config(linux_init / "c2m.toml", platform="linux")
+    assert linux_fresh.generator.model == linux.generator.model
+    assert linux_fresh.judge.model == linux.judge.model
+    assert linux_fresh.figures.describer.model == linux.figures.describer.model
+    assert linux_fresh.readers["glm-ocr"].model == linux.readers["glm-ocr"].model
 
     vllm_teacher = run_serve("vllm", "teacher")
     assert f"vllm serve {linux.generator.model} --host 127.0.0.1 --port 8080" in vllm_teacher
