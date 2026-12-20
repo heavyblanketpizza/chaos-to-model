@@ -253,7 +253,6 @@ def verdict(content: str, finish_reason: str | None) -> tuple[Check, Check]:
 
 
 def multimodal_verdict(content: str, finish_reason: str | None) -> tuple[Check, Check]:
-    """Parse critique-before-score atomic claims; fail support if any atomic claim is unsupported."""
     if finish_reason != "stop":
         detail = f"no verdict: the reply did not finish ({finish_reason})"
     else:
@@ -375,12 +374,7 @@ def _pair_images(
     return tuple(attachments)
 
 
-_DEFAULT_PER_LANGUAGE = JudgeConfig().per_language_labels
-
-
-def unlabelled(
-    connection: duckdb.DuckDBPyConnection, *, min_per_language: int = _DEFAULT_PER_LANGUAGE
-) -> list[QaPairRow]:
+def unlabelled(connection: duckdb.DuckDBPyConnection, *, min_per_language: int = 0) -> list[QaPairRow]:
     pairs = table_to_rows(connection.execute(_UNLABELLED).to_arrow_table(), QaPairRow)
     return stratified(pairs, labelled_languages(connection), min_per_language=min_per_language)
 

@@ -1,5 +1,4 @@
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-# pyright: reportMissingTypeStubs=false, reportAttributeAccessIssue=false
 
 import functools
 from collections.abc import Mapping, Sequence
@@ -8,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from numpy.typing import ArrayLike
 from PIL import Image
 from rapidocr import RapidOCR
 from rapidocr.ch_ppocr_rec import TextRecOutput
@@ -15,6 +15,7 @@ from rapidocr.main import RapidOCRError
 from rapidocr.utils.process_img import map_boxes_to_original
 from rapidocr.utils.typings import EngineType, LangDet, LangRec, ModelType, OCRVersion
 
+from chaos_to_model.adapters import accelerators
 from chaos_to_model.adapters.ocr import OcrLine
 from chaos_to_model.scripts import script_of
 
@@ -140,9 +141,7 @@ def cuda_enabled() -> bool:
     built = "CUDAExecutionProvider" in onnxruntime.get_available_providers()
     if not (built and Path("/dev/nvidiactl").exists()):
         return False
-    from chaos_to_model.adapters.accelerators import cuda_device  # noqa: PLC0415
-
-    if cuda_device() is None:
+    if accelerators.cuda_device() is None:
         return False
     preload = getattr(onnxruntime, "preload_dlls", None)
     if callable(preload):
@@ -150,7 +149,7 @@ def cuda_enabled() -> bool:
     return True
 
 
-def _normalized(box: Any, width: int, height: int) -> tuple[float, float, float, float]:  # noqa: ANN401
+def _normalized(box: ArrayLike, width: int, height: int) -> tuple[float, float, float, float]:
     points = np.asarray(box, dtype=float)
     left, right = float(points[:, 0].min()), float(points[:, 0].max())
     top, bottom = float(points[:, 1].min()), float(points[:, 1].max())

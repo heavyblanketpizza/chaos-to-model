@@ -81,7 +81,6 @@ select page_no, width_pt, height_pt from current_pages where doc_sha256 = ? orde
 """
 _PARSES = "select id, route, docling_json from current_parses where doc_sha256 = ?"
 _PAGES = "select page_no, parse_id from page_selection where doc_sha256 = ? order by page_no"
-_SVG = re.compile(r"<svg\b[^>]*>.*?</svg>", re.DOTALL | re.IGNORECASE)
 _DATA_IMG = re.compile(
     r"data:(image/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\s]+)",
     re.IGNORECASE,
@@ -761,8 +760,3 @@ def _matched_citations(
         if kind == expected:
             found.extend(citations.get((kind, number), ()))
     return tuple(dict.fromkeys(found))
-
-
-def inline_svgs(markup: str) -> tuple[str, ...]:
-    """Return raw inline <svg> blocks found in HTML or Markdown."""
-    return tuple(match.group(0) for match in _SVG.finditer(markup))

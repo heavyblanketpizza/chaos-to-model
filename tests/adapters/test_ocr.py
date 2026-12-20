@@ -4,7 +4,7 @@ import sys
 import types
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import pytest
 from PIL import Image
@@ -124,10 +124,10 @@ def test_mlx_backend_distinguishes_missing_package_from_backend_init_error(
 ) -> None:
     real_import = builtins.__import__
 
-    def raise_backend_init(name: str, *args: object, **kwargs: object) -> object:
+    def raise_backend_init(name: str, *args: Any, **kwargs: Any) -> object:
         if name == "mlx.core":
             raise ImportError("cudaMallocManaged(&data, size) failed: unknown error")
-        return real_import(name, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+        return real_import(name, *args, **kwargs)
 
     monkeypatch.delitem(sys.modules, "mlx.core", raising=False)
     monkeypatch.setattr(builtins, "__import__", raise_backend_init)
