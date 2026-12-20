@@ -43,7 +43,6 @@ from tests.describing import (
     seed_library,
 )
 from tests.factories import DOC, NOW
-from tests.making import SERVE
 from tests.stub_chat import stub_chat
 from tests.stub_web import stub_web
 
@@ -361,10 +360,18 @@ def test_doctor_accepts_a_stopped_describer_that_the_figures_stage_serves(offlin
     assert "the figures stage starts it" in describer.detail
 
 
-def serving(root: Path, generator: str, judge: str = SERVE["judge"]) -> None:
+_SIDECAR_SERVE = {
+    "generator": '# serve = ["sidecar/serve.sh", "teacher"]',
+    "judge": '# serve = ["sidecar/serve.sh", "judge"]',
+}
+
+
+def serving(root: Path, generator: str, judge: str = _SIDECAR_SERVE["judge"]) -> None:
     text = (root / "c2m.toml").read_text()
-    assert text.count(SERVE["generator"]) == text.count(SERVE["judge"]) == 1
-    (root / "c2m.toml").write_text(text.replace(SERVE["generator"], generator).replace(SERVE["judge"], judge))
+    assert text.count(_SIDECAR_SERVE["generator"]) == text.count(_SIDECAR_SERVE["judge"]) == 1
+    (root / "c2m.toml").write_text(
+        text.replace(_SIDECAR_SERVE["generator"], generator).replace(_SIDECAR_SERVE["judge"], judge)
+    )
 
 
 def test_doctor_accepts_a_stopped_generator_that_its_stages_serve_and_names_a_missing_command(

@@ -891,6 +891,21 @@ def _recipes_by_source(raw: dict[str, object]) -> dict[str, object]:
     return {**raw, "exports": filled}
 
 
+def _generator_roles_inherit(raw: dict[str, object]) -> dict[str, object]:
+    base, roles = raw.get("generator"), raw.get("generators")
+    if not isinstance(base, dict) or not isinstance(roles, dict):
+        return raw
+    base_map = cast("dict[str, object]", base)
+    inherited = {key: base_map[key] for key in ("model", "license", "family") if key in base_map}
+    filled: dict[str, object] = {
+        role: {**inherited, **cast("dict[str, object]", entry)}
+        if isinstance(entry, dict) and "model" not in entry
+        else entry
+        for role, entry in cast("dict[str, object]", roles).items()
+    }
+    return {**raw, "generators": filled}
+
+
 def _figures_of_an_earlier_file(raw: dict[str, object]) -> dict[str, object]:
     figures, readers = raw.get("figures"), raw.get("readers")
     if not isinstance(readers, dict):
@@ -958,7 +973,12 @@ class WorkspaceConfig(Frozen):
         if not isinstance(data, dict):
             return data
         raw = cast("dict[str, object]", data)
-        for migrate in (_kinds_from_names, _recipes_by_source, _figures_of_an_earlier_file):
+        for migrate in (
+            _kinds_from_names,
+            _recipes_by_source,
+            _generator_roles_inherit,
+            _figures_of_an_earlier_file,
+        ):
             raw = migrate(raw)
         return {key: value for key, value in raw.items() if key != "metadata_agent"}
 

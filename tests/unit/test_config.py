@@ -423,6 +423,17 @@ def test_a_generator_role_names_its_own_model(tmp_path: Path) -> None:
     assert config.generator_for("deep").base_url == WorkspaceConfig().generator.base_url
 
 
+def test_a_generator_role_without_model_inherits_generator_model(tmp_path: Path) -> None:
+    text = (
+        f'[generator]\nmodel = "{_QWEN}"\n'
+        f'[judge]\nmodel = "{_GEMMA}"\n'
+        '[generators.deep]\nbase_url = "http://127.0.0.1:9/v1"\n'
+    )
+    config = _load(tmp_path, text)
+    assert config.generator_for("deep").model == _QWEN
+    assert config.generator_for("deep").base_url == "http://127.0.0.1:9/v1"
+
+
 def test_a_recipe_names_a_generator_role(tmp_path: Path) -> None:
     config = WorkspaceConfig()
     deep = {name for name, recipe in config.recipes.items() if recipe.generator == "deep"}
