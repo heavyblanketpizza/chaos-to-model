@@ -967,7 +967,7 @@ class Workspace:
     def calibration_queue(self) -> list[QaPairRow]:
         from chaos_to_model.synthesis.judge import unlabelled  # noqa: PLC0415
 
-        return unlabelled(connect(self._tables))
+        return unlabelled(connect(self._tables), min_per_language=self.config.judge.per_language_labels)
 
     def pair_assets(self, pair: QaPairRow) -> tuple[PairAsset, ...]:
         con = connect(self._tables)

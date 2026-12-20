@@ -219,6 +219,8 @@ def test_calibrate_saves_each_answer_and_never_asks_again_what_you_could_not_tel
     runner = CliRunner()
     with stub_chat(respond, MODELS) as stub:
         configured(library, stub)
+        config = library / "c2m.toml"
+        config.write_text(config.read_text().replace("per_language_labels = 4", "per_language_labels = 2"))
         judged = runner.invoke(app, ["-w", str(library), "judge"])
     assert judged.exit_code == 0, judged.output
     assert "pairs judged" in judged.output
@@ -347,3 +349,10 @@ def test_unlabelled_puts_languages_able_to_reach_the_gate_first(library: Path) -
     assert [pair.language for pair in after[:remaining_major]] == [major] * remaining_major
     assert [pair.id for pair in after[:remaining_major]] == [pair.id for pair in queue[1:threshold]]
     assert {pair.language for pair in after[remaining_major:]} == {other}
+    config = library / "c2m.toml"
+    config.write_text(
+        config.read_text().replace("per_language_labels = 4", f"per_language_labels = {threshold}")
+    )
+    via_workspace = Workspace.open(library).calibration_queue()
+    assert [pair.language for pair in via_workspace[:remaining_major]] == [major] * remaining_major
+    assert {pair.language for pair in via_workspace[remaining_major:]} == {other}
