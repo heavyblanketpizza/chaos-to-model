@@ -109,7 +109,7 @@ def choose(readings: Mapping[str, tuple[str, float]]) -> tuple[str, float]:
 
 @functools.cache
 def _reader(models: tuple[str, ...]) -> _Reader:
-    root, cuda = models_dir(), _cuda()
+    root, cuda = models_dir(), cuda_enabled()
     return _Reader(engines=tuple((name, _engine(name, root, cuda=cuda)) for name in models))
 
 
@@ -134,11 +134,20 @@ def _engine(model: str, root: Path, *, cuda: bool) -> RapidOCR:
     )
 
 
-def _cuda() -> bool:
+def cuda_enabled() -> bool:
     import onnxruntime  # noqa: PLC0415
 
     built = "CUDAExecutionProvider" in onnxruntime.get_available_providers()
-    return built and Path("/dev/nvidiactl").exists()
+    if not (built and Path("/dev/nvidiactl").exists()):
+        return False
+    from chaos_to_model.adapters.accelerators import cuda_device  # noqa: PLC0415
+
+    if cuda_device() is None:
+        return False
+    preload = getattr(onnxruntime, "preload_dlls", None)
+    if callable(preload):
+        preload()
+    return True
 
 
 def _normalized(box: Any, width: int, height: int) -> tuple[float, float, float, float]:  # noqa: ANN401

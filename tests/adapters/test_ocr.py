@@ -1,4 +1,7 @@
+import builtins
 import importlib
+import sys
+import types
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
@@ -6,7 +9,7 @@ from typing import Protocol
 import pytest
 from PIL import Image
 
-from chaos_to_model.adapters import rapid
+from chaos_to_model.adapters import accelerators, rapid
 from chaos_to_model.adapters.ocr import OcrLine
 from chaos_to_model.adapters.pdfium import render_page
 from tests import corpus
@@ -82,3 +85,53 @@ def test_a_line_takes_the_korean_reading_only_when_it_is_hangul(
     readings: dict[str, tuple[str, float]], chosen: str
 ) -> None:
     assert rapid.choose(readings)[0] == chosen
+
+
+def _has_nvidiactl(path: Path) -> bool:
+    return str(path) == "/dev/nvidiactl"
+
+
+def test_rapid_cuda_preloads_onnxruntime_dlls_when_gpu_is_usable(monkeypatch: pytest.MonkeyPatch) -> None:
+    preloaded: list[bool] = []
+    fake_ort = types.SimpleNamespace(
+        get_available_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
+        preload_dlls=lambda: preloaded.append(True),
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setattr(Path, "exists", _has_nvidiactl)
+    monkeypatch.setattr(accelerators, "cuda_device", lambda: "NVIDIA A40")
+
+    assert rapid.cuda_enabled() is True
+    assert preloaded == [True]
+
+
+def test_rapid_cuda_falls_back_cleanly_when_gpu_cannot_initialize(monkeypatch: pytest.MonkeyPatch) -> None:
+    preloaded: list[bool] = []
+    fake_ort = types.SimpleNamespace(
+        get_available_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
+        preload_dlls=lambda: preloaded.append(True),
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setattr(Path, "exists", _has_nvidiactl)
+    monkeypatch.setattr(accelerators, "cuda_device", lambda: None)
+
+    assert rapid.cuda_enabled() is False
+    assert preloaded == []
+
+
+def test_mlx_backend_distinguishes_missing_package_from_backend_init_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_import = builtins.__import__
+
+    def raise_backend_init(name: str, *args: object, **kwargs: object) -> object:
+        if name == "mlx.core":
+            raise ImportError("cudaMallocManaged(&data, size) failed: unknown error")
+        return real_import(name, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.delitem(sys.modules, "mlx.core", raising=False)
+    monkeypatch.setattr(builtins, "__import__", raise_backend_init)
+    ok, detail = accelerators.mlx_backend()
+    assert ok is False
+    assert "failed to initialize its backend" in detail
+    assert "not installed" not in detail

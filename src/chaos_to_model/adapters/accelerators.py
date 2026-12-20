@@ -12,8 +12,10 @@ def cuda_device() -> str | None:
 def mlx_backend() -> tuple[bool, str]:
     try:
         import mlx.core as mx  # noqa: PLC0415
-    except ImportError as error:
+    except ModuleNotFoundError as error:
         return False, f"MLX is not installed ({error}); {_INSTALL}"
+    except ImportError as error:
+        return False, f"MLX failed to initialize its backend ({error}); {_INSTALL}"
     try:
         device = mx.default_device()
     except RuntimeError as error:
