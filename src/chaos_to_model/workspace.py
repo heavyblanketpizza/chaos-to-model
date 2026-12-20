@@ -4,7 +4,6 @@ import getpass
 import importlib.util
 import platform
 import re
-import shutil
 import sys
 import threading
 from contextlib import closing, suppress
@@ -1224,10 +1223,10 @@ class Workspace:
         return self._servable(model.serve, starter, when)
 
     def _servable(self, command: Sequence[str], starter: str, when: str) -> tuple[bool, str]:
-        program = command[0]
-        found = (self.root / program).is_file() if "/" in program else shutil.which(program) is not None
-        if not found:
-            return False, f"not running, and its serve command {program!r} is not found from {self.root}"
+        from chaos_to_model.adapters.serving import resolve_serve  # noqa: PLC0415
+
+        if resolve_serve(command, self.root) is None:
+            return False, f"not running, and its serve command {command[0]!r} is not found from {self.root}"
         return True, f"not running; {starter} ({' '.join(command)}) {when}, and stops it after"
 
     def _match_document_prefix(
@@ -1599,9 +1598,10 @@ def _start_hint(
             port_num = None
         port = f" --port {port_num}" if port_num is not None and port_num != _DEFAULT_MLX_PORT else ""
         return f"; start it with `mlx_lm.server --model {model}{port}` or uncomment serve in c2m.toml"
+    sidecar_role = "judge" if role == "judge" else "teacher"
     return (
         f"; start it with `uv run python -m scripts.serve_model run --role {role}` "
-        "(or `sidecar/serve.sh teacher`) or uncomment serve in c2m.toml"
+        f"(or `sidecar/serve.sh {sidecar_role}`) or uncomment serve in c2m.toml"
     )
 
 

@@ -1,6 +1,7 @@
 import contextlib
 import logging
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -29,7 +30,42 @@ _HELD = (signal.SIGINT, *_ENDING)
 _GONE = (ProcessLookupError, PermissionError)
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
+_SIDECAR_DIR_ENV = "C2M_SIDECAR_DIR"
 LOGS = "logs"
+
+
+def _sidecar_dir() -> Path:
+    configured = os.environ.get(_SIDECAR_DIR_ENV, "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return Path(__file__).resolve().parents[3] / "sidecar"
+
+
+def _sidecar_relative(program: str) -> Path | None:
+    match Path(program).parts:
+        case ("sidecar", first, *rest) | ("<checkout>", "sidecar", first, *rest):
+            tail = (first, *rest)
+        case _:
+            return None
+    return None if ".." in tail else Path(*tail)
+
+
+def resolve_serve(command: Sequence[str], root: Path) -> tuple[str, ...] | None:
+    if not command:
+        return None
+    program, *args = command
+    if "/" not in program:
+        found = shutil.which(program)
+        return None if found is None else (found, *args)
+    direct = root / Path(program).expanduser()
+    if direct.is_file():
+        return (str(direct), *args)
+    relative = _sidecar_relative(program)
+    if relative is not None:
+        sidecar = _sidecar_dir() / relative
+        if sidecar.is_file():
+            return (str(sidecar), *args)
+    return None
 
 
 class Servable(Protocol):
@@ -169,14 +205,18 @@ def stop_leftovers(root: Path, *, grace_s: float = _GRACE_S) -> tuple[str, ...]:
 
 
 def _launch(name: str, server: Servable, root: Path, started: list[_Started]) -> None:
+    resolved = resolve_serve(server.serve, root)
+    if resolved is None:
+        _log.warning("%s: could not start %r: command not found from %s", name, server.serve[0], root)
+        return
     logs = root / LOGS
     logs.mkdir(exist_ok=True)
     log = (logs / f"{name}.log").open("ab")
-    _log.info("starting %s: %s", name, " ".join(server.serve))
+    _log.info("starting %s: %s", name, " ".join(resolved))
     with _held():
         try:
             process = subprocess.Popen(  # noqa: S603
-                server.serve,
+                resolved,
                 cwd=root,
                 stdin=subprocess.DEVNULL,
                 stdout=log,
@@ -185,11 +225,11 @@ def _launch(name: str, server: Servable, root: Path, started: list[_Started]) ->
             )
         except OSError as error:
             log.close()
-            _log.warning("%s: could not start %r: %s", name, server.serve[0], error)
+            _log.warning("%s: could not start %r: %s", name, resolved[0], error)
             return
         record = logs / f"{name}-{process.pid}{_RECORD}"
         started.append(_Started(name, server, process, log, record))
-        _remember(record, name, process.pid, server.serve)
+        _remember(record, name, process.pid, resolved)
 
 
 def _remember(path: Path, name: str, pid: int, serve: Sequence[str]) -> None:

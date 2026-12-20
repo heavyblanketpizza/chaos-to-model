@@ -146,6 +146,7 @@ def test_defaults_that_are_decisions() -> None:
     assert FiguresConfig().enabled is False
     assert "oMLX" not in default_config_toml()
     assert "calibrated in D3" not in default_config_toml()
+    assert "<checkout>" not in default_config_toml()
 
 
 def test_sandbox_can_be_disabled_and_its_deadline_must_be_positive(tmp_path: Path) -> None:
@@ -567,3 +568,19 @@ def test_default_config_toml_documents_multimodal_options() -> None:
         "openai",
     ):
         assert token in text, token
+
+
+def test_linux_sidecar_overlay_merges_over_default_config(tmp_path: Path) -> None:
+    repo = Path(__file__).resolve().parents[2]
+    path = _write(tmp_path, default_config_toml())
+    (tmp_path / "c2m.linux.toml").write_text(
+        (repo / "sidecar" / "c2m.linux.toml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    linux = load_config(path, platform="linux")
+    assert linux.generator.model == _QWEN
+    assert linux.judge.model == _GEMMA
+    assert linux.figures.enabled is True
+    assert linux.figures.describer.model == _QWEN
+    assert linux.figures.describer.serve == ("sidecar/serve.sh", "describer")
+    assert linux.readers["paddleocr-vl"].serve == ("sidecar/serve.sh", "paddleocr-vl")
+    assert linux.readers["glm-ocr"].serve == ("sidecar/serve.sh", "glm-ocr")

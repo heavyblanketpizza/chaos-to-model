@@ -13,7 +13,8 @@ case "$backend" in
   mlx)
     glm="${C2M_GLM_MODEL:-mlx-community/GLM-OCR-bf16}"
     describer="${C2M_DESCRIBER_MODEL:-mlx-community/Qwen4-35B-A3B-4bit}"
-    teacher="${C2M_TEACHER_MODEL:-mlx-community/Qwen4-35B-A3B-4bit}"
+    teacher="${C2M_TEACHER_MODEL:-mlx-community/gemma-4-26B-A4B-it-qat-4bit}"
+    judge="${C2M_JUDGE_MODEL:-mlx-community/Qwen4-35B-A3B-4bit}"
     paddle_concurrency="${C2M_PADDLE_CONCURRENCY:-1}"
     reader_backend=mlx-vlm-server
     uv sync --frozen --quiet ;;
@@ -21,6 +22,7 @@ case "$backend" in
     glm="${C2M_GLM_MODEL:-zai-org/GLM-OCR}"
     describer="${C2M_DESCRIBER_MODEL:-Qwen/Qwen4-35B-A3B-FP8}"
     teacher="${C2M_TEACHER_MODEL:-Qwen/Qwen4-35B-A3B-FP8}"
+    judge="${C2M_JUDGE_MODEL:-google/gemma-4-26B-A4B-it}"
     paddle_concurrency="${C2M_PADDLE_CONCURRENCY:-4}"
     reader_backend=vllm-server
     uv sync --frozen --quiet --project vllm ;;
@@ -64,6 +66,27 @@ QWEN4_VLLM_ARGS=(
   --attention-config.indexer_kv_dtype fp8
 )
 
+serve_chat() {
+  local model="$1" text_only="$2" share="$3"
+  if [[ $backend == mlx ]]; then
+    if [[ "$text_only" == "1" ]]; then
+      exec uv run --frozen --project "$(cd .. && pwd)" python -m mlx_lm.server --host "$host" --port 8080 \
+        --model "$model"
+    fi
+    serve_mlx_vlm 8080 "$model" 4096
+  fi
+  local extra=()
+  if is_qwen4 "$model"; then
+    extra+=("${QWEN4_VLLM_ARGS[@]}")
+  fi
+  if [[ "$text_only" == "1" ]]; then
+    extra+=(--language-model-only)
+  else
+    extra+=(--limit-mm-per-prompt '{"image": 8, "video": 0}')
+  fi
+  serve_vllm 8080 "$model" "$share" 32768 --max-num-seqs 8 --trust-remote-code "${extra[@]}"
+}
+
 case "${1:-}" in
   paddleocr-vl)
     uv sync --frozen --quiet --project paddle
@@ -86,27 +109,12 @@ case "${1:-}" in
     serve_vllm 8003 "$describer" "${C2M_DESCRIBER_GPU_MEMORY:-0.40}" 8192 --max-num-seqs 4 \
       --trust-remote-code "${extra_describer[@]}" ;;
   teacher)
-    if [[ $backend == mlx ]]; then
-      if [[ "${C2M_TEACHER_TEXT_ONLY:-0}" == "1" ]]; then
-        exec uv run --frozen --project "$(cd .. && pwd)" python -m mlx_lm.server --host "$host" --port 8080 \
-          --model "$teacher"
-      fi
-      serve_mlx_vlm 8080 "$teacher" 4096
-    fi
-    extra_teacher=()
-    if is_qwen4 "$teacher"; then
-      extra_teacher+=("${QWEN4_VLLM_ARGS[@]}")
-    fi
-    if [[ "${C2M_TEACHER_TEXT_ONLY:-0}" == "1" ]]; then
-      extra_teacher+=(--language-model-only)
-    else
-      extra_teacher+=(--limit-mm-per-prompt '{"image": 8, "video": 0}')
-    fi
-    serve_vllm 8080 "$teacher" "${C2M_TEACHER_GPU_MEMORY:-0.41}" 32768 --max-num-seqs 8 \
-      --trust-remote-code "${extra_teacher[@]}" ;;
+    serve_chat "$teacher" "${C2M_TEACHER_TEXT_ONLY:-0}" "${C2M_TEACHER_GPU_MEMORY:-0.41}" ;;
+  judge)
+    serve_chat "$judge" "${C2M_JUDGE_TEXT_ONLY:-0}" "${C2M_JUDGE_GPU_MEMORY:-0.41}" ;;
   "") ;;
   *)
-    echo "unknown model '$1': expected paddleocr-vl, paddleocr-vl-page, glm-ocr, describer, or teacher" >&2
+    echo "unknown model '$1': expected paddleocr-vl, paddleocr-vl-page, glm-ocr, describer, teacher, or judge" >&2
     exit 2 ;;
 esac
 

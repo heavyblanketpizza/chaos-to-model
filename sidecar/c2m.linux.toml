@@ -15,9 +15,11 @@ serve = ["sidecar/serve.sh", "describer"]
 
 [generator]
 model = "Qwen/Qwen4-35B-A3B-FP8"
+# serve = ["sidecar/serve.sh", "teacher"]
 
 [judge]
 model = "google/gemma-4-26B-A4B-it"
+# serve = ["sidecar/serve.sh", "judge"]
 
 [describe]
 model = "Qwen/Qwen4-35B-A3B-FP8"

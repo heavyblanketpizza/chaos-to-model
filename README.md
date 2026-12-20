@@ -136,9 +136,9 @@ If your generator is not running yet, `c2m` stops and tells you what is missing.
 <details>
 <summary><b>Starting the models</b></summary>
 
-**Mac (MLX).** Run `sidecar/serve.sh` to start `paddleocr-vl` (`:8002`), `glm-ocr` (`:8001`), and `describer` (`:8003`). Pass one name to start just that server, like `sidecar/serve.sh teacher` (`:8080`), or run `mlx_lm.server --model MODEL` for text-only generation. Want `c2m make` to start and stop servers for you? Uncomment `serve` under `[generator]`, `[judge]`, `[readers.*]`, or `[figures.describer]` in `c2m.toml`, and replace `<checkout>` with this repo path.
+**Mac (MLX).** Run `sidecar/serve.sh` to start `paddleocr-vl` (`:8002`), `glm-ocr` (`:8001`), and `describer` (`:8003`). Pass one name to start one server on `:8080`, such as `sidecar/serve.sh teacher` for `[generator]` or `sidecar/serve.sh judge` for `[judge]`. For text-only runs on Apple Silicon, run `mlx_lm.server --model MODEL`. To let `c2m` start and stop servers automatically from any workspace directory, uncomment `serve` under `[generator]`, `[judge]`, `[readers.*]`, or `[figures.describer]` in `c2m.toml`. `c2m` resolves `sidecar/serve.sh` from this checkout with no manual path edits. Set `C2M_SIDECAR_DIR` to point at another sidecar folder.
 
-**Linux GPU pod (RunPod).** On a Linux host, copy `sidecar/c2m.linux.toml` into your workspace as `c2m.linux.toml` to auto-load Linux vLLM defaults (Qwen4 and Gemma 4). When launching a pod from macOS, set the Linux vLLM `model` and pinned `revision` under `[generator]` or `[judge]` directly in `c2m.toml`, then run a pod job.
+**Linux GPU pod (RunPod).** On a Linux host, copy `sidecar/c2m.linux.toml` into your workspace as `c2m.linux.toml` to load Linux vLLM defaults for Qwen4 (`sidecar/serve.sh teacher`) and Gemma 4 (`sidecar/serve.sh judge`). When launching a pod from macOS, set the Linux vLLM `model` and pinned `revision` under `[generator]` or `[judge]` directly in `c2m.toml`, then run a pod job.
 
 ```bash
 uv run python -m scripts.serve_model run \
@@ -221,7 +221,7 @@ Honest snapshot as of 15 December 2026.
 | --- | --- |
 | `src/chaos_to_model/` | Engine, pipeline stages, local store, synthesis, export, Cassette Deck TUI, and `c2m` CLI |
 | `tests/` | Unit and integration tests |
-| `sidecar/` | Model server script (`serve.sh` for OCR, describer, and teacher on MLX or vLLM), Linux GPU overlay (`c2m.linux.toml`), PaddleOCR-VL reader, vLLM project, and optional SearXNG helper |
+| `sidecar/` | Model server script (`serve.sh` for OCR, describer, teacher, and judge on MLX or vLLM), Linux GPU overlay (`c2m.linux.toml`), PaddleOCR-VL reader, vLLM project, and optional SearXNG helper |
 | `scripts/` | RunPod GPU pod launchers (`serve_model.py`, `pod_launch.py`), plus license and security advisory audits |
 | `docs/assets/` | Hero images, live terminal recording, and dark and light visualizations on this page |
 

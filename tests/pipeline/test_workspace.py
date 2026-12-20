@@ -352,7 +352,7 @@ def test_doctor_accepts_a_stopped_describer_that_the_figures_stage_serves(offlin
     text = (
         (offline / "c2m.toml")
         .read_text()
-        .replace('# serve = ["<checkout>/sidecar/serve.sh", "describer"]', 'serve = ["./serve-describer.sh"]')
+        .replace('# serve = ["sidecar/serve.sh", "describer"]', 'serve = ["./serve-describer.sh"]')
     )
     (offline / "c2m.toml").write_text(text)
     describer = doctor(offline)["figures describer"]
@@ -608,4 +608,34 @@ def test_doctor_linux_start_hint_uses_serve_model_roles_and_sidecar(
     assert "uv run python -m scripts.serve_model run --role generator" in gen_detail
     assert "sidecar/serve.sh teacher" in gen_detail
     assert "uv run python -m scripts.serve_model run --role judge" in judge_detail
-    assert "sidecar/serve.sh teacher" in judge_detail
+    assert "sidecar/serve.sh judge" in judge_detail
+
+
+def test_doctor_accepts_sidecar_and_legacy_checkout_serve_from_separate_workspace(
+    offline: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("C2M_SIDECAR_DIR", raising=False)
+    text = (
+        (offline / "c2m.toml")
+        .read_text()
+        .replace(
+            '# serve = ["sidecar/serve.sh", "paddleocr-vl"]', 'serve = ["sidecar/serve.sh", "paddleocr-vl"]'
+        )
+        .replace(
+            '# serve = ["sidecar/serve.sh", "describer"]',
+            'serve = ["<checkout>/sidecar/serve.sh", "describer"]',
+        )
+        .replace('# serve = ["sidecar/serve.sh", "teacher"]', 'serve = ["sidecar/serve.sh", "teacher"]')
+        .replace('# serve = ["sidecar/serve.sh", "judge"]', 'serve = ["sidecar/serve.sh", "judge"]')
+    )
+    (offline / "c2m.toml").write_text(text)
+    checks = doctor(offline)
+    for name in ("reader paddleocr-vl", "figures describer", "generator", "judge"):
+        assert checks[name].ok, f"{name}: {checks[name].detail}"
+
+    repo = Path(__file__).resolve().parents[2]
+    shutil.copyfile(repo / "sidecar" / "c2m.linux.toml", offline / "c2m.linux.toml")
+    monkeypatch.setattr(sys, "platform", "linux")
+    linux_checks = doctor(offline)
+    for name in ("reader paddleocr-vl", "reader glm-ocr", "figures describer"):
+        assert linux_checks[name].ok, f"{name}: {linux_checks[name].detail}"

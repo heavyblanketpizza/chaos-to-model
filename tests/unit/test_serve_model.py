@@ -21,7 +21,7 @@ from scripts.pod_launch import (
     window_job,
 )
 
-from chaos_to_model.config import default_config_toml
+from chaos_to_model.config import default_config_toml, load_config
 
 ROOT = Path(__file__).resolve().parents[2]
 BOOTSTRAP = ROOT / "scripts" / "serve_pod" / "bootstrap.sh"
@@ -275,6 +275,68 @@ def test_sidecar_serve_conditions_qwen4_flags_on_model_name(tmp_path: Path) -> N
     assert "--reasoning-parser qwen4" in qwen_describer
     assert "--kv-cache-dtype fp8" in qwen_describer
     assert "--attention-config.indexer_kv_dtype fp8" in qwen_describer
+
+
+def test_sidecar_serve_defaults_match_macos_and_linux_configs(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    uv_stub = bin_dir / "uv"
+    uv_stub.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$*"\n', encoding="utf-8")
+    uv_stub.chmod(0o755)
+
+    clean_env = {key: value for key, value in os.environ.items() if not key.startswith("C2M_")}
+    clean_env["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
+
+    def run_serve(backend: str, target: str, extra_env: dict[str, str] | None = None) -> str:
+        env = {**clean_env, "C2M_SIDECAR_BACKEND": backend, **(extra_env or {})}
+        done = subprocess.run(
+            ["bash", str(SIDECAR_SERVE), target], env=env, capture_output=True, text=True, check=False
+        )
+        assert done.returncode == 0, done.stderr
+        return done.stdout
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "c2m.toml").write_text(default_config_toml(), encoding="utf-8")
+    (ws / "c2m.linux.toml").write_text(
+        (ROOT / "sidecar" / "c2m.linux.toml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    mac = load_config(ws / "c2m.toml", platform="darwin")
+    linux = load_config(ws / "c2m.toml", platform="linux")
+
+    mlx_teacher = run_serve("mlx", "teacher")
+    assert f"--port 8080 --model {mac.generator.model}" in mlx_teacher
+    mlx_judge = run_serve("mlx", "judge")
+    assert f"--port 8080 --model {mac.judge.model}" in mlx_judge
+    mlx_judge_text = run_serve("mlx", "judge", {"C2M_JUDGE_TEXT_ONLY": "1"})
+    assert f"python -m mlx_lm.server --host 127.0.0.1 --port 8080 --model {mac.judge.model}" in mlx_judge_text
+    mlx_describer = run_serve("mlx", "describer")
+    assert f"--port 8003 --model {mac.figures.describer.model}" in mlx_describer
+    mlx_glm = run_serve("mlx", "glm-ocr")
+    assert f"--port 8001 --model {mac.readers['glm-ocr'].model}" in mlx_glm
+
+    vllm_teacher = run_serve("vllm", "teacher")
+    assert f"vllm serve {linux.generator.model} --host 127.0.0.1 --port 8080" in vllm_teacher
+    assert "--tool-call-parser qwen4" in vllm_teacher
+    vllm_judge = run_serve("vllm", "judge")
+    assert f"vllm serve {linux.judge.model} --host 127.0.0.1 --port 8080" in vllm_judge
+    assert "--tool-call-parser" not in vllm_judge
+    vllm_judge_qwen = run_serve("vllm", "judge", {"C2M_JUDGE_MODEL": linux.generator.model})
+    assert "--tool-call-parser qwen4" in vllm_judge_qwen
+    vllm_describer = run_serve("vllm", "describer")
+    assert f"vllm serve {linux.figures.describer.model} --host 127.0.0.1 --port 8003" in vllm_describer
+    vllm_glm = run_serve("vllm", "glm-ocr")
+    assert f"vllm serve {linux.readers['glm-ocr'].model} --host 127.0.0.1 --port 8001" in vllm_glm
+
+    bad = subprocess.run(
+        ["bash", str(SIDECAR_SERVE), "bogus"],
+        env={**clean_env, "C2M_SIDECAR_BACKEND": "mlx"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode == 2
+    assert "judge" in bad.stderr
 
 
 def _patch_serve_env(
