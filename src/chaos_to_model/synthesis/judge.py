@@ -375,9 +375,14 @@ def _pair_images(
     return tuple(attachments)
 
 
-def unlabelled(connection: duckdb.DuckDBPyConnection) -> list[QaPairRow]:
+_DEFAULT_PER_LANGUAGE = JudgeConfig().per_language_labels
+
+
+def unlabelled(
+    connection: duckdb.DuckDBPyConnection, *, min_per_language: int = _DEFAULT_PER_LANGUAGE
+) -> list[QaPairRow]:
     pairs = table_to_rows(connection.execute(_UNLABELLED).to_arrow_table(), QaPairRow)
-    return stratified(pairs, labelled_languages(connection))
+    return stratified(pairs, labelled_languages(connection), min_per_language=min_per_language)
 
 
 def labelled_languages(connection: duckdb.DuckDBPyConnection) -> dict[str, int]:
@@ -386,19 +391,28 @@ def labelled_languages(connection: duckdb.DuckDBPyConnection) -> dict[str, int]:
     }
 
 
-def stratified(pairs: Sequence[QaPairRow], labelled: Mapping[str, int]) -> list[QaPairRow]:
+def stratified(
+    pairs: Sequence[QaPairRow], labelled: Mapping[str, int], *, min_per_language: int = 0
+) -> list[QaPairRow]:
     queues: dict[str, deque[QaPairRow]] = defaultdict(deque)
     for pair in pairs:
         queues[pair.language].append(pair)
-    turns = [(labelled.get(language, 0), language) for language in queues]
+    turns = [
+        (
+            0 if labelled.get(language, 0) + len(queue) >= min_per_language else 1,
+            labelled.get(language, 0),
+            language,
+        )
+        for language, queue in queues.items()
+    ]
     heapq.heapify(turns)
     ordered: list[QaPairRow] = []
     while turns:
-        count, language = heapq.heappop(turns)
+        tier, count, language = heapq.heappop(turns)
         queue = queues[language]
         ordered.append(queue.popleft())
         if queue:
-            heapq.heappush(turns, (count + 1, language))
+            heapq.heappush(turns, (tier, count + 1, language))
     return ordered
 
 

@@ -289,3 +289,49 @@ def test_the_calibration_queue_keeps_the_languages_labels_level() -> None:
     order = [(found.id[-1], found.language) for found in stratified(pairs, {"en": 1})]
     assert order == [("6", "ja"), ("4", "ko"), ("1", "en"), ("5", "ko"), ("2", "en"), ("3", "en")]
     assert stratified([], {"en": 3}) == []
+
+
+def test_the_calibration_queue_puts_qualifying_languages_ahead_of_tail_languages() -> None:
+    def pair(number: int, language: str) -> QaPairRow:
+        return factories.qa_pair_row().model_copy(update={"id": f"{number:064}", "language": language})
+
+    pairs = [
+        pair(1, "en"),
+        pair(2, "en"),
+        pair(3, "en"),
+        pair(4, "ko"),
+        pair(5, "ko"),
+        pair(6, "ko"),
+        pair(7, "fr"),
+        pair(8, "fr"),
+        pair(9, "und"),
+        pair(10, "id"),
+        pair(11, "ja"),
+    ]
+    ordered = stratified(pairs, {"en": 1, "fr": 1, "ja": 1}, min_per_language=3)
+    got = [(int(found.id), found.language) for found in ordered]
+    assert got == [
+        (4, "ko"),
+        (1, "en"),
+        (7, "fr"),
+        (5, "ko"),
+        (2, "en"),
+        (8, "fr"),
+        (6, "ko"),
+        (3, "en"),
+        (10, "id"),
+        (9, "und"),
+        (11, "ja"),
+    ]
+    for language in ("en", "ko", "fr", "und", "id", "ja"):
+        expected_ids = [found.id for found in pairs if found.language == language]
+        actual_ids = [found.id for found in ordered if found.language == language]
+        assert actual_ids == expected_ids, "within-language order is preserved"
+    assert [found.language for found in stratified(pairs, {}, min_per_language=10)][:6] == [
+        "en",
+        "fr",
+        "id",
+        "ja",
+        "ko",
+        "und",
+    ], "when no language reaches the threshold, all languages still interleave evenly"

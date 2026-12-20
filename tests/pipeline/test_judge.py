@@ -16,7 +16,9 @@ from chaos_to_model.cli.app import app
 from chaos_to_model.config import WorkspaceConfig
 from chaos_to_model.core.digest import sha256_file
 from chaos_to_model.export.bundle import ExportResult
-from chaos_to_model.synthesis.judge import SYSTEM
+from chaos_to_model.store.tables import TableStore
+from chaos_to_model.store.views import connect
+from chaos_to_model.synthesis.judge import SYSTEM, unlabelled
 from chaos_to_model.workspace import Workspace
 from tests.pipeline.helpers import executed
 from tests.stub_chat import ChatStub, stub_chat
@@ -323,3 +325,25 @@ def test_a_judge_leaning_towards_the_evidences_own_order_is_not_trusted(tmp_path
         config = root / "c2m.toml"
         config.write_text(config.read_text().replace("[judge]\n", "[judge]\nmax_position_bias = 0.5\n"))
         assert Workspace.open(root).judge_report().trusted == ("en",)
+
+
+def test_unlabelled_puts_languages_able_to_reach_the_gate_first(library: Path) -> None:
+    workspace = Workspace.open(library)
+    counts = dict(
+        workspace.sql("select language, count(*) from current_qa_pairs where accepted group by 1").fetchall()
+    )
+    major = max(counts, key=lambda lang: (counts[lang], lang))
+    other = next(lang for lang in counts if lang != major)
+    first_other = next(pair for pair in workspace.calibration_queue() if pair.language == other)
+    workspace.label(first_other.id, supported=None, correct=None)
+    threshold = int(counts[major])
+    queue = unlabelled(connect(TableStore(library)), min_per_language=threshold)
+    assert [pair.language for pair in queue[:threshold]] == [major] * threshold
+    assert {pair.language for pair in queue[threshold:]} == {other}
+    first_major = queue[0]
+    workspace.label(first_major.id, supported=True, correct=True)
+    after = unlabelled(connect(TableStore(library)), min_per_language=threshold)
+    remaining_major = threshold - 1
+    assert [pair.language for pair in after[:remaining_major]] == [major] * remaining_major
+    assert [pair.id for pair in after[:remaining_major]] == [pair.id for pair in queue[1:threshold]]
+    assert {pair.language for pair in after[remaining_major:]} == {other}
