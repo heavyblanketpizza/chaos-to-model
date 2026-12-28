@@ -2,6 +2,7 @@
 name = "chaos-to-model"
 version = "0.1.0"
 description = "Turn a messy folder of documents into lineage-carrying tables for dataset synthesis, on Apple Silicon or a Linux GPU pod."
+readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.13"
@@ -23,10 +24,9 @@ dependencies = [
     "httpcore>=1,<2",
     "httpx>=0.28.1,<1",
     "lingua-language-detector==2.2.0; sys_platform == 'linux'",
-    "mlx-lm==0.32.2; sys_platform == 'darwin' or sys_platform == 'linux'",
+    "mlx-lm==0.32.2; sys_platform == 'darwin'",
     "model-signing==1.1.1",
     "numpy>=2.5.3,<3",
-    "onnxruntime-gpu[cuda,cudnn]==1.31.1; sys_platform == 'linux'",
     "phonenumbers>=9.0.40,<10",
     "pillow>=13,<14",
     "pyarrow>=25.0.1,<26",
@@ -46,9 +46,20 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-cuda = ["mlx[cuda13]==0.32.4; sys_platform == 'linux'"]
-cpu = ["mlx[cpu]==0.32.4; sys_platform == 'linux'"]
+cuda = [
+    "mlx-lm==0.32.2; sys_platform == 'linux'",
+    "mlx[cuda13]==0.32.4; sys_platform == 'linux'",
+    "onnxruntime-gpu[cuda,cudnn]==1.31.1; sys_platform == 'linux'",
+]
+cpu = [
+    "mlx-lm==0.32.2; sys_platform == 'linux'",
+    "mlx[cpu]==0.32.4; sys_platform == 'linux'",
+    "onnxruntime==1.31.1; sys_platform == 'linux'",
+    "torch==2.14.1; sys_platform == 'linux'",
+    "torchvision==0.29.1; sys_platform == 'linux'",
+]
 spans = ["lettucedetect==0.2.3"]
+vlm = ["mlx-vlm==0.8.5"]
 
 [project.scripts]
 c2m = "chaos_to_model.cli.app:main"
@@ -80,6 +91,19 @@ dev = [
 [tool.uv]
 conflicts = [[{ extra = "cuda" }, { extra = "cpu" }]]
 override-dependencies = ["python-dotenv>=1.2.4,<2"]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform == 'linux'" },
+]
+torchvision = [
+    { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform == 'linux'" },
+]
 
 [build-system]
 requires = ["uv_build>=0.13,<0.14"]

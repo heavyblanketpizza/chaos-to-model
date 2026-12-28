@@ -248,7 +248,7 @@ _SQL_LATEST_DOCUMENT = (
 )
 
 _LATEST_ROW_QUERIES: tuple[tuple[TableName, str], ...] = (
-    ("qa_pairs", "select id from current_qa_pairs order by created_at desc, id desc limit 1"),
+    ("qa_pairs", "select id from current_qa_pairs where accepted order by created_at desc, id desc limit 1"),
     ("elements", _SQL_LATEST_ELEMENT),
     ("pages", "select id from current_pages order by created_at desc, id desc limit 1"),
     ("assets", "select id from current_assets order by created_at desc, id desc limit 1"),

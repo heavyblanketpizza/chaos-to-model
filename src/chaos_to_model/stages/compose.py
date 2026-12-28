@@ -54,7 +54,7 @@ from chaos_to_model.store.rows import (
 )
 from chaos_to_model.text import normalize
 
-COMPOSE_VERSION = 9
+COMPOSE_VERSION = 10
 
 _BODY = "body"
 _PICTURE = "picture"
@@ -126,6 +126,7 @@ def build_blocks(  # noqa: PLR0913
     ends: Mapping[int, LineEnds] | None = None,
     figures: Sequence[FigureRow] = (),
     assets: Sequence[AssetRow] = (),
+    include_page_assets: bool = False,
 ) -> list[BlockDraft]:
     tabs = thumb_tabs(elements, widths or {})
     read = {(row.parse_id, row.anchor) for row in figures if row.part == "data"}
@@ -134,7 +135,7 @@ def build_blocks(  # noqa: PLR0913
         for row in figures
         if row.kind not in _DATA_KINDS or (row.parse_id, row.anchor) in read
     }
-    order = _in_reading_order(elements, tabs, kinds, figures, assets)
+    order = _in_reading_order(elements, tabs, kinds, figures, assets, include_page_assets=include_page_assets)
     drafts = [
         first if isinstance(first, BlockDraft) else _item_block(cast("list[ElementRow]", [first, *rest]))
         for _, (first, *rest) in groupby(order, key=_item_of)
@@ -177,12 +178,14 @@ class _AssetIndex:
         return self._unscoped.get(anchor)
 
 
-def _in_reading_order(  # noqa: C901, PLR0912
+def _in_reading_order(  # noqa: C901, PLR0912, PLR0913
     elements: Sequence[ElementRow],
     tabs: frozenset[str],
     kinds: Mapping[tuple[str, str], FigureKind],
     figures: Sequence[FigureRow],
     assets: Sequence[AssetRow] = (),
+    *,
+    include_page_assets: bool = False,
 ) -> list[ElementRow | BlockDraft]:
     index = _AssetIndex(assets)
     page_assets = index.page_assets
@@ -245,6 +248,11 @@ def _in_reading_order(  # noqa: C901, PLR0912
         ):
             emitted_assets.add(asset.id)
             order.append(_asset_block(asset))
+    if include_page_assets and not emitted_assets:
+        for asset in assets:
+            if asset.role is AssetRole.PAGE and asset.id not in emitted_assets:
+                emitted_assets.add(asset.id)
+                order.append(_asset_block(asset))
     return order
 
 
@@ -755,19 +763,43 @@ def composition_rows(  # noqa: PLR0913
     return {"compositions": [summary], "blocks": block_rows, "sections": section_rows, "chunks": chunk_rows}
 
 
-_PENDING = (
-    "select e.doc_sha256, sha256(string_agg(e.id, ',' order by e.id)), h.producer, f.figures, a.assets "
-    "from resolved_elements e "
-    "left join t_heads h on h.entity = 'pages' and h.key = e.doc_sha256 "
-    "left join (select doc_sha256, sha256(string_agg(id, ',' order by id)) as figures "
-    "from current_figures group by 1) f on f.doc_sha256 = e.doc_sha256 "
-    "left join (select doc_sha256, sha256(string_agg(id, ',' order by id)) as assets "
-    "from current_assets where role <> 'page' group by 1) a on a.doc_sha256 = e.doc_sha256 "
-    "group by e.doc_sha256, h.producer, f.figures, a.assets order by e.doc_sha256"
-)
+_PENDING = """
+select
+    docs.doc_sha256,
+    e.elements,
+    h.producer,
+    f.figures,
+    a.assets
+from (
+    select distinct doc_sha256 from resolved_elements
+    union
+    select a.doc_sha256
+    from current_assets a
+    join current_documents d using (doc_sha256)
+    where d.media_type in ('png', 'jpeg', 'tiff', 'webp')
+) docs
+left join (
+    select doc_sha256, sha256(string_agg(id, ',' order by id)) as elements
+    from resolved_elements group by 1
+) e on e.doc_sha256 = docs.doc_sha256
+left join t_heads h on h.entity = 'pages' and h.key = docs.doc_sha256
+left join (
+    select doc_sha256, sha256(string_agg(id, ',' order by id)) as figures
+    from current_figures group by 1
+) f on f.doc_sha256 = docs.doc_sha256
+left join (
+    select a.doc_sha256, sha256(string_agg(a.id, ',' order by a.id)) as assets
+    from current_assets a
+    join current_documents d using (doc_sha256)
+    where a.role <> 'page' or d.media_type in ('png', 'jpeg', 'tiff', 'webp')
+    group by 1
+) a on a.doc_sha256 = docs.doc_sha256
+order by docs.doc_sha256
+"""
 _ELEMENTS = "select * from resolved_elements where doc_sha256 = ? order by coalesce(page_no, 0), seq"
 _FIGURES = "select * from current_figures where doc_sha256 = ?"
 _ASSETS = "select * from current_assets where doc_sha256 = ? and role <> 'page'"
+_ALL_ASSETS = "select * from current_assets where doc_sha256 = ?"
 _MEDIA = "select media_type from current_documents where doc_sha256 = ?"
 _PARSE_PAGES = (
     "select id, route, json_extract(docling_json, '$.pages') from current_parses where list_contains(?, id)"
@@ -804,6 +836,7 @@ class ComposeStage:
         elements = table_to_rows(ctx.sql().execute(_ELEMENTS, [doc]).to_arrow_table(), ElementRow)
         row = ctx.sql().execute(_MEDIA, [doc]).fetchone()
         media = MediaType(row[0]) if row is not None else None
+        is_image = media is not None and media.image
         parses = _parses(ctx, elements, media)
         blocks = build_blocks(
             elements,
@@ -815,7 +848,10 @@ class ComposeStage:
             },
             ends=_line_ends(ctx, doc, elements, parses, media),
             figures=table_to_rows(ctx.sql().execute(_FIGURES, [doc]).to_arrow_table(), FigureRow),
-            assets=table_to_rows(ctx.sql().execute(_ASSETS, [doc]).to_arrow_table(), AssetRow),
+            assets=table_to_rows(
+                ctx.sql().execute(_ALL_ASSETS if is_image else _ASSETS, [doc]).to_arrow_table(), AssetRow
+            ),
+            include_page_assets=is_image,
         )
         sections = build_sections(blocks, h1_titles=media in _H1_TITLES)
         chunks = build_chunks(blocks, sections, self.config.chunk_chars)

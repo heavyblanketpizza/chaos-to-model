@@ -1,5 +1,8 @@
 import io
 import json
+import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -154,3 +157,43 @@ def test_html_table_writes_a_table_as_markdown_and_refuses_other_html() -> None:
 
 def page_sizes_of(document_json: str) -> dict[int, tuple[float, float]]:
     return page_sizes(json.dumps(json.loads(document_json)["pages"]))
+
+
+def test_page_reader_vlm_pid_aborts_immediately_when_vlm_process_dies(tmp_path: Path) -> None:
+    from tests.served import free_port  # noqa: PLC0415
+
+    page_reader = Path(__file__).resolve().parents[2] / "sidecar" / "paddle" / "page_reader.py"
+    # Spawn a child that exits immediately and stay un-reaped (zombie) to prove zombie detection too
+    vlm = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(1)"])
+    try:
+        time.sleep(0.2)
+        began = time.monotonic()
+        done = subprocess.run(
+            [
+                sys.executable,
+                str(page_reader),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(free_port()),
+                "--vlm-url",
+                f"http://127.0.0.1:{free_port()}/",
+                "--model",
+                "stub/paddle",
+                "--vlm-timeout",
+                "900",
+                "--vlm-pid",
+                str(vlm.pid),
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        elapsed = time.monotonic() - began
+    finally:
+        vlm.wait()
+    assert done.returncode != 0
+    assert elapsed < 3.0, f"page_reader hung for {elapsed:.2f}s after VLM exited"
+    assert str(vlm.pid) in done.stderr
+    assert "exited before answering" in done.stderr

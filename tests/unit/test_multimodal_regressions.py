@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import pyarrow.json as paj
 import pyarrow.parquet as pq
 import pytest
 from PIL import Image
@@ -553,7 +554,8 @@ def test_b5_consistent_mlx_vlm_and_mlx_rl_schemas_and_multimodal_variants() -> N
     )
     partner = facts(3, OTHER, work="w3", short=None)
 
-    # mlx-vlm ALWAYS emits messages for both text-only and multimodal RL rows
+    # mlx-vlm ALWAYS emits messages for both text-only and multimodal RL rows,
+    # with Arrow-uniform typed content blocks and images=[] on text-only rows when any row has images
     vlm_sets = build_sets(
         [text_only, multimodal, partner],
         ExportProfile(trainer="mlx-vlm", abstain_share=0.0),
@@ -564,22 +566,33 @@ def test_b5_consistent_mlx_vlm_and_mlx_rl_schemas_and_multimodal_variants() -> N
         assert "system" not in row.row
         assert "prompt" not in row.row
     by_qa_vlm = {row.meta.qa_ids[0]: row.row for row in vlm_sets.rows[SetKind.RL]}
-    assert "images" not in by_qa_vlm[text_only.pair.id]
+    assert by_qa_vlm[text_only.pair.id]["images"] == []
     assert by_qa_vlm[multimodal.pair.id]["images"] == ["assets/fig.png"]
     assert by_qa_vlm[multimodal.pair.id]["verifier_type"] == "numeric"
+    vlm_jsonl = "".join(json.dumps(r.row) + "\n" for r in vlm_sets.rows[SetKind.RL]).encode()
+    assert paj.read_json(io.BytesIO(vlm_jsonl)).num_rows == 2
 
-    # mlx preserves pure-text shape AND keeps images on multimodal rows
+    # mlx preserves pure-text shape when no row has images AND keeps uniform images=[] in mixed sets
+    mlx_pure = build_sets(
+        [text_only, partner],
+        ExportProfile(trainer="mlx", abstain_share=0.0),
+        factories.step("export"),
+    )
+    assert list(mlx_pure.rows[SetKind.RL][0].row) == ["id", "system", "prompt", "answer"]
+
     mlx_sets = build_sets(
         [text_only, multimodal, partner],
         ExportProfile(trainer="mlx", abstain_share=0.0),
         factories.step("export"),
     )
     by_qa_mlx = {row.meta.qa_ids[0]: row.row for row in mlx_sets.rows[SetKind.RL]}
-    assert list(by_qa_mlx[text_only.pair.id]) == ["id", "system", "prompt", "answer"]
+    assert by_qa_mlx[text_only.pair.id]["images"] == []
     assert by_qa_mlx[multimodal.pair.id]["images"] == ["assets/fig.png"]
     assert by_qa_mlx[multimodal.pair.id]["verifier_type"] == "numeric"
+    mlx_jsonl = "".join(json.dumps(r.row) + "\n" for r in mlx_sets.rows[SetKind.RL]).encode()
+    assert paj.read_json(io.BytesIO(mlx_jsonl)).num_rows == 2
 
-    # twin_number and twin_insert variants preserve images and verifier_type
+    # twin_number and twin_insert variants preserve images and verifier_type; distractor gets images=[]
     trl_sets = build_sets(
         [multimodal, partner],
         ExportProfile(trainer="trl", abstain_share=0.0),
@@ -590,8 +603,10 @@ def test_b5_consistent_mlx_vlm_and_mlx_rl_schemas_and_multimodal_variants() -> N
         assert by_variant[name]["images"] == ["assets/fig.png"]
         assert by_variant[name]["verifier_type"] == "numeric"
         assert by_variant[name]["prompt"][1]["content"][0] == {"type": "image"}
-    assert "images" not in by_variant[Variant.DISTRACTOR.value]
+    assert by_variant[Variant.DISTRACTOR.value]["images"] == []
     assert "verifier_type" not in by_variant[Variant.DISTRACTOR.value]
+    variants_jsonl = "".join(json.dumps(r.row) + "\n" for r in trl_sets.variants).encode()
+    assert paj.read_json(io.BytesIO(variants_jsonl)).num_rows == len(trl_sets.variants)
 
 
 # ---------------------------------------------------------------- B6: Dual-blind vetting enforced at export
@@ -682,7 +697,18 @@ def test_b7_vet_missing_image_fails_prose_necessary_runs_difficulty_band_and_cat
             "evidence": (),
         }
     )
-    _insert_pairs(root, [pair])
+    bridge_pair = factories.qa_pair_row(ctx_missing.id, recipe="cross_modal_bridge").model_copy(
+        update={
+            "id": digest_of({"vet_pair": "bridge"}),
+            "doc_sha256": names["doc1"],
+            "question": "How does the prose connect to Figure 1?",
+            "answer": "Both report 50% growth.",
+            "short_answer": "50%",
+            "facets": (Facet(name="multimodal", value="cross_modal_bridge"),),
+            "evidence": (),
+        }
+    )
+    _insert_pairs(root, [pair, bridge_pair])
 
     from chaos_to_model.synthesis.synthesize import served  # noqa: PLC0415
 
@@ -693,10 +719,11 @@ def test_b7_vet_missing_image_fails_prose_necessary_runs_difficulty_band_and_cat
     sctx = StageContext(root, "run-vet", {})
 
     pending_keys = [unit.key for unit in stage.pending(sctx)]
-    assert f"prose_necessary:{pair.id}" in pending_keys
+    assert f"prose_necessary:{pair.id}" not in pending_keys
+    assert f"prose_necessary:{bridge_pair.id}" in pending_keys
     assert f"difficulty_band:{pair.id}" in pending_keys
 
-    prose_unit = next(u for u in stage.pending(sctx) if u.key == f"prose_necessary:{pair.id}")
+    prose_unit = next(u for u in stage.pending(sctx) if u.key == f"prose_necessary:{bridge_pair.id}")
     prose_out = stage.run(prose_unit, digest_of({"vet_k": 1}), sctx)
     [prose_vet] = prose_out.rows["vettings"]
     assert prose_vet.check.passed is False  # type: ignore[union-attr]

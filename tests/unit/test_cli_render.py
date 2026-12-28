@@ -1003,3 +1003,93 @@ def test_status_failures_renders_detail_column_and_truncates_long_messages(
     assert "…" in output
     assert "x" * 140 not in output
     assert "parse:partial" in output
+
+
+def test_exported_and_made_warn_on_unjudged_research_missing_recipes_and_nonresumable_stops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out_buf, err_buf = _capture(monkeypatch, width=160)
+    empty_judge = JudgeSummary(
+        judges=(),
+        trusted=(),
+        min_labels=200,
+        min_kappa=0.6,
+        licenses={},
+        ungated={"en": 4},
+    )
+    unjudged_result = ExportResult(
+        export_id="a" * 64,
+        profile="research",
+        path=Path("/work/exports/research/aaaaaaaaaaaaaaaa"),
+        rows={"train": 2},
+        documents=1,
+        works=1,
+        chars=200,
+        signed=False,
+        unchanged=False,
+        judge=empty_judge,
+        missing_recipes=("interleaved_qa",),
+    )
+    render.exported(unjudged_result)
+    assert "No judge has graded these pairs yet" in err_buf.getvalue()
+    assert "c2m judge" in err_buf.getvalue()
+    assert "c2m calibrate" in err_buf.getvalue()
+    assert "interleaved_qa" in err_buf.getvalue()
+
+    out_buf.truncate(0)
+    out_buf.seek(0)
+    err_buf.truncate(0)
+    err_buf.seek(0)
+    status = Status(
+        documents=1,
+        accepted=1,
+        quarantined={},
+        stages=(),
+        failures={},
+        throughput=(),
+        needs_review=0,
+    )
+    render.made(
+        MakeReport(
+            root=Path("/work/ws"),
+            profile="research",
+            created=False,
+            steps=(),
+            status=status,
+            export=unjudged_result,
+        )
+    )
+    assert "No judge has graded these pairs yet" in err_buf.getvalue()
+    assert "interleaved_qa" in err_buf.getvalue()
+
+    err_buf.truncate(0)
+    err_buf.seek(0)
+    render.made(
+        MakeReport(
+            root=Path("/work/ws"),
+            profile="quick",
+            created=False,
+            steps=(),
+            status=status,
+            stopped="export: profile 'quick' selects no rows: no documents",
+        )
+    )
+    empty_stop = err_buf.getvalue()
+    assert "Stopped at export:" in empty_stop
+    assert "the next run goes on from here" not in empty_stop
+
+    err_buf.truncate(0)
+    err_buf.seek(0)
+    render.made(
+        MakeReport(
+            root=Path("/work/ws"),
+            profile="quick",
+            created=False,
+            steps=(),
+            status=status,
+            stopped="synthesize: the generator is not ready",
+        )
+    )
+    resumable_stop = err_buf.getvalue()
+    assert "Stopped at synthesize:" in resumable_stop
+    assert "the next run goes on from here" in resumable_stop

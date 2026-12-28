@@ -61,14 +61,38 @@ def audit(packages: Iterable[Package], exceptions: Mapping[str, str]) -> list[Vi
     return violations
 
 
-def runtime_closure(root: str) -> list[Package]:
+def installed_extras(root: str) -> frozenset[str]:
+    try:
+        distribution = importlib.metadata.distribution(root)
+    except importlib.metadata.PackageNotFoundError:
+        return frozenset()
+    provided = tuple(distribution.metadata.get_all("Provides-Extra") or ())
+    if not provided:
+        return frozenset()
+    requires = tuple(Requirement(raw) for raw in (distribution.requires or ()))
+    active: set[str] = set()
+    for extra in provided:
+        scoped = [
+            requirement
+            for requirement in requires
+            if requirement.marker is not None
+            and requirement.marker.evaluate({"extra": extra})
+            and not requirement.marker.evaluate({"extra": ""})
+        ]
+        if scoped and all(_is_installed(requirement.name) for requirement in scoped):
+            active.add(extra)
+    return frozenset(active)
+
+
+def runtime_closure(root: str, extras: Iterable[str] | None = None) -> list[Package]:
+    root_extras = installed_extras(root) if extras is None else frozenset(extras)
     seen: dict[str, Package] = {}
     followed: dict[str, set[str]] = {}
-    pending: list[tuple[str, frozenset[str]]] = [(root, frozenset())]
+    pending: list[tuple[str, frozenset[str]]] = [(root, root_extras)]
     while pending:
-        name, extras = pending.pop()
+        name, active_extras = pending.pop()
         key = _normalize(name)
-        new = ({""} | set(extras)) - followed.get(key, set())
+        new = ({""} | set(active_extras)) - followed.get(key, set())
         if not new:
             continue
         if key not in seen:
@@ -88,15 +112,24 @@ def runtime_closure(root: str) -> list[Package]:
     return list(seen.values())
 
 
-def load_exceptions(path: Path = EXCEPTIONS_FILE, platform: str = sys.platform) -> dict[str, str]:
+def load_exceptions(
+    path: Path = EXCEPTIONS_FILE,
+    platform: str = sys.platform,
+    extras: Iterable[str] = (),
+) -> dict[str, str]:
     if not path.exists():
         return {}
     data = tomllib.loads(path.read_text())
-    return {
+    entries: dict[str, str] = {
         str(name): str(reason)
         for table in ("exceptions", f"exceptions-{platform}")
         for name, reason in data.get(table, {}).items()
     }
+    extra_tables = data.get("exceptions-extra", {})
+    for extra in extras:
+        for name, reason in extra_tables.get(extra, {}).items():
+            entries[str(name)] = str(reason)
+    return entries
 
 
 def _permissive_choice(statement: str) -> bool:
@@ -106,13 +139,22 @@ def _permissive_choice(statement: str) -> bool:
     return any(not _COPYLEFT.search(alternative) for alternative in alternatives)
 
 
+def _is_installed(name: str) -> bool:
+    try:
+        importlib.metadata.distribution(name)
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    return True
+
+
 def _normalize(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
 def main() -> int:
-    packages = runtime_closure(ROOT_PACKAGE)
-    violations = audit(packages, load_exceptions())
+    extras = installed_extras(ROOT_PACKAGE)
+    packages = runtime_closure(ROOT_PACKAGE, extras=extras)
+    violations = audit(packages, load_exceptions(extras=extras))
     for violation in violations:
         print(f"{violation.package}: {violation.license} — {violation.reason}")
     print(f"{len(packages)} runtime packages audited, {len(violations)} violations")

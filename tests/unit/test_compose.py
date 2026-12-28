@@ -1,5 +1,6 @@
 import itertools
 from functools import partial
+from pathlib import Path
 from typing import Literal
 
 import pytest
@@ -7,11 +8,16 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from chaos_to_model.adapters.sniff import MediaType
+from chaos_to_model.config import ComposeConfig, ExportProfile, WorkspaceConfig
 from chaos_to_model.core.curation import FigureKind, SectionKind
+from chaos_to_model.core.digest import digest_of
 from chaos_to_model.core.lineage import BBox, Lineage, SourceRef
+from chaos_to_model.core.multimodal import AssetRole
+from chaos_to_model.export.select import select_documents
 from chaos_to_model.linebreaks import line_ends
 from chaos_to_model.stages.compose import (
     BlockDraft,
+    ComposeStage,
     ParseFrame,
     build_blocks,
     build_chunks,
@@ -21,9 +27,13 @@ from chaos_to_model.stages.compose import (
     render_dpi_for,
     section_kind,
 )
-from chaos_to_model.store.rows import ElementRow, FigureRow, PageFrame, make_object
+from chaos_to_model.store.rows import AssetRow, ElementRow, FigureRow, HeadRow, PageFrame, make_object, utcnow
+from chaos_to_model.store.tables import TableStore
+from chaos_to_model.store.views import connect
 from tests import factories
+from tests.curation import Seed, curate, paginated, seed_workspace
 from tests.factories import DOC, PRODUCER, step
+from tests.pipeline.helpers import inline, run
 
 PARSE = "a" * 64
 _refs = itertools.count()
@@ -727,3 +737,111 @@ def test_a_pdf_s_titles_never_take_in_its_chapters() -> None:
         ("Chapter One", None, SectionKind.BODY),
         ("Chapter Two", None, SectionKind.BODY),
     ]
+
+
+def _asset(
+    *,
+    doc_sha256: str = DOC,
+    role: AssetRole = AssetRole.PAGE,
+    anchor: str = "page:1",
+    asset_sha256: str = "1" * 64,
+    page_no: int = 1,
+) -> AssetRow:
+    return make_object(
+        AssetRow,
+        producer=PRODUCER,
+        lineage=Lineage(sources=(SourceRef(doc_sha256=doc_sha256, page=page_no),), steps=(step("assets"),)),
+        doc_sha256=doc_sha256,
+        parse_id=PARSE,
+        anchor=anchor,
+        role=role,
+        asset_sha256=asset_sha256,
+        parent_page_sha256=asset_sha256 if role is AssetRole.PAGE else None,
+        mime_type="image/png",
+        width=512,
+        height=512,
+        byte_size=1024,
+        page_no=page_no,
+        raw_bbox=None,
+        crop_bbox=None,
+        page_width_pt=512.0,
+        page_height_pt=512.0,
+        render_dpi=200.0,
+        caption_text="",
+        citing_element_refs=(),
+        structured_html=None,
+        structured_latex=None,
+        structured_table_md=None,
+        svg_source=None,
+        phash64="0123456789abcdef",
+        entropy=4.0,
+        blur_variance=100.0,
+        aspect_ratio=1.0,
+        c2pa_mining_policy="unspecified",
+        effective_rights="allowed",
+    )
+
+
+def test_build_blocks_emits_page_asset_only_when_standalone_image_has_no_figure() -> None:
+    page_asset = _asset(role=AssetRole.PAGE, anchor="page:1", asset_sha256="a" * 64)
+    fig_asset = _asset(role=AssetRole.FIGURE, anchor="#/pictures/0", asset_sha256="b" * 64)
+    els = [element("Scanned caption text.", page=1)]
+
+    # PDFs (include_page_assets=False) never emit AssetRole.PAGE
+    pdf_blocks = build(els, assets=[page_asset])
+    assert all(not block.asset_ids for block in pdf_blocks)
+
+    # Standalone image without FIGURE emits AssetRole.PAGE
+    img_blocks = build_blocks(els, max_chars=4000, assets=[page_asset], include_page_assets=True)
+    assert [aid for block in img_blocks for aid in block.asset_ids] == ["a" * 64]
+
+    # Standalone image WITH FIGURE emits only FIGURE, not duplicate PAGE
+    img_with_fig = build_blocks(els, max_chars=4000, assets=[page_asset, fig_asset], include_page_assets=True)
+    assert [aid for block in img_with_fig for aid in block.asset_ids] == ["b" * 64]
+
+
+def test_compose_stage_attaches_page_asset_for_standalone_raster_images_but_not_pdfs(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "ws"
+    names = seed_workspace(
+        root,
+        {
+            "scan.png": Seed(paginated(["Scanned raster diagram label."]), media_type="png"),
+            "textless.png": Seed(paginated([""]), media_type="png"),
+            "book.pdf": Seed(
+                paginated(["Page one of born-digital PDF."], ["Page two of born-digital PDF."]),
+                media_type="pdf",
+            ),
+        },
+    )
+    tables = TableStore(root)
+    asset_rows: list[AssetRow] = []
+    heads: list[HeadRow] = []
+    for index, (name, doc) in enumerate(names.items(), start=1):
+        sha = f"{index:064x}"
+        row = _asset(doc_sha256=doc, role=AssetRole.PAGE, anchor="page:1", asset_sha256=sha)
+        prod = digest_of({"asset": name, "doc": doc})
+        asset_rows.append(row.model_copy(update={"producer": prod}))
+        heads.append(HeadRow(entity="asset", key=doc, producer=prod, run_id="r", updated_at=utcnow()))
+    tables.insert_if_absent("assets", asset_rows)
+    tables.upsert_heads(heads)
+
+    assert run(root, inline(ComposeStage(ComposeConfig()))).exit_code == 0
+    conn = connect(tables)
+    by_doc = dict(
+        conn.execute(
+            "select doc_sha256, list_distinct(flatten(list(asset_ids))) from current_chunks group by 1"
+        ).fetchall()
+    )
+    assert len(by_doc[names["scan.png"]]) == 1
+    assert len(by_doc[names["textless.png"]]) == 1
+    assert by_doc[names["book.pdf"]] == []
+
+    # Curation + selection keeps textless standalone PNG (asset_count > 0) instead of excluding as empty
+    assert curate(root, WorkspaceConfig()).exit_code == 0
+    selection = select_documents(
+        connect(tables), ExportProfile(rights=WorkspaceConfig().exports["quick"].rights)
+    )
+    assert names["textless.png"] in {doc.doc_sha256 for doc in selection.chosen}
+    assert "empty" not in selection.excluded

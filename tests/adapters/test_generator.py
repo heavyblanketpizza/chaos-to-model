@@ -128,7 +128,7 @@ def test_probe_model_names_what_is_served() -> None:
         assert probe_model(stub.base_url, "stub/model") == (True, f"{stub.base_url} serves stub/model")
         ok, detail = probe_model(stub.base_url, "missing")
     assert not ok
-    assert detail == f"{stub.base_url} does not list missing"
+    assert detail == f"{stub.base_url} does not list missing (currently serving: stub/model, other)"
 
 
 def test_probe_model_reports_an_unreachable_server() -> None:

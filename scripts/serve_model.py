@@ -14,6 +14,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from chaos_to_model.config import load_config
+from chaos_to_model.core.errors import ConfigError
 from scripts import pod_launch as launcher
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -88,6 +89,8 @@ def served_for(config_path: Path, role: str, *, text_only: bool = False) -> Serv
     if role not in ROLES:
         raise ServeError(f"serve a {' or a '.join(ROLES)}, not {role!r}")
     config = load_config(config_path)
+    if role == "judge":
+        config.validate_judge_family()
     model_config = config.generator if role == "generator" else config.judge
     if model_config.revision is None:
         raise ServeError(
@@ -212,7 +215,7 @@ def main(argv: Sequence[str] | None = None) -> int:  # noqa: C901, PLR0915
 
     try:
         served = served_for(args.workspace / "c2m.toml", args.role, text_only=args.text_only)
-    except ServeError as error:
+    except (ServeError, ConfigError) as error:
         sys.exit(str(error))
     runpod = launcher.RunpodCtl()
     wanted = launcher.wanted_gpus(args.gpu) if args.gpu else list(default_gpus_for(served))

@@ -1,3 +1,5 @@
+import os
+import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -5,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from chaos_to_model.core.errors import ConfigError
+from chaos_to_model.pipeline.sandbox import _environment  # pyright: ignore[reportPrivateUsage]
 from chaos_to_model.pipeline.seatbelt import (
     SYSTEM_READABLE,
     Confinement,
@@ -126,3 +129,51 @@ def test_a_host_name_cannot_be_allowed() -> None:
         endpoint_of("http://reader.local:8000/v1")
     with pytest.raises(ConfigError, match="no host"):
         endpoint_of("not a url")
+
+
+def test_sandbox_environment_passes_xdg_cache_and_linux_gpu_vars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_dir = tmp_path / "xdg-cache"
+    monkeypatch.delenv("HF_HOME", raising=False)
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_dir))
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/usr/local/cuda/lib64:/opt/cudnn/lib")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", "all")
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    confined_env = _environment(tmp_path / "scratch", confined=True)
+    assert confined_env["XDG_CACHE_HOME"] == str(cache_dir)
+    assert "LD_LIBRARY_PATH" not in confined_env
+    assert "CUDA_VISIBLE_DEVICES" not in confined_env
+    assert "NVIDIA_VISIBLE_DEVICES" not in confined_env
+
+    unconfined_env = _environment(tmp_path / "scratch", confined=False)
+    assert unconfined_env["XDG_CACHE_HOME"] == str(cache_dir)
+    assert unconfined_env["LD_LIBRARY_PATH"] == "/usr/local/cuda/lib64:/opt/cudnn/lib"
+    assert unconfined_env["CUDA_VISIBLE_DEVICES"] == "1"
+    assert unconfined_env["NVIDIA_VISIBLE_DEVICES"] == "all"
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    linux_env = _environment(tmp_path / "scratch")
+    assert linux_env["XDG_CACHE_HOME"] == str(cache_dir)
+    assert linux_env["LD_LIBRARY_PATH"] == "/usr/local/cuda/lib64:/opt/cudnn/lib"
+    assert linux_env["CUDA_VISIBLE_DEVICES"] == "1"
+    assert linux_env["NVIDIA_VISIBLE_DEVICES"] == "all"
+
+    parent_hf = subprocess.run(
+        [sys.executable, "-c", "import huggingface_hub.constants as c; print(c.HF_HOME)"],
+        env={**os.environ, "XDG_CACHE_HOME": str(cache_dir)},
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    worker_hf = subprocess.run(
+        [sys.executable, "-c", "import huggingface_hub.constants as c; print(c.HF_HOME)"],
+        env=linux_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert worker_hf == parent_hf == str(cache_dir / "huggingface")

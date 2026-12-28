@@ -143,5 +143,16 @@ def test_the_workspace_serves_what_its_config_names(monkeypatch: pytest.MonkeyPa
     assert EmbeddingScreenConfig(model="another/model").revision is None, "another model is unpinned"
 
     monkeypatch.setattr(sys, "platform", "linux")
-    with pytest.raises(ConfigError, match="macOS only"):
+    monkeypatch.setattr(
+        "chaos_to_model.adapters.accelerators.mlx_backend",
+        lambda: (True, "mlx 0.32.4 on Device(cpu, 0)"),
+    )
+    with embedding_server(config.model_copy(update={"base_url": "http://127.0.0.1:0/v1"})) as server:
+        assert server.model == config.model
+
+    monkeypatch.setattr(
+        "chaos_to_model.adapters.accelerators.mlx_backend",
+        lambda: (False, "MLX is not installed; `uv sync --extra cuda` on a GPU, `--extra cpu` without one"),
+    )
+    with pytest.raises(ConfigError, match="MLX is not installed"):
         embedding_server(config)

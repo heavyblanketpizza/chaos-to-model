@@ -754,6 +754,9 @@ def _judged(result: ExportResult) -> None:
                 "`c2m calibrate`.[/]"
             )
         return
+    if not judge.judges:
+        err.print("[yellow]No judge has graded these pairs yet; run `c2m judge` and `c2m calibrate`.[/]")
+        return
     measured = "; ".join(
         f"{found.judge} at kappa {_kappa(found)} on {found.labels:,} labels" for found in judge.judges
     )
@@ -782,12 +785,24 @@ def made(report: MakeReport) -> None:
     width = max(len(label) for label, _ in lines)
     for label, line in lines:
         _plain(f"{label:<{width}}  {line}")
+    if report.export is not None:
+        _judged(report.export)
+        _exported_recipe_notes(report.export)
     if report.key is not None:
         _plain("Created a signing key, since there was none:")
         keygen(report.key)
     if report.stopped is not None:
         stopped = escape(report.stopped)
-        err.print(f"[yellow]Stopped at {stopped}. Finished work is kept: the next run goes on from here.[/]")
+        if _resumable_stop(report.stopped):
+            err.print(
+                f"[yellow]Stopped at {stopped}. Finished work is kept: the next run goes on from here.[/]"
+            )
+        else:
+            err.print(f"[yellow]Stopped at {stopped}.[/]")
+
+
+def _resumable_stop(stopped: str) -> bool:
+    return not (stopped.startswith("export:") and "selects no rows" in stopped)
 
 
 def _step_row(name: str, run: RunReport) -> tuple[str, ...]:

@@ -1,6 +1,10 @@
+from __future__ import annotations
+
 import argparse
 import io
 import json
+import os
+import subprocess
 import sys
 import threading
 import time
@@ -8,12 +12,14 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import TCPServer
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
-from paddleocr import PaddleOCRVL
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+if TYPE_CHECKING:
+    from paddleocr import PaddleOCRVL
 
 _WARM_UP_TEXT = ("데이터 합성 파이프라인", "Warm-up page 2026")
 _MISSED_INK = 0.5
@@ -45,6 +51,12 @@ def main() -> None:
         help="PaddleOCR-VL pipeline version (auto-detected from --model, e.g. v1.8 or v1.6)",
     )
     parser.add_argument("--vlm-timeout", type=float, default=900.0, help="seconds to wait for the model server")
+    parser.add_argument(
+        "--vlm-pid",
+        type=int,
+        default=None,
+        help="PID of the model server process to watch while waiting for readiness",
+    )
     parser.add_argument("--concurrency", type=int, default=1, help="a page's regions read at once")
     parser.add_argument(
         "--backend",
@@ -54,7 +66,9 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    _wait_for(args.vlm_url, args.model, args.vlm_timeout)
+    _wait_for(args.vlm_url, args.model, args.vlm_timeout, vlm_pid=args.vlm_pid)
+    from paddleocr import PaddleOCRVL  # noqa: PLC0415
+
     api_url = args.vlm_url if args.backend == "mlx-vlm-server" else f"{args.vlm_url.rstrip('/')}/v1"
     version = args.pipeline_version or _pipeline_version(args.model)
     extra: dict[str, Any] = {"use_layout_deform": True} if _has_layout_deform(version) else {}
@@ -159,18 +173,55 @@ def _missed_ink(image: Image.Image, result: dict[str, Any]) -> float:
     return int((ink & ~covered).sum()) / total
 
 
-def _wait_for(url: str, model: str, timeout_s: float) -> None:
+def _is_zombie(pid: int) -> bool:
+    if sys.platform == "linux":
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return True
+        fields = stat.rpartition(")")[2].split()
+        return not fields or fields[0] == "Z"
+    try:
+        shown = subprocess.run(  # noqa: S603
+            ("/bin/ps", "-o", "stat=", "-p", str(pid)),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return False
+    state = shown.stdout.strip()
+    return not state or state.startswith("Z")
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return not _is_zombie(pid)
+
+
+def _wait_for(url: str, model: str, timeout_s: float, *, vlm_pid: int | None = None) -> None:
     deadline = time.monotonic() + timeout_s
     while True:
+        if vlm_pid is not None and not _pid_alive(vlm_pid):
+            raise SystemExit(f"the model server (pid {vlm_pid}) exited before answering at {url}")
         try:
             with urllib.request.urlopen(f"{url.rstrip('/')}/v1/models", timeout=5) as response:  # noqa: S310
                 if any(entry.get("id") == model for entry in json.load(response).get("data", [])):
                     return
         except OSError:
             pass
+        if vlm_pid is not None and not _pid_alive(vlm_pid):
+            raise SystemExit(f"the model server (pid {vlm_pid}) exited before answering at {url}")
         if time.monotonic() > deadline:
             raise SystemExit(f"the model server at {url} did not list {model} within {timeout_s:g} s")
-        time.sleep(1)
+        time.sleep(0.5)
 
 
 def _warm_up_page() -> Image.Image:

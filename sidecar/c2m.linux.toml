@@ -10,7 +10,7 @@ model = "zai-org/GLM-OCR"
 serve = ["sidecar/serve.sh", "glm-ocr"]
 
 [figures]
-enabled = true
+enabled = false
 
 [figures.describer]
 model = "Qwen/Qwen4-35B-A3B-FP8"
@@ -24,8 +24,11 @@ model = "Qwen/Qwen4-35B-A3B-FP8"
 model = "google/gemma-4-26B-A4B-it"
 # serve = ["sidecar/serve.sh", "judge"]
 
+[describe]
+model = "Qwen/Qwen4-35B-A3B-FP8"
+
 [proxy]
 model = "mlx-community/gemma-4-e2b-it-4bit"
 
-[describe]
-model = "Qwen/Qwen4-35B-A3B-FP8"
+[decontamination.embedding]
+model = "Qwen/Qwen3-Embedding-4B"

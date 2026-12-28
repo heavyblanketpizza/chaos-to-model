@@ -1,7 +1,9 @@
 import re
+import sys
 from pathlib import Path
 
 import pytest
+from scripts import serve_model
 
 from chaos_to_model.config import (
     DescriberConfig,
@@ -10,6 +12,8 @@ from chaos_to_model.config import (
     GeneratorConfig,
     QaRecipe,
     ReaderConfig,
+    SandboxConfig,
+    SpansConfig,
     WorkspaceConfig,
     default_config_toml,
     load_config,
@@ -18,6 +22,7 @@ from chaos_to_model.config import (
 from chaos_to_model.core.curation import SensitivityLevel
 from chaos_to_model.core.digest import digest_of
 from chaos_to_model.core.errors import ConfigError
+from chaos_to_model.core.proxy import family_warning
 
 _GEMMA = "google/gemma-4-26B-A4B-it"
 _QWEN = "Qwen/Qwen4-35B-A3B-FP8"
@@ -91,14 +96,6 @@ _REFUSED = {
     ),
     "describer license": ('[figures.describer]\nlicense = "GPL-3.0"\n', r"describer.*'GPL-3.0'"),
     "generator role license": ('[generators.bulk]\nlicense = "Llama-3.1"\n', r"bulk generator.*'Llama-3.1'"),
-    "a judge of the deep generators family": (
-        f'[generators.deep]\nmodel = "Qwen/Qwen3-4B"\n[judge]\nmodel = "{_QWEN}"\n',
-        r"judge .*qwen.*deep generator",
-    ),
-    "a judge of the family a recipe's deep generator falls back to": (
-        f'{_SAME_FAMILY}[recipes.qa]\ngenerator = "deep"\n{_QA_ONLY}',
-        r"judge .*qwen.*deep generator",
-    ),
     "a second writer asks of defined splits": (
         f'{_RESEARCH}[exports.research.questions]\nsplits = ["heldout"]\n',
         r"splits \['heldout'\]",
@@ -400,11 +397,11 @@ def test_a_bad_overlay_is_named_in_the_error(tmp_path: Path) -> None:
 
 @pytest.mark.linux
 def test_a_sandbox_this_system_lacks_is_refused_with_the_way_out() -> None:
-    from chaos_to_model.config import SandboxConfig  # noqa: PLC0415
     from chaos_to_model.pipeline.sandbox import Sandbox  # noqa: PLC0415
 
+    assert not Sandbox(SandboxConfig(), (), ()).config.enabled
     with pytest.raises(ConfigError, match=r"--no-sandbox.*enabled = false"):
-        Sandbox(SandboxConfig(), (), ())
+        Sandbox(SandboxConfig(enabled=True), (), ())
     assert not Sandbox(SandboxConfig(enabled=False), (), ()).config.enabled
 
 
@@ -447,17 +444,32 @@ def test_a_recipe_names_a_generator_role(tmp_path: Path) -> None:
 def test_a_judge_may_share_the_bulk_generators_family(tmp_path: Path) -> None:
     config = _load(tmp_path, f'{_ROLES}[judge]\nmodel = "{_QWEN}"\n')
     assert config.generator_for("bulk").model_family == config.judge.model_family == "qwen"
+    config.validate_judge_family()
 
 
-def test_old_defaults_that_judge_with_the_generators_family_still_load(tmp_path: Path) -> None:
+def test_judge_family_check_is_lazy_so_small_models_load_for_quick_and_fail_only_when_judged(
+    tmp_path: Path,
+) -> None:
     recipes = (
         "[recipes.qa]\n[recipes.rephrase]\n[recipes.entigraph]\n"
         '[exports.research]\nrecipes = ["qa", "rephrase", "entigraph"]\n'
     )
-    config = _load(tmp_path, _SAME_FAMILY + recipes)
-    assert config.generator.model_family == config.judge.model_family
-    with pytest.raises(ConfigError, match=r"deep generator"):
-        _load(tmp_path, _SAME_FAMILY)
+    bulk_only = _load(tmp_path, _SAME_FAMILY + recipes)
+    assert bulk_only.generator.model_family == bulk_only.judge.model_family
+    bulk_only.validate_judge_family()
+
+    small_qwen = _load(tmp_path, '[generator]\nmodel = "mlx-community/Qwen3-4B-Instruct-2507-4bit"\n')
+    assert small_qwen.generator.model_family == small_qwen.judge.model_family == "qwen"
+    with pytest.raises(ConfigError, match=r"judge .*qwen.*deep generator"):
+        small_qwen.validate_judge_family()
+
+    deep_role = _load(tmp_path, f'[generators.deep]\nmodel = "Qwen/Qwen3-4B"\n[judge]\nmodel = "{_QWEN}"\n')
+    with pytest.raises(ConfigError, match=r"judge .*qwen.*deep generator"):
+        deep_role.validate_judge_family()
+
+    deep_recipe = _load(tmp_path, f'{_SAME_FAMILY}[recipes.qa]\ngenerator = "deep"\n{_QA_ONLY}')
+    with pytest.raises(ConfigError, match=r"judge .*qwen.*deep generator"):
+        deep_recipe.validate_judge_family()
 
 
 def test_t1_recipes_load_by_their_names(tmp_path: Path) -> None:
@@ -592,15 +604,18 @@ def test_linux_sidecar_overlay_merges_over_default_config(tmp_path: Path) -> Non
     assert linux.sandbox.enabled is False
     assert linux.generator.model == _QWEN
     assert linux.judge.model == _GEMMA
-    assert linux.figures.enabled is True
+    assert linux.figures.enabled is False
     assert linux.figures.describer.model == _QWEN
     assert linux.figures.describer.serve == ("sidecar/serve.sh", "describer")
     assert linux.readers["paddleocr-vl"].serve == ("sidecar/serve.sh", "paddleocr-vl")
     assert linux.readers["glm-ocr"].serve == ("sidecar/serve.sh", "glm-ocr")
+    assert family_warning(linux.proxy.model, [linux.generator.model]) is None
+    assert linux.decontamination.embedding.model == "Qwen/Qwen3-Embedding-4B"
+    assert linux.decontamination.embedding.revision is None
 
 
 def test_platform_config_toml_writes_linux_defaults_without_touching_macos(tmp_path: Path) -> None:
-    base = default_config_toml()
+    base = default_config_toml("darwin")
     assert platform_config_toml(base, platform="darwin") == base
 
     linux_text = platform_config_toml(base, platform="linux")
@@ -618,3 +633,58 @@ def test_platform_config_toml_writes_linux_defaults_without_touching_macos(tmp_p
     assert linux.describe.model == _QWEN
     assert linux.generator.serve == ()
     assert linux.judge.serve == ()
+
+
+def test_linux_sidecar_overlay_merges_over_minimal_config(tmp_path: Path) -> None:
+    repo = Path(__file__).resolve().parents[2]
+    path = _write(tmp_path, "")
+    (tmp_path / "c2m.linux.toml").write_text(
+        (repo / "sidecar" / "c2m.linux.toml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    linux = load_config(path, platform="linux")
+    assert linux.sandbox.enabled is False
+    assert linux.figures.enabled is False
+    assert linux.readers["paddleocr-vl"].kind == "layout"
+    assert linux.readers["paddleocr-vl"].base_url == "http://127.0.0.1:8002/v1"
+    assert linux.readers["paddleocr-vl"].license == "Apache-2.0"
+    assert linux.readers["paddleocr-vl"].serve == ("sidecar/serve.sh", "paddleocr-vl")
+    assert linux.readers["glm-ocr"].base_url == "http://127.0.0.1:8001/v1"
+    assert linux.readers["glm-ocr"].prompt == "Text Recognition:"
+    assert linux.readers["glm-ocr"].serve == ("sidecar/serve.sh", "glm-ocr")
+    assert family_warning(linux.proxy.model, [linux.generator.model]) is None
+    assert linux.decontamination.embedding.model == "Qwen/Qwen3-Embedding-4B"
+    assert linux.decontamination.embedding.revision is None
+
+
+def test_sandbox_platform_defaults_spans_port_and_default_comments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert SpansConfig().base_url == "http://127.0.0.1:8005/v1"
+    assert SpansConfig().base_url != GeneratorConfig().base_url
+    text = default_config_toml("darwin")
+    assert "uv sync --frozen --extra spans" in text
+    assert 'base_url = "http://127.0.0.1:8005/v1"' in text
+    assert text.index('# serve = ["sidecar/serve.sh", "judge"]') < text.index(
+        '# serve = ["mlx_lm.server", "--model", "mlx-community/Qwen4-35B-A3B-4bit"]'
+    )
+    assert "vision recipes" in text
+    assert "on a Mac, `c2m serve-embeddings`" not in text
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert SandboxConfig().enabled is False
+    assert WorkspaceConfig().sandbox.enabled is False
+    linux_text = default_config_toml()
+    assert "[sandbox]\nenabled = false" in linux_text
+    assert _load(tmp_path, linux_text) == WorkspaceConfig()
+
+
+def test_serve_model_checks_judge_family_only_for_judge_role(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        f'[generator]\nmodel = "{_QWEN}"\nrevision = "96ea0a85"\n'
+        f'[judge]\nmodel = "mlx-community/Qwen4-35B-A3B-4bit"\nrevision = "abcd1234"\n',
+    )
+    served = serve_model.served_for(path, "generator")
+    assert served.model == _QWEN
+    with pytest.raises(ConfigError, match=r"judge .*qwen.*deep generator"):
+        serve_model.served_for(path, "judge")

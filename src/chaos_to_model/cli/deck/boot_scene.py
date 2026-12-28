@@ -53,7 +53,7 @@ class BootCheck:
     tag: str
     detail: str
     accent: int
-    status: str = "✓ ok"
+    status: str = "config"
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,7 +77,7 @@ class BootScreenState:
     checks: tuple[BootCheck, ...]
     tape_note: str
     subtitle: str = "folder in, dataset out  ·  every row keeps its way back"
-    right_label: str = "c2m doctor"
+    right_label: str = "workspace config"
     track_label: str = "17 tracks"
     signature: str = "a west of the sun signal"
 
@@ -126,14 +126,29 @@ def default_boot_checks(info: BootRuntimeInfo | None = None) -> tuple[BootCheck,
     )
 
     return (
-        BootCheck(tag=sys_name.upper()[:11], detail=host_detail, accent=pal.LILAC),
-        BootCheck(tag=accel_tag, detail=accel_detail, accent=pal.BLUE),
-        BootCheck(tag="SANDBOX", detail=sandbox_detail, accent=pal.GOLD),
-        BootCheck(tag="TABLES", detail=storage_detail, accent=pal.BLUE),
-        BootCheck(tag="READERS", detail=readers_detail, accent=pal.CYAN),
-        BootCheck(tag="GENERATOR", detail=gen_detail, accent=pal.BLUE),
-        BootCheck(tag="JUDGE", detail=judge_detail, accent=pal.LILAC),
-        BootCheck(tag="SIGNER", detail=signer_detail, accent=pal.TEAL),
+        BootCheck(tag=sys_name.upper()[:11], detail=host_detail, accent=pal.LILAC, status="local"),
+        BootCheck(tag=accel_tag, detail=accel_detail, accent=pal.BLUE, status="config"),
+        BootCheck(
+            tag="SANDBOX",
+            detail=sandbox_detail,
+            accent=pal.GOLD,
+            status="enabled" if cfg.sandbox else "disabled",
+        ),
+        BootCheck(tag="TABLES", detail=storage_detail, accent=pal.BLUE, status="config"),
+        BootCheck(tag="READERS", detail=readers_detail, accent=pal.CYAN, status="on demand"),
+        BootCheck(tag="GENERATOR", detail=gen_detail, accent=pal.BLUE, status="on demand"),
+        BootCheck(
+            tag="JUDGE",
+            detail=judge_detail,
+            accent=pal.LILAC,
+            status="off" if cfg.judge_model == "off" else "on demand",
+        ),
+        BootCheck(
+            tag="SIGNER",
+            detail=signer_detail,
+            accent=pal.TEAL,
+            status="key ready" if cfg.signer_fp else "on demand",
+        ),
     )
 
 
@@ -274,8 +289,8 @@ def _draw_post_header(
     for idx, ch in enumerate(_SHADE_TAIL):
         scr.put(x0 + 6 + idx, row_y, ch, pal.BLUE0, pal.BG)
 
-    status_txt = f"✓ {done}/{n_checks} OK" if all_done else f"{done}/{n_checks}"
-    status_col = pal.GREEN if all_done else pal.DIM
+    status_txt = f"{done}/{n_checks} LOADED" if all_done else f"{done}/{n_checks}"
+    status_col = pal.CYAN if all_done else pal.DIM
     prefix_txt = f" {state.right_label} · "
     status_x = right_x - len(status_txt)
     prefix_x = status_x - len(prefix_txt)
@@ -318,7 +333,8 @@ def _draw_post_checks(
         if n_chars < len(full_detail):
             scr.put(detail_x + len(typed_detail), row_y, "█", pal.NEON, pal.BG)
         else:
-            scr.rput(right_x, row_y, status_str, pal.GREEN, pal.BG, bold=True)
+            status_col = pal.DIM if status_str in ("on demand", "off", "disabled") else pal.CYAN
+            scr.rput(right_x, row_y, status_str, status_col, pal.BG, bold=status_col == pal.CYAN)
 
 
 def _draw_loading_tape(

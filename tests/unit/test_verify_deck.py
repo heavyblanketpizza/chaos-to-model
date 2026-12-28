@@ -57,7 +57,7 @@ from chaos_to_model.inspection.deck import (
     DeckTextProof,
     DeckVisualProof,
 )
-from chaos_to_model.workspace import Workspace
+from chaos_to_model.workspace import Workspace, generate_signing_key
 from tests.curation import Seed, assert_rights, curate, native, seed_workspace
 from tests.making import keyed
 
@@ -751,3 +751,44 @@ def test_provenance_seal_cassette_source_retracts_cassette_bays() -> None:
     mid = run_transition(old_canvas, new_canvas, 0.55, plan_cas)
     assert "◈" in mid.ch
     assert "SHA-256" in mid.text()
+
+
+def test_cli_verify_deck_works_standalone_outside_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    ws_root = tmp_path / "ws"
+    Workspace.init(ws_root)
+    key = tmp_path / "keys" / "signing-key.pem"
+    cfg = ws_root / "c2m.toml"
+    cfg.write_text(
+        cfg.read_text(encoding="utf-8").replace(
+            'key = "~/.config/chaos-to-model/signing-key.pem"',
+            f'key = "{key}"',
+        ),
+        encoding="utf-8",
+    )
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "article.txt").write_text(
+        "Standalone verify corpus body with enough clear prose to pass length checks. " * 20,
+        encoding="utf-8",
+    )
+    ws = Workspace.open(ws_root, sandbox=False)
+    generate_signing_key(ws.config.signing)
+    assert ws.ingest([docs]).exit_code == 0
+    assert ws.run().exit_code == 0
+    exported = ws.export("quick")
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    cli_runner = CliRunner()
+    res = cli_runner.invoke(
+        app,
+        ["verify", str(exported.path), "--public-key", str(public_key_path(key)), "--deck", "--still"],
+    )
+    assert res.exit_code == 0, res.output
+    plain = _ANSI_ALL.sub("", res.output)
+    assert "VERIFY & AUDIT" in plain
+    assert exported.path.name in plain

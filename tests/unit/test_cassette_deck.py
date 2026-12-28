@@ -18,6 +18,7 @@ import termios
 import threading
 import time
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -68,6 +69,7 @@ from chaos_to_model.cli.deck import palette as pal
 from chaos_to_model.cli.deck import session as deck_session
 from chaos_to_model.cli.deck import telemetry as deck_telemetry
 from chaos_to_model.cli.deck import terminal as deck_terminal
+from chaos_to_model.cli.deck.live_scene import LiveDeckState, LiveStageState, render_live
 from chaos_to_model.cli.deck.session import BrowseRequest as SessionBrowseRequest
 from chaos_to_model.cli.deck.session import CassetteSession, SessionConfig
 from chaos_to_model.cli.deck.telemetry import FLIP_DURATION, MAX_TICKER_ENTRIES
@@ -1827,11 +1829,11 @@ def test_cli_make_help_and_show_flags(monkeypatch: pytest.MonkeyPatch, tmp_path:
     root = tmp_path / "ws"
     Workspace.init(root)
 
-    seen_post_show: list[object] = []
+    seen_post: list[tuple[object, object]] = []
     real_progress = render.progress
 
     def spy_progress(**kwargs: Any) -> Any:
-        seen_post_show.append(kwargs.get("post_show"))
+        seen_post.append((kwargs.get("post_show"), kwargs.get("post_verify")))
         return real_progress(**kwargs)
 
     stub_report = MakeReport(
@@ -1859,17 +1861,35 @@ def test_cli_make_help_and_show_flags(monkeypatch: pytest.MonkeyPatch, tmp_path:
     monkeypatch.setattr(render, "progress", spy_progress)
     monkeypatch.setattr("chaos_to_model.make.make", fake_make)
 
+    # Non-TTY piped stdout skips Act 4 settled wait unless --show is explicitly passed
+    pipe_out = Console(file=io.StringIO(), width=140, height=40, force_terminal=False)
+    monkeypatch.setattr(render, "out", pipe_out)
+    res_pipe = _CLI.invoke(app, ["-w", str(root), "make"])
+    assert res_pipe.exit_code == 0, res_pipe.output
+    assert seen_post[-1] == (None, None)
+
+    res_pipe_show = _CLI.invoke(app, ["-w", str(root), "make", "--show"])
+    assert res_pipe_show.exit_code == 0, res_pipe_show.output
+    assert callable(seen_post[-1][0])
+    assert callable(seen_post[-1][1])
+
+    # Interactive TTY stdout: --no-show skips post_show while keeping post_verify
+    tty_out = Console(file=io.StringIO(), width=140, height=40, force_terminal=True)
+    monkeypatch.setattr(render, "out", tty_out)
     res_no_show = _CLI.invoke(app, ["-w", str(root), "make", "--no-show"])
     assert res_no_show.exit_code == 0, res_no_show.output
-    assert seen_post_show[-1] is None
+    assert seen_post[-1][0] is None
+    assert callable(seen_post[-1][1])
 
     res_default = _CLI.invoke(app, ["-w", str(root), "make"])
     assert res_default.exit_code == 0, res_default.output
-    assert callable(seen_post_show[-1])
+    assert callable(seen_post[-1][0])
+    assert callable(seen_post[-1][1])
 
     res_show = _CLI.invoke(app, ["-w", str(root), "make", "--show"])
     assert res_show.exit_code == 0, res_show.output
-    assert callable(seen_post_show[-1])
+    assert callable(seen_post[-1][0])
+    assert callable(seen_post[-1][1])
 
 
 # ---------------------------------------------------------------------------
@@ -2254,6 +2274,9 @@ def test_a2_ctrl_c_in_act4_exits_cleanly_without_130(
 
     def action(console: Console, _master: int, _slave: int) -> None:
         monkeypatch.setattr(render, "err", console)
+        monkeypatch.setattr(
+            render, "out", Console(file=io.StringIO(), width=160, height=45, force_terminal=True)
+        )
         monkeypatch.setattr(deck_terminal, "_keys_fd", console.file.fileno)
         monkeypatch.setattr(os, "tcgetpgrp", _same_pgrp)
         res = _CLI.invoke(app, ["-w", str(root), "make"])
@@ -3222,10 +3245,11 @@ def test_render_opening_boot_post_and_act2_retract(width: int, height: int) -> N
     for token in (
         "SIGNAL DECK ONLINE",
         "POST",
-        "c2m doctor",
-        "8/8 OK",
+        "workspace config",
+        "8/8 LOADED",
         "SANDBOX",
         "TABLES",
+        "on demand",
         "TAPE LOADER",
         "LOADING TAPE",
         "100.0%",
@@ -3233,7 +3257,9 @@ def test_render_opening_boot_post_and_act2_retract(width: int, height: int) -> N
         "AUTO RESUME",
     ):
         assert token in settled_txt
-    assert settled_txt.count("✓ ok") >= 8
+    assert "c2m doctor" not in settled_txt
+    assert "8/8 OK" not in settled_txt
+    assert "✓ ok" not in settled_txt
 
     # Act 2 opening_to_cassette rolls up POST while keeping Boss Cabinet intact, then unfolds DECK in-place
     target = render_cassette(_sample_cassette_state(mode="play"), width=width, height=height)
@@ -3249,7 +3275,7 @@ def test_render_opening_boot_post_and_act2_retract(width: int, height: int) -> N
     assert "BULKHEAD" in early_txt or "◎" in morph_txt
     assert "◎" in morph_txt
     assert "LOADING TAPE" not in mid_txt
-    assert "c2m doctor" not in mid_txt
+    assert "workspace config" not in mid_txt
     assert "AUTO RESUME" not in mid_txt
     assert end.ch == target.ch
     assert end.fg == target.fg
@@ -3339,7 +3365,9 @@ def test_cassette_session_act1_renders_post_and_loading_tape_in_pty(
     raw = _run_in_pty(160, 45, _run_session)
     plain = _ANSI_ALL.sub("", raw)
     assert "POST" in plain
-    assert "c2m doctor" in plain
+    assert "workspace config" in plain
+    assert "c2m doctor" not in plain
+    assert "✓ ok" not in plain
     assert "LOADING TAPE" in plain
     assert "17 tracks" in plain
 
@@ -3514,3 +3542,71 @@ def test_cassette_session_settled_v_key_invokes_post_verify_and_browse_verify(
     assert "VERIFY & AUDIT" in plain
     assert "ECDSA VERIFIED" in plain
     assert raw.endswith(tty_io.ALT_EXIT + tty_io.RESTORE_TTY)
+
+
+def test_make_preflight_rejects_nonempty_dir_and_bad_profile_before_progress(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    progress_calls = 0
+
+    def spy_progress(**_kwargs: Any) -> Any:
+        nonlocal progress_calls
+        progress_calls += 1
+        raise AssertionError("render.progress must not be entered on invalid make preflight")
+
+    monkeypatch.setattr(render, "progress", spy_progress)
+
+    nonempty = tmp_path / "nonempty"
+    nonempty.mkdir()
+    (nonempty / "notes.txt").write_text("existing user file", encoding="utf-8")
+    monkeypatch.chdir(nonempty)
+    res_nonempty = _CLI.invoke(app, ["make"])
+    assert res_nonempty.exit_code == 2
+    assert progress_calls == 0
+
+    ws = tmp_path / "ws"
+    Workspace.init(ws)
+    res_bad_profile = _CLI.invoke(app, ["-w", str(ws), "make", "--profile", "bogus"])
+    assert res_bad_profile.exit_code == 2
+    assert progress_calls == 0
+
+
+def test_live_scene_footer_labels_plain_output_and_telemetry_skips_rejected_qa_pairs(
+    tmp_path: Path,
+) -> None:
+    live_txt = render_live(
+        LiveDeckState(
+            command="c2m make",
+            active_stage="parse",
+            stages=(LiveStageState("parse", 1, 2, 0.0, 1.0),),
+            started_at=0.0,
+            now=1.0,
+            total_updates=1,
+            recent_rate=1.0,
+        ),
+        width=120,
+    ).text()
+    assert "plain output" in live_txt
+    assert "compact bar" not in live_txt
+
+    ws_root = tmp_path / "telemetry_ws"
+    _ws, accepted_pair = _seed_workspace(ws_root)
+    tables = TableStore(ws_root)
+    rejected_pair = accepted_pair.model_copy(
+        update={
+            "id": "f" * 64,
+            "accepted": False,
+            "answer": "",
+            "short_answer": None,
+            "created_at": accepted_pair.created_at + timedelta(seconds=60),
+        }
+    )
+    tables.insert_if_absent("qa_pairs", [rejected_pair])
+
+    tracker = CassetteTracker(command="c2m make", workspace_root=ws_root)
+    assert tracker.poll_once()
+    snap = tracker.snapshot()
+    assert snap.live_page is not None
+    assert snap.live_page.snapshot is not None
+    assert snap.live_page.snapshot.row_full == accepted_pair.id

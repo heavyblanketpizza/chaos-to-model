@@ -414,6 +414,17 @@ def _build_qa_snapshot(frame: _DocFrame, row: Mapping[str, Any]) -> DeckSnapshot
     )
     answer = _clean_line(str(row.get("answer") or ""))
     raw_short = row.get("short_answer")
+    accepted_raw = row.get("accepted")
+    accepted = accepted_raw if isinstance(accepted_raw, bool) else None
+    key_summary = (
+        (
+            f"rejected · {_clean_line(str(raw_short))}"[:_SUMMARY_MAX]
+            if accepted is False
+            else _clean_line(str(raw_short))
+        )
+        if raw_short
+        else _derive_key_summary(answer, accepted=accepted)
+    )
     page_asset_path = _find_page_asset_path(frame.con, frame.objects, doc.doc_sha256, page_no, visual_proof)
 
     return DeckSnapshot(
@@ -431,7 +442,7 @@ def _build_qa_snapshot(frame: _DocFrame, row: Mapping[str, Any]) -> DeckSnapshot
         signer=frame.signer,
         question=_clean_line(str(row.get("question") or "")),
         answer=answer,
-        key_summary=_clean_line(str(raw_short)) if raw_short else _derive_key_summary(answer),
+        key_summary=key_summary,
         generator_model=_short_model(str(row.get("generator_model") or "generator")),
         proof_mode=_proof_mode(visual_proof, text_proof),
         visual_proof=visual_proof,
@@ -1166,15 +1177,17 @@ def _proof_desc_label(mode: ProofMode) -> str:
             return "row provenance metadata"
 
 
-def _derive_key_summary(answer: str) -> str:
+def _derive_key_summary(answer: str, *, accepted: bool | None = None) -> str:
     if not answer:
-        return "verified row"
+        return "rejected (no answer)" if accepted is False else "no answer"
     for sep in (". ", "。", "\n"):
         if sep in answer:
             first = answer.split(sep, 1)[0].strip()
             if first:
-                return first[:_SUMMARY_MAX]
-    return answer[:_SUMMARY_MAX]
+                summary = first[:_SUMMARY_MAX]
+                return f"rejected · {summary}"[:_SUMMARY_MAX] if accepted is False else summary
+    summary = answer[:_SUMMARY_MAX]
+    return f"rejected · {summary}"[:_SUMMARY_MAX] if accepted is False else summary
 
 
 def _shorten_filename(name: str) -> str:

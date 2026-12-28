@@ -2,7 +2,14 @@ import sys
 from email.message import Message
 
 import pytest
-from scripts.audit_licenses import Package, audit, license_of, load_exceptions, runtime_closure
+from scripts.audit_licenses import (
+    Package,
+    audit,
+    installed_extras,
+    license_of,
+    load_exceptions,
+    runtime_closure,
+)
 
 
 def dist(
@@ -66,12 +73,36 @@ def test_license_of_prefers_the_expression() -> None:
 
 
 def test_runtime_closure_of_this_project_has_no_violations() -> None:
-    closure = runtime_closure("chaos-to-model")
+    extras = installed_extras("chaos-to-model")
+    closure = runtime_closure("chaos-to-model", extras=extras)
     names = {distribution.metadata["Name"].lower() for distribution in closure}
-    assert {"docling", "pylance", "duckdb"} <= names
-    extra = "ocrmac" if sys.platform == "darwin" else "nvidia-cudnn-cu13"
-    assert {extra, "torch"} <= names, "extras requested by different parents are all followed"
+    assert {"docling", "pylance", "duckdb", "torch"} <= names
+    if sys.platform == "darwin":
+        assert "ocrmac" in names, "extras requested by different parents are all followed"
+    else:
+        assert {"onnxruntime", "onnxruntime-gpu"} & names
     assert "pytest" not in names, "dev dependencies are not part of the runtime closure"
-    exceptions = load_exceptions()
+    exceptions = load_exceptions(extras=extras)
     assert audit(closure, exceptions) == []
-    assert set(exceptions) <= names, "a reviewed exception names a package the closure no longer has"
+    expected_present = set(exceptions) - ({"cuda-toolkit"} if "cpu" in extras else set())
+    assert expected_present <= names, "a reviewed exception names a package the closure no longer has"
+
+
+def test_runtime_closure_audits_installed_spans_extra_and_scopes_easydict_exception() -> None:
+    base_closure = runtime_closure("chaos-to-model", extras=())
+    full_closure = runtime_closure("chaos-to-model")
+    base_names = {distribution.metadata["Name"].lower().replace("_", "-") for distribution in base_closure}
+    full_names = {distribution.metadata["Name"].lower().replace("_", "-") for distribution in full_closure}
+    assert "spans" in installed_extras("chaos-to-model")
+    assert len(full_closure) > len(base_closure)
+    assert {"lettucedetect", "rag-fact-checker", "easydict"} <= full_names
+    assert "easydict" not in base_names
+
+    base_exceptions = load_exceptions(extras=())
+    assert "easydict" not in base_exceptions
+    flagged = {violation.package.lower() for violation in audit(full_closure, base_exceptions)}
+    assert "easydict" in flagged
+
+    spans_exceptions = load_exceptions(extras={"spans"})
+    assert "easydict" in spans_exceptions
+    assert audit(full_closure, spans_exceptions) == []

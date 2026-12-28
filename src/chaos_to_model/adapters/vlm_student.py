@@ -2,19 +2,19 @@
 
 import gc
 import importlib
-import inspect
-import re
 import shutil
 import tempfile
+from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Any, TextIO, cast
+from typing import Any, cast
 
 import numpy as np
 
+from chaos_to_model.adapters.accelerators import require_mlx
 from chaos_to_model.config import ProxyConfig
 from chaos_to_model.core.errors import ConfigError
 
@@ -25,12 +25,9 @@ ADAPTERS = "adapters.safetensors"
 REPORT_EVERY = 10
 _LORA_RANK = 8
 _LORA_ALPHA = 16.0
-_ANSI = re.compile(r"\x1b\[[0-9;]*m")
-_REPORT = re.compile(r"Iter\s+(\d+):\s+Train loss\s+([0-9eE.+-]+).*?Trained Tokens\s+(\d+)")
-_VLM_ITER = re.compile(r"Training\s+\(iteration\s+(\d+)\):")
-_VLM_LOSS = re.compile(r"\btrain_loss=([0-9eE.+-]+)")
-_VLM_TOKENS = re.compile(r"\btrained_tokens=([0-9,]+)")
-_COLLATE_ATTR = "_collate_arrays"
+_INSTALL_VLM = "run `uv sync --frozen --extra vlm`"
+_INSTALL_MLX = "`uv sync --frozen --extra cuda` on a GPU, or `--extra cpu` without one"
+_COLLATE_ATTR = "_collate_feature"
 _IMAGE_PART_TYPES = frozenset({"image", "image_url", "input_image"})
 _GEMMA4_MODEL_TYPES = frozenset({"gemma4", "gemma4_unified"})
 _SEQ_EXTRA_KEYS = frozenset({"mm_token_type_ids", "token_type_ids"})
@@ -51,9 +48,8 @@ class VlmTraining:
 
 @dataclass(frozen=True, slots=True)
 class _LoraBundle:
-    train: Callable[..., Any]
-    training_args: type[Any]
-    vision_dataset: type[Any]
+    trainer: type[Any]
+    train_config: type[Any]
     find_all_linear_names: Callable[[Any], list[str]]
     get_peft_model: Callable[..., Any]
     adam: Callable[..., Any]
@@ -174,12 +170,12 @@ class VlmScorer:
 
 class MlxVlmStudent:
     def version(self) -> str:
+        require_mlx("the multimodal proxy student")
         try:
             return f"mlx-vlm {version('mlx-vlm')}"
         except PackageNotFoundError as error:
             raise ConfigError(
-                "mlx-vlm is not installed; install it (for example `uv pip install mlx-vlm`) to run "
-                "multimodal proxy evaluation"
+                f"mlx-vlm is not installed; {_INSTALL_VLM} to run multimodal proxy evaluation"
             ) from error
 
     def snapshot(self, model: str, revision: str | None) -> VlmSnapshot:
@@ -226,13 +222,27 @@ class MlxVlmStudent:
 
 
 def _import_runtime() -> tuple[Any, Any, Any]:
+    require_mlx("the multimodal proxy student")
+    try:
+        mx = importlib.import_module("mlx.core")
+    except (ImportError, OSError) as error:
+        raise ConfigError(
+            f"the multimodal proxy student could not load MLX ({error}); run {_INSTALL_MLX}"
+        ) from error
     try:
         vlm = importlib.import_module("mlx_vlm")
-        mx = importlib.import_module("mlx.core")
     except ModuleNotFoundError as error:
+        if error.name == "mlx" or (error.name is not None and error.name.startswith("mlx.")):
+            raise ConfigError(
+                f"the multimodal proxy student needs a working MLX backend ({error}); run {_INSTALL_MLX}"
+            ) from error
         raise ConfigError(
-            "mlx-vlm is not installed; install it (for example `uv pip install mlx-vlm`) to tune "
-            "a multimodal proxy student"
+            f"mlx-vlm is not installed; {_INSTALL_VLM} to tune a multimodal proxy student"
+        ) from error
+    except (ImportError, OSError, RuntimeError) as error:
+        raise ConfigError(
+            f"mlx-vlm could not be loaded ({error}); check your MLX/VLM installation "
+            f"({_INSTALL_VLM}, and {_INSTALL_MLX} on Linux)"
         ) from error
     try:
         prompt_utils = importlib.import_module("mlx_vlm.prompt_utils")
@@ -244,42 +254,12 @@ def _import_runtime() -> tuple[Any, Any, Any]:
 def _load_lora_bundle() -> _LoraBundle | None:
     try:
         optim = importlib.import_module("mlx.optimizers")
-    except ImportError:
-        return None
-    try:
-        lora = importlib.import_module("mlx_vlm.lora")
+        trainer_mod = importlib.import_module("mlx_vlm.trainer")
         return _LoraBundle(
-            train=lora.train,
-            training_args=lora.TrainingArgs,
-            vision_dataset=lora.VisionDataset,
-            find_all_linear_names=lora.find_all_linear_names,
-            get_peft_model=lora.get_peft_model,
-            adam=optim.Adam,
-        )
-    except (ImportError, AttributeError):
-        pass
-    try:
-        sft = importlib.import_module("mlx_vlm.trainer.sft_trainer")
-        datasets = importlib.import_module("mlx_vlm.trainer.datasets")
-        utils = importlib.import_module("mlx_vlm.trainer.utils")
-        return _LoraBundle(
-            train=sft.train,
-            training_args=sft.TrainingArgs,
-            vision_dataset=datasets.VisionDataset,
-            find_all_linear_names=utils.find_all_linear_names,
-            get_peft_model=utils.get_peft_model,
-            adam=optim.Adam,
-        )
-    except (ImportError, AttributeError):
-        pass
-    try:
-        trainer = importlib.import_module("mlx_vlm.trainer")
-        return _LoraBundle(
-            train=trainer.train,
-            training_args=trainer.TrainingArgs,
-            vision_dataset=trainer.VisionDataset,
-            find_all_linear_names=trainer.find_all_linear_names,
-            get_peft_model=trainer.get_peft_model,
+            trainer=trainer_mod.Trainer,
+            train_config=trainer_mod.SFTTrainConfig,
+            find_all_linear_names=trainer_mod.find_all_linear_names,
+            get_peft_model=trainer_mod.get_peft_model,
             adam=optim.Adam,
         )
     except (ImportError, AttributeError):
@@ -302,8 +282,10 @@ def _maybe_train(  # noqa: PLR0913
         return model, VlmTraining(loss=None, tokens=0)
     bundle = _load_lora_bundle()
     if bundle is None:
-        log.write_text("eval-only: mlx_vlm LoRA trainer is unavailable\n", encoding="utf-8")
-        return model, VlmTraining(loss=None, tokens=0)
+        raise ConfigError(
+            f"mlx-vlm LoRA trainer is unavailable; {_INSTALL_VLM} with a compatible mlx-vlm, "
+            "or set [proxy] iters = 0 for eval-only"
+        )
     _prepare_rng_and_memory(mx, config.seed)
     with _materialize_rows(rows) as dataset_rows:
         target = getattr(model, "language_model", model)
@@ -317,54 +299,61 @@ def _maybe_train(  # noqa: PLR0913
             verbose=False,
         )
         optimizer = bundle.adam(learning_rate=config.learning_rate)
-        train_dataset = bundle.vision_dataset(
-            dataset_rows,
-            _model_config(model),
-            processor,
-            train_on_completions=True,
+        group_counts = Counter(bool(row.get("images")) for row in dataset_rows)
+        batch_size = max(1, min(config.batch_size, max(group_counts.values())))
+        train_on_completions = all(
+            bool(row["messages"]) and row["messages"][-1].get("role") == "assistant" for row in dataset_rows
         )
-        adapter_file = adapters / ADAPTERS
-        args_kwargs: dict[str, Any] = {
-            "batch_size": min(config.batch_size, len(dataset_rows)),
-            "iters": config.iters,
-            "steps_per_report": REPORT_EVERY,
-            "steps_per_eval": config.iters + 1,
-            "steps_per_save": config.iters + 1,
-            "max_seq_length": config.max_seq_length,
-            "adapter_file": str(adapter_file),
-            "grad_checkpoint": True,
-        }
-        if _accepts_kwarg(bundle.training_args, "learning_rate"):
-            args_kwargs["learning_rate"] = config.learning_rate
-        training_args = bundle.training_args(**args_kwargs)
-        train_kwargs: dict[str, Any] = {
-            "model": model,
-            "optimizer": optimizer,
-            "train_dataset": train_dataset,
-            "val_dataset": None,
-            "args": training_args,
-            "train_on_completions": True,
-        }
-        if _model_config(model).get("model_type") in _GEMMA4_MODEL_TYPES:
-            train_kwargs["loss_fn"] = _make_gemma4_loss_fn(mx, importlib.import_module("mlx.nn"))
         saved_calls = _snapshot_layer_calls(model)
+        adapter_file = adapters / ADAPTERS
+        training_args = bundle.train_config(
+            batch_size=batch_size,
+            iters=config.iters,
+            steps_per_report=REPORT_EVERY,
+            steps_per_eval=None,
+            steps_per_save=config.iters + 1,
+            max_seq_length=config.max_seq_length,
+            adapter_file=str(adapter_file),
+            grad_checkpoint=bool(saved_calls),
+            train_on_completions=train_on_completions,
+        )
+        progress = _VlmProgress(on_step)
+        trainer = bundle.trainer(
+            model,
+            training_args,
+            task="vlm",
+            algorithm="sft",
+            train_dataset=dataset_rows,
+            processing_class=processor,
+            optimizer=optimizer,
+            training_callback=progress,
+            seed=config.seed,
+        )
+        task = getattr(trainer, "task", None)
+        base_loss = getattr(task, "loss", None) if task is not None else None
+        if (
+            _model_config(model).get("model_type") in _GEMMA4_MODEL_TYPES
+            and task is not None
+            and callable(base_loss)
+        ):
+            task.loss = _wrap_gemma4_loss(base_loss, mx)
         try:
             with (
-                _patch_list_collation(bundle.train),
+                _patch_list_collation(),
                 log.open("w", encoding="utf-8") as written,
+                redirect_stdout(written),
+                redirect_stderr(written),
             ):
-                stream = _TrainingLog(written, on_step)
-                with redirect_stdout(stream):
-                    outcome = bundle.train(**train_kwargs)
-                stream.flush()
+                outcome = trainer.train()
         finally:
             for layer_cls, original_call in saved_calls:
                 layer_cls.__call__ = original_call
-    loss, tokens = stream.loss, stream.tokens
-    if loss is None and isinstance(outcome, tuple) and len(outcome) == 2:  # noqa: PLR2004
-        raw_loss, raw_tokens = outcome
-        loss = None if raw_loss is None else float(raw_loss)
-        tokens = int(raw_tokens)
+    loss, tokens = progress.loss, progress.tokens
+    if isinstance(outcome, Mapping):
+        if loss is None and outcome.get("train_loss") is not None:
+            loss = float(outcome["train_loss"])
+        if tokens == 0 and outcome.get("trained_tokens") is not None:
+            tokens = int(outcome["trained_tokens"])
     return model, VlmTraining(loss=loss, tokens=tokens)
 
 
@@ -517,73 +506,53 @@ def _normalize_gemma4_pixels(pixel_values: Any) -> Any:  # noqa: ANN401
     return pixel_values
 
 
-def _make_gemma4_loss_fn(mx: Any, nn: Any) -> Callable[..., Any]:  # noqa: ANN401
-    """Gemma-4-safe SFT loss overriding mlx-vlm's 2D mask and unaligned mm_token_type_ids."""
+def _wrap_gemma4_loss(
+    base_loss: Callable[..., Any],
+    mx: Any,  # noqa: ANN401
+) -> Callable[..., Any]:
+    """Normalize 5D pixel tensors and align mm_token_type_ids before mlx-vlm's SFT loss."""
 
-    def _loss_fn(
-        model: Any,  # noqa: ANN401
-        batch: Mapping[str, Any],
-        *,
-        train_on_completions: bool = False,
-        assistant_id: int = 77091,
-    ) -> Any:  # noqa: ANN401
-        del assistant_id
-        input_ids = batch["input_ids"][:, :-1]
-        attention_mask = batch["attention_mask"][:, :-1]
-        labels = batch["input_ids"][:, 1:]
-        pixel_values = _normalize_gemma4_pixels(batch["pixel_values"])
-        seq_len = int(input_ids.shape[1])
-        kwargs: dict[str, Any] = {}
-        for key, value in batch.items():
-            if key in {"input_ids", "pixel_values", "attention_mask", "completion_mask"}:
+    def _loss(model: Any, batch: Mapping[str, Any], *extra: Any) -> Any:  # noqa: ANN401
+        prepared = dict(batch)
+        if "pixel_values" in prepared:
+            prepared["pixel_values"] = _normalize_gemma4_pixels(prepared["pixel_values"])
+        seq_len = int(prepared["input_ids"].shape[1]) - 1
+        for key in _SEQ_EXTRA_KEYS:
+            value = prepared.get(key)
+            if value is None:
                 continue
-            if key in _SEQ_EXTRA_KEYS and value is not None:
-                arr = _ensure_2d(value)
-                cur_len = int(arr.shape[1])
-                if cur_len < seq_len:
-                    arr = mx.pad(arr, ((0, 0), (0, seq_len - cur_len)))
-                elif cur_len > seq_len:
-                    arr = arr[:, :seq_len]
-                kwargs[key] = arr
-            else:
-                kwargs[key] = value
-        outputs = model(input_ids, pixel_values, None, **kwargs)
-        logits = (outputs.logits if hasattr(outputs, "logits") else outputs).astype(mx.float32)
-        if int(logits.shape[1]) < seq_len:
-            pad_len = seq_len - int(logits.shape[1])
-            logits = mx.pad(logits, ((0, 0), (0, pad_len), (0, 0)), constant_values=-100)
-        elif int(logits.shape[1]) > seq_len:
-            logits = logits[:, -seq_len:, :]
-        lengths = mx.minimum(mx.sum(attention_mask, axis=1), seq_len)
-        loss_mask = mx.arange(seq_len)[None, :] < lengths[:, None]
-        if train_on_completions and "completion_mask" in batch:
-            loss_mask = loss_mask * batch["completion_mask"][:, 1:]
-        ce = nn.losses.cross_entropy(logits, labels)
-        return (ce * loss_mask).sum() / mx.maximum(loss_mask.sum(), 1)
+            arr = _ensure_2d(value)
+            cur_len = int(arr.shape[1])
+            if cur_len < seq_len:
+                arr = mx.pad(arr, ((0, 0), (0, seq_len - cur_len)))
+            elif cur_len > seq_len:
+                arr = arr[:, :seq_len]
+            prepared[key] = arr
+        return base_loss(model, prepared, *extra)
 
-    return _loss_fn
+    return _loss
 
 
 def _snapshot_layer_calls(model: object) -> list[tuple[type[Any], Any]]:
-    saved: list[tuple[type[Any], Any]] = []
-    children = getattr(model, "children", None)
-    if callable(children):
-        mapping = children()
-        if isinstance(mapping, Mapping):
-            for child in mapping.values():
-                layers = getattr(child, "layers", None)
-                if layers:
-                    layer_cls = type(layers[0])
-                    saved.append((layer_cls, layer_cls.__call__))
-    return saved
-
-
-def _accepts_kwarg(target: Callable[..., object], name: str) -> bool:
-    try:
-        params = inspect.signature(target).parameters
-    except (TypeError, ValueError):
-        return True
-    return name in params or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+    saved: dict[type[Any], Any] = {}
+    modules: list[Any] = []
+    named_modules = getattr(model, "named_modules", None)
+    if callable(named_modules):
+        modules.extend(module for _, module in cast("Iterable[tuple[str, Any]]", named_modules()))
+    else:
+        children = getattr(model, "children", None)
+        if callable(children):
+            mapping = children()
+            if isinstance(mapping, Mapping):
+                modules.extend(mapping.values())
+    for module in modules:
+        for attr in ("layers", "blocks"):
+            layers = getattr(module, attr, None)
+            if isinstance(layers, list | tuple) and layers:
+                for layer in layers:
+                    layer_cls = type(layer)
+                    saved.setdefault(layer_cls, layer_cls.__call__)
+    return list(saved.items())
 
 
 def _prepare_rng_and_memory(mx: object, seed: int) -> None:
@@ -598,15 +567,19 @@ def _prepare_rng_and_memory(mx: object, seed: int) -> None:
 
 
 @contextmanager
-def _patch_list_collation(train_fn: Callable[..., Any]) -> Generator[None]:
-    """Allow mlx-vlm's _collate_arrays to pass through multi-image pixel_values lists."""
-    module = inspect.getmodule(train_fn)
-    original = getattr(module, _COLLATE_ATTR, None) if module is not None else None
-    if module is None or not callable(original):
+def _patch_list_collation() -> Generator[None]:
+    """Allow mlx-vlm's _collate_feature to flatten multi-image pixel_values lists."""
+    try:
+        module = importlib.import_module("mlx_vlm.trainer.vlm.cross_entropy.runtime")
+    except ImportError:
+        yield
+        return
+    original = getattr(module, _COLLATE_ATTR, None)
+    if not callable(original):
         yield
         return
 
-    def _safe_collate(values: Sequence[Any]) -> Any:  # noqa: ANN401
+    def _safe_collate(values: Sequence[Any], name: str) -> Any:  # noqa: ANN401
         if any(isinstance(item, list) for item in values):
             return [
                 elem
@@ -614,7 +587,7 @@ def _patch_list_collation(train_fn: Callable[..., Any]) -> Generator[None]:
                 if item is not None
                 for elem in (item if isinstance(item, list) else [item])
             ]
-        return original(values)
+        return original(values, name)
 
     setattr(module, _COLLATE_ATTR, _safe_collate)
     try:
@@ -623,56 +596,21 @@ def _patch_list_collation(train_fn: Callable[..., Any]) -> Generator[None]:
         setattr(module, _COLLATE_ATTR, original)
 
 
-class _TrainingLog:
-    def __init__(self, target: TextIO, on_step: Callable[[int], None] | None) -> None:
-        self._target = target
+class _VlmProgress:
+    train_report_on_all_ranks = False
+
+    def __init__(self, on_step: Callable[[int], None] | None) -> None:
         self._on_step = on_step
-        self._buffer = ""
-        self._pending_step: int | None = None
         self.loss: float | None = None
         self.tokens = 0
 
-    def write(self, text: str) -> int:
-        written = self._target.write(text)
-        self._buffer += text
-        while "\n" in self._buffer:
-            line, self._buffer = self._buffer.split("\n", 1)
-            self._parse(line)
-        return written
+    def on_train_loss_report(self, train_info: Mapping[str, Any]) -> None:
+        if train_info.get("train_loss") is not None:
+            self.loss = float(train_info["train_loss"])
+        if train_info.get("trained_tokens") is not None:
+            self.tokens = int(train_info["trained_tokens"])
+        if self._on_step is not None and train_info.get("iteration") is not None:
+            self._on_step(int(train_info["iteration"]))
 
-    def flush(self) -> None:
-        if self._buffer:
-            self._parse(self._buffer)
-            self._buffer = ""
-        self._emit_pending()
-        self._target.flush()
-
-    def _emit_pending(self) -> None:
-        if self._pending_step is None:
-            return
-        step = self._pending_step
-        self._pending_step = None
-        if self._on_step is not None:
-            self._on_step(step)
-
-    def _parse(self, line: str) -> None:
-        cleaned = _ANSI.sub("", line)
-        if (match := _REPORT.search(cleaned)) is not None:
-            self._emit_pending()
-            step = int(match.group(1))
-            self.loss = float(match.group(2))
-            self.tokens = int(match.group(3))
-            if self._on_step is not None:
-                self._on_step(step)
-            return
-        if (header := _VLM_ITER.search(cleaned)) is not None:
-            self._emit_pending()
-            self._pending_step = int(header.group(1))
-            return
-        if self._pending_step is None:
-            return
-        if (loss_match := _VLM_LOSS.search(cleaned)) is not None:
-            self.loss = float(loss_match.group(1))
-        if (tokens_match := _VLM_TOKENS.search(cleaned)) is not None:
-            self.tokens = int(tokens_match.group(1).replace(",", ""))
-            self._emit_pending()
+    def on_val_loss_report(self, val_info: Mapping[str, Any]) -> None:
+        del val_info

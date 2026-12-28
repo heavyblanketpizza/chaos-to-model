@@ -23,14 +23,16 @@ def configure(root: Path, server: StubServer, pages: PagesStub, *, agree_thresho
         default_config_toml()
         .replace("http://127.0.0.1:8002/v1", pages.base_url)
         .replace("http://127.0.0.1:8001/v1", server.base_url)
-        .replace("PaddlePaddle/PaddleOCR-VL-1.6", pages.model)
+        .replace("PaddlePaddle/PaddleOCR-VL-1.8", pages.model)
         .replace("mlx-community/GLM-OCR-bf16", "stub/glm")
         .replace('mode = "cascade"', 'mode = "vlm-all"')
     )
     text = re.sub(r"(?m)^agree_threshold = [0-9.]+", f"agree_threshold = {agree_threshold}", text)
     (root / "c2m.toml").write_text(text)
-    served = {reader.base_url for reader in load_config(root / "c2m.toml").readers.values()}
+    cfg = load_config(root / "c2m.toml")
+    served = {reader.base_url for reader in cfg.readers.values()}
     assert served == {pages.base_url, server.base_url}, "a reader is no longer where the gate expects it"
+    assert cfg.readers["paddleocr-vl"].model == pages.model
 
 
 @pytest.fixture(scope="module")

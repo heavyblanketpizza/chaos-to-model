@@ -1,6 +1,8 @@
 import importlib.metadata
 
-_INSTALL = "`uv sync --extra cuda` on a GPU, `--extra cpu` without one"
+from chaos_to_model.core.errors import ConfigError
+
+_INSTALL = "`uv sync --frozen --extra cuda` on a GPU, `--extra cpu` without one"
 
 
 def cuda_device() -> str | None:
@@ -14,10 +16,20 @@ def mlx_backend() -> tuple[bool, str]:
         import mlx.core as mx  # noqa: PLC0415
     except ModuleNotFoundError as error:
         return False, f"MLX is not installed ({error}); {_INSTALL}"
-    except ImportError as error:
+    except (ImportError, OSError) as error:
         return False, f"MLX failed to initialize its backend ({error}); {_INSTALL}"
     try:
         device = mx.default_device()
-    except RuntimeError as error:
+    except (RuntimeError, OSError) as error:
         return False, f"MLX has no backend ({error}); {_INSTALL}"
-    return True, f"mlx {importlib.metadata.version('mlx')} on {device}"
+    try:
+        ver = importlib.metadata.version("mlx")
+    except importlib.metadata.PackageNotFoundError:
+        ver = "unknown"
+    return True, f"mlx {ver} on {device}"
+
+
+def require_mlx(what: str = "MLX") -> None:
+    ok, detail = mlx_backend()
+    if not ok:
+        raise ConfigError(f"{what} needs a working MLX backend: {detail}")

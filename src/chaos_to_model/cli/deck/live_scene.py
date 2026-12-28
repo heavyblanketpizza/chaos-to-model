@@ -132,7 +132,7 @@ def render_live(state: LiveDeckState, *, width: int = 120) -> cv.DeckCanvas:
         pill_label="LIVE RUN" if not frame.all_done else "SETTLED",
         pill_bg=pal.NEON if not frame.all_done else pal.GREEN,
         msg=f"{active.name if active else 'pipeline'} · {done}/{total} · Ctrl-C saves finished batches",
-        keys=(("Ctrl-C", "graceful stop"), ("C2M_DECK=plain", "compact bar")),
+        keys=(("Ctrl-C", "graceful stop"), ("C2M_DECK=plain", "plain output")),
     )
     return scr
 

@@ -69,7 +69,8 @@ select c.doc_sha256, d.media_type, c.chars, c.page_frames,
     m.issued, m.issued_source, m.described_by,
     f.path as origin_path, f.mtime_ns as origin_mtime_ns, embedded_issued(k.created) as embedded_created,
     (select count(*) from current_assets a
-     where a.doc_sha256 = c.doc_sha256 and a.role <> 'page') as asset_count
+     where a.doc_sha256 = c.doc_sha256
+       and (a.role <> 'page' or d.media_type in ('png', 'jpeg', 'tiff', 'webp'))) as asset_count
 from current_compositions c
 join current_documents d using (doc_sha256)
 left join current_rights r using (doc_sha256)
@@ -134,7 +135,8 @@ def best_editions(admission: Admission) -> Selection:
     for members in by_work.values():
         best, *rest = sorted(members, key=_edition_rank)
         chosen.append(best)
-        excluded["duplicate"] += len(rest)
+        if rest:
+            excluded["duplicate"] += len(rest)
     return Selection(
         chosen=tuple(sorted(chosen, key=lambda d: d.doc_sha256)), excluded=dict(sorted(excluded.items()))
     )

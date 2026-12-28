@@ -25,5 +25,12 @@ def test_an_older_default_loads_unedited(default: Path, tmp_path: Path) -> None:
     load_config(config)
 
 
-def test_the_current_default_is_kept_too() -> None:
-    assert default_config_toml() in {path.read_text(encoding="utf-8") for path in DEFAULTS}
+def test_the_current_default_is_kept_too(tmp_path: Path) -> None:
+    snapshots = {path.read_text(encoding="utf-8") for path in DEFAULTS}
+    darwin = default_config_toml("darwin")
+    linux = default_config_toml("linux")
+    assert darwin in snapshots
+    assert linux.replace("[sandbox]\nenabled = false", "[sandbox]\nenabled = true ", 1) == darwin
+    linux_path = tmp_path / "c2m.toml"
+    linux_path.write_text(linux, encoding="utf-8")
+    assert load_config(linux_path, platform="linux").sandbox.enabled is False

@@ -114,7 +114,7 @@ from chaos_to_model.cli.deck.verify_scene import (
 def perform_show(request: ShowRequest | BrowseRequest) -> None:
     """Render **Grand Signal Deck Live** for a workspace row, optionally in interactive browser mode."""
     if isinstance(request, BrowseRequest):
-        browse_show(request)
+        browse_show(request, alt_screen=True, manage_alt_screen=True)
         return
     play_show(request)
 

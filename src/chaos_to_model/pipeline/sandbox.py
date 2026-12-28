@@ -44,7 +44,8 @@ _STDERR_CHUNK = 1024
 _STDERR_TAIL_CHARS = 400
 _STDERR_JOIN_S = 0.5
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-_PASSED_THROUGH = ("HF_HOME", "HF_HUB_CACHE", "DOCLING_ARTIFACTS_PATH")
+_PASSED_THROUGH = ("HF_HOME", "HF_HUB_CACHE", "DOCLING_ARTIFACTS_PATH", "XDG_CACHE_HOME")
+_UNCONFINED_PASSED_THROUGH = ("LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES")
 _MPSGRAPH_TEMP = "com.apple.MetalPerformanceShadersGraph"
 _CS_DARWIN_USER_TEMP_DIR, _CS_DARWIN_USER_CACHE_DIR = 65537, 65538
 
@@ -102,7 +103,7 @@ class Sandbox:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=scratch,
-            env=_environment(scratch),
+            env=_environment(scratch, confined=self.config.enabled),
             start_new_session=True,
         )
         return Worker(process, scratch)
@@ -347,7 +348,12 @@ def _import_path() -> list[str]:
     return [entry for entry in sys.path if entry and Path(entry).is_absolute() and Path(entry).is_dir()]
 
 
-def _environment(scratch: Path) -> dict[str, str]:
+def _environment(scratch: Path, *, confined: bool | None = None) -> dict[str, str]:
+    passed = (
+        (*_PASSED_THROUGH, *_UNCONFINED_PASSED_THROUGH)
+        if sys.platform == "linux" or confined is False
+        else _PASSED_THROUGH
+    )
     return {
         "HOME": str(Path.home()),
         "TMPDIR": str(scratch),
@@ -355,7 +361,7 @@ def _environment(scratch: Path) -> dict[str, str]:
         "LANG": os.environ.get("LANG", "en_US.UTF-8"),
         "HF_HUB_OFFLINE": "1",
         "NO_PROXY": "*",
-        **{name: os.environ[name] for name in _PASSED_THROUGH if name in os.environ},
+        **{name: os.environ[name] for name in passed if name in os.environ},
     }
 
 

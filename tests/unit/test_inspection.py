@@ -9,10 +9,15 @@ from chaos_to_model.adapters.page_image import PageImage
 from chaos_to_model.core.curation import FigureKind
 from chaos_to_model.core.lineage import BBox, Lineage, SourceRef
 from chaos_to_model.core.multimodal import AssetRole, NormBBox, asset_segment, text_segment
+from chaos_to_model.inspection.deck import build_deck_snapshot
 from chaos_to_model.inspection.markup import Nav, Shown, document_html, page_html
 from chaos_to_model.inspection.views import DocumentView, PageView, Placement, placements
 from chaos_to_model.inspection.write import AssetAudit, write_document, write_page
+from chaos_to_model.store.cas import ObjectStore
 from chaos_to_model.store.rows import AssetRow, ChunkRow, PageFrame, make_object
+from chaos_to_model.store.tables import TableStore
+from chaos_to_model.store.views import connect
+from chaos_to_model.workspace import ShowResult, Workspace
 from tests.factories import (
     DOC,
     block_row,
@@ -397,3 +402,38 @@ def test_multimodal_inspect_stages_assets_verifies_hashes_and_reconstructs_inter
         missing_in_cas=0,
         hash_mismatches=0,
     )
+
+
+def test_deck_key_summary_never_labels_blank_or_rejected_qa_pair_as_verified_row(tmp_path: Path) -> None:
+    ws_root = tmp_path / "deck_ws"
+    Workspace.init(ws_root)
+    con = connect(TableStore(ws_root))
+    objects = ObjectStore(ws_root)
+
+    def _snap(answer: str, *, accepted: bool, short_answer: str | None = None) -> str:
+        shown = ShowResult(
+            table="qa_pairs",
+            row={
+                "id": "a" * 64,
+                "doc_sha256": "b" * 64,
+                "context_id": "c" * 64,
+                "recipe": "solve",
+                "question": "What happened?",
+                "answer": answer,
+                "short_answer": short_answer,
+                "accepted": accepted,
+                "checks": [],
+            },
+            steps=(),
+            paths=("notes.txt",),
+            rights=None,
+        )
+        return build_deck_snapshot(con, objects, shown).key_summary
+
+    assert _snap("", accepted=True) == "no answer"
+    assert _snap("", accepted=False) == "rejected (no answer)"
+    assert _snap("Answer text.", accepted=False).startswith("rejected · ")
+    assert _snap("Answer text.", accepted=False, short_answer="42") == "rejected · 42"
+    assert _snap("Answer text. More detail.", accepted=True) == "Answer text"
+    assert "verified row" not in _snap("", accepted=True)
+    assert "verified row" not in _snap("", accepted=False)

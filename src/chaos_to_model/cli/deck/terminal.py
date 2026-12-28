@@ -115,6 +115,9 @@ _BACK_KEYS = frozenset(("b", "B", "\t"))
 _VERIFY_KEYS = frozenset(("v", "V"))
 _VERIFY_SHOW_KEYS = frozenset(("i", "I"))
 _BROWSE_TOO_SMALL_MSG = f"Resize terminal >= {NARROW_MIN_W}x{NARROW_MIN_H} to view Signal Deck (q to quit)"
+_SHOW_TOO_SMALL_MSG = (
+    f"Resize terminal >= {NARROW_MIN_W}x{NARROW_MIN_H + _PROMPT_RESERVE_ROWS} to view Signal Deck"
+)
 _TOO_SMALL_BOX_MIN_W = 12
 _TOO_SMALL_BOX_MIN_H = 5
 _TOO_SMALL_PAD_X = 4
@@ -233,8 +236,8 @@ def can_show_deck(
         return False
     if "utf" not in (console.encoding or "").lower():
         return False
-    width, _ = viewport_size(console)
-    return width >= NARROW_MIN_W
+    width, height = viewport_size(console)
+    return width >= NARROW_MIN_W and height >= NARROW_MIN_H + _PROMPT_RESERVE_ROWS
 
 
 def can_live_deck(
@@ -331,7 +334,12 @@ def play_show(
     """Present Grand Signal Deck Live for `request.snapshot`: animated on live TTYs, static otherwise."""
     mode = deck_mode(env)
     cols, rows = viewport_size(request.console)
-    fit_w, fit_h = _target_size_for(cols, rows)
+    reserve = _PROMPT_RESERVE_ROWS if request.console.is_terminal else 0
+    if request.console.is_terminal and _is_too_small_for_browse(cols, rows, reserve_rows=reserve):
+        picture = _render_browse_too_small(cols, max(1, rows - reserve), msg=_SHOW_TOO_SMALL_MSG)
+        request.console.print(cv.still(picture), soft_wrap=True)
+        return
+    fit_w, fit_h = _target_size_for(cols, rows, reserve_rows=reserve)
     proto = inline_protocol(env, force=request.images)
     use_inline = proto != "none" and request.media is not None and request.images is not False
     opts = RenderOptions(width=fit_w, height=fit_h, inline_images=use_inline, interactive=False)
@@ -377,7 +385,12 @@ def play_show(
         return
 
     if resized:
-        new_w, new_h = _target_size(request.console)
+        new_cols, new_rows = viewport_size(request.console)
+        if request.console.is_terminal and _is_too_small_for_browse(new_cols, new_rows, reserve_rows=reserve):
+            picture = _render_browse_too_small(new_cols, max(1, new_rows - reserve), msg=_SHOW_TOO_SMALL_MSG)
+            request.console.print(cv.still(picture), soft_wrap=True)
+            return
+        new_w, new_h = _target_size_for(new_cols, new_rows, reserve_rows=reserve)
         new_opts = RenderOptions(width=new_w, height=new_h, inline_images=use_inline, interactive=False)
         show_still(request.snapshot, request.console, options=new_opts, media=request.media, protocol=proto)
 
@@ -947,12 +960,14 @@ def browse_show(  # noqa: PLR0913
     initial_canvas: cv.DeckCanvas | None = None,
     initial_transition: InitialTransition = "open",
     alt_screen: bool = False,
+    manage_alt_screen: bool = False,
     allow_back: bool = False,
 ) -> BrowseExit:
     """Run the interactive Signal Deck browser (`j/k` rows, `i` inline/ssh, `e` inspect, `q` quit)."""
+    effective_alt = alt_screen or manage_alt_screen
     keys = _keys_fd()
     if request.still or keys is None or not tty_io.is_foreground_tty(request.console, keys, env=env):
-        if not alt_screen:
+        if not effective_alt or manage_alt_screen:
             _static_browse_fallback(request, env=env)
         return "quit"
 
@@ -965,6 +980,11 @@ def browse_show(  # noqa: PLR0913
     exit_reason: BrowseExit = "quit"
     try:
         with tty_io.held_signals() as caught, tty_io.cbreak_keys(keys):
+            entered_alt = False
+            if manage_alt_screen:
+                out.write(f"{tty_io.ALT_ENTER}{tty_io.HIDE_CURSOR}")
+                out.flush()
+                entered_alt = True
             runtime = _BrowseRuntime(
                 out=out,
                 pen=pen,
@@ -972,7 +992,7 @@ def browse_show(  # noqa: PLR0913
                 keys=keys,
                 caught=caught,
                 cache=cache,
-                alt_screen=alt_screen,
+                alt_screen=effective_alt,
                 allow_back=allow_back,
             )
             try:
@@ -980,11 +1000,11 @@ def browse_show(  # noqa: PLR0913
                     request, runtime, state, initial_canvas=initial_canvas, env=env
                 )
             finally:
-                if alt_screen:
+                if effective_alt:
                     caught[:] = [sig for sig in caught if sig != signal.SIGINT]
-                _teardown_browse(out, state.proto, alt_screen=alt_screen)
+                _teardown_browse(out, state.proto, alt_screen=effective_alt, exit_alt_screen=entered_alt)
     except (OSError, termios.error):
-        if not rendered and not alt_screen:
+        if not rendered and (not effective_alt or manage_alt_screen):
             with suppress(OSError):
                 _static_browse_fallback(request, env=env)
     finally:
@@ -1050,7 +1070,7 @@ def _tick_browse_live(
     *,
     fit: tuple[int, int],
 ) -> cv.DeckCanvas | None:
-    if shown is None or (runtime.alt_screen and _is_too_small_for_browse(*state.viewport)):
+    if shown is None or _browse_too_small(state.viewport, alt_screen=runtime.alt_screen):
         return shown
     opts = _step_browse_live_options(request, runtime, state, fit=fit)
     next_pic = render_show(state.snap, at=None, options=opts)
@@ -1199,16 +1219,22 @@ def _run_browse_loop(
     return rendered, "quit"
 
 
-def _is_too_small_for_browse(cols: int, rows: int) -> bool:
-    return cols < NARROW_MIN_W or rows < NARROW_MIN_H
+def _is_too_small_for_browse(cols: int, rows: int, *, reserve_rows: int = 0) -> bool:
+    return cols < NARROW_MIN_W or rows - reserve_rows < NARROW_MIN_H
 
 
-def _render_browse_too_small(width: int, height: int) -> cv.DeckCanvas:
+def _browse_too_small(viewport: tuple[int, int], *, alt_screen: bool) -> bool:
+    return _is_too_small_for_browse(
+        viewport[0], viewport[1], reserve_rows=0 if alt_screen else _PROMPT_RESERVE_ROWS
+    )
+
+
+def _render_browse_too_small(width: int, height: int, *, msg: str = _BROWSE_TOO_SMALL_MSG) -> cv.DeckCanvas:
     w, h = max(1, width), max(1, height)
     scr = cv.DeckCanvas(w, h, fill_bg=pal.BG)
     if w >= _TOO_SMALL_BOX_MIN_W and h >= _TOO_SMALL_BOX_MIN_H:
         inner_w = max(1, w - _TOO_SMALL_PAD_X)
-        lines = cv.wrap_cjk(_BROWSE_TOO_SMALL_MSG, inner_w, max(1, h - _TOO_SMALL_MAX_PAD_Y))
+        lines = cv.wrap_cjk(msg, inner_w, max(1, h - _TOO_SMALL_MAX_PAD_Y))
         box_h = min(h, len(lines) + 2)
         max_line_w = max((cv.cell_w(line) for line in lines), default=1)
         box_w = min(w, max_line_w + _TOO_SMALL_PAD_X)
@@ -1219,7 +1245,7 @@ def _render_browse_too_small(width: int, height: int) -> cv.DeckCanvas:
             lx = bx + max(1, (box_w - cv.cell_w(line)) // 2)
             scr.put(lx, by + 1 + idx, line, pal.GOLD, pal.DEEP, bold=idx == 0)
         return scr
-    lines = cv.wrap_cjk(_BROWSE_TOO_SMALL_MSG, w, h)
+    lines = cv.wrap_cjk(msg, w, h)
     start_y = max(0, (h - len(lines)) // 2)
     for idx, line in enumerate(lines):
         lx = max(0, (w - cv.cell_w(line)) // 2)
@@ -1235,7 +1261,7 @@ def _prepare_browse_screen(
     initial_canvas: cv.DeckCanvas | None,
 ) -> tuple[int, int, cv.DeckCanvas | None]:
     fit_w, fit_h = _browse_viewport(console, state, alt_screen=runtime.alt_screen)
-    too_small = runtime.alt_screen and _is_too_small_for_browse(*state.viewport)
+    too_small = _browse_too_small(state.viewport, alt_screen=runtime.alt_screen)
     matches = (
         not too_small
         and initial_canvas is not None
@@ -1263,13 +1289,14 @@ def _handle_browse_resize(
     prev_height: int,
     size: tuple[int, int] | None = None,
 ) -> tuple[int, int]:
+    cur_cols, cur_rows = viewport_size(console) if size is None else size
     if runtime.alt_screen:
         if state.proto == "kitty":
             runtime.out.write(clear_kitty())
         runtime.out.write(tty_io.CLEAR_SCREEN)
     else:
-        _clear_region(runtime.out, prev_height)
-    fit_w, fit_h = _browse_viewport(console, state, alt_screen=runtime.alt_screen, size=size)
+        _clear_region(runtime.out, min(prev_height, max(0, cur_rows - _PROMPT_RESERVE_ROWS)))
+    fit_w, fit_h = _browse_viewport(console, state, alt_screen=runtime.alt_screen, size=(cur_cols, cur_rows))
     if not runtime.alt_screen:
         runtime.out.write("\n" * fit_h)
     state.entry_transition = None
@@ -1285,10 +1312,10 @@ def _browse_viewport(
 ) -> tuple[int, int]:
     cols, rows = viewport_size(console) if size is None else size
     state.viewport = (cols, rows)
-    if alt_screen and _is_too_small_for_browse(cols, rows):
-        state.row_offset, state.col_offset = 1, 1
-        return max(1, cols), max(1, rows)
     reserve = 0 if alt_screen else _PROMPT_RESERVE_ROWS
+    if _is_too_small_for_browse(cols, rows, reserve_rows=reserve):
+        state.row_offset, state.col_offset = 1, 1
+        return max(1, cols), max(1, rows - reserve)
     fit_w, fit_h = _target_size_for(cols, rows, reserve_rows=reserve)
     if alt_screen:
         state.row_offset, state.col_offset = alt_offsets(cols, rows, fit_w, fit_h)
@@ -1333,10 +1360,6 @@ def _fit_bounds(cols: int, rows: int, *, reserve_rows: int = _PROMPT_RESERVE_ROW
 def _target_size_for(cols: int, rows: int, *, reserve_rows: int = _PROMPT_RESERVE_ROWS) -> tuple[int, int]:
     layout = build_layout(*_fit_bounds(cols, rows, reserve_rows=reserve_rows))
     return layout.width, layout.height
-
-
-def _target_size(console: Console, *, reserve_rows: int = _PROMPT_RESERVE_ROWS) -> tuple[int, int]:
-    return _target_size_for(*viewport_size(console), reserve_rows=reserve_rows)
 
 
 def _consume_resize(caught: list[int]) -> bool:
@@ -1430,7 +1453,7 @@ def _paint_browse_frame(
     *,
     opts: RenderOptions,
 ) -> cv.DeckCanvas:
-    if runtime.alt_screen and _is_too_small_for_browse(*state.viewport):
+    if _browse_too_small(state.viewport, alt_screen=runtime.alt_screen):
         picture = _render_browse_too_small(opts.width, opts.height)
         prefix = clear_kitty() if state.proto == "kitty" else ""
         diff = _stroke_diff(runtime, shown, picture, state)
@@ -1497,12 +1520,23 @@ def _handle_browse_key(
     return False, False
 
 
-def _teardown_browse(out: IO[str], proto: InlineProtocol, *, alt_screen: bool) -> None:
+def _teardown_browse(
+    out: IO[str],
+    proto: InlineProtocol,
+    *,
+    alt_screen: bool,
+    exit_alt_screen: bool = False,
+) -> None:
     if proto == "kitty":
         with suppress(OSError):
             out.write(clear_kitty())
     with suppress(OSError):
-        out.write(tty_io.RELEASE + tty_io.PLAIN if alt_screen else tty_io.RESTORE_TTY)
+        if exit_alt_screen:
+            out.write(tty_io.ALT_EXIT + tty_io.RESTORE_TTY)
+        elif alt_screen:
+            out.write(tty_io.RELEASE + tty_io.PLAIN)
+        else:
+            out.write(tty_io.RESTORE_TTY)
         out.flush()
 
 

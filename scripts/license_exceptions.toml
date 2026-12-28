@@ -4,3 +4,6 @@ tiktoken = "MIT: the License metadata field holds the full MIT text (Copyright (
 
 [exceptions-linux]
 cuda-toolkit = "NVIDIA's proprietary CUDA license, not copyleft: NVIDIA's CUDA Toolkit meta-package (13.0.3), whose wheel declares no license metadata. Pulled in by torch's CUDA 13 build, which the GPU stages need on a Runpod pod. Reviewed 2026-11-04."
+
+[exceptions-extra.spans]
+easydict = "LGPL-3.0 (weak copyleft, unmodified dynamic library, not vendored or directly imported by chaos-to-model): pinned by rag-fact-checker==0.1.5 under the optional spans extra (lettucedetect==0.2.3). Dynamic Python import of unmodified LGPL-3.0 complies with LGPL-3.0 Section 4; remove once lettucedetect drops rag-fact-checker. Reviewed 2026-12-20."

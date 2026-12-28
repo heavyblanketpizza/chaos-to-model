@@ -7,6 +7,7 @@ from pathlib import Path
 
 import mlcroissant as mlc
 import pyarrow as pa
+import pyarrow.json as paj
 import pyarrow.parquet as pq
 import pytest
 from PIL import Image
@@ -14,9 +15,13 @@ from PIL import Image
 from chaos_to_model.adapters.figure_images import neutral_grey_image
 from chaos_to_model.adapters.vlm_student import MlxVlmStudent, VlmSnapshot
 from chaos_to_model.config import (
+    BridgeRecipe,
     ExportProfile,
     InterleavedQaRecipe,
     ProxyConfig,
+    QaRecipe,
+    Recipe,
+    SolveRecipe,
     VisualGroundRecipe,
     VisualSolveRecipe,
     WorkspaceConfig,
@@ -388,6 +393,24 @@ def test_multimodal_proxy_stats_student_helpers_and_refusals(tmp_path: Path) -> 
     assert q.question == "What?"
 
 
+def _assert_arrow_jsonl(rows: list[dict[str, object]]) -> None:
+    if not rows:
+        return
+    payload = "".join(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n" for row in rows)
+    table = paj.read_json(io.BytesIO(payload.encode("utf-8")))
+    assert table.num_rows == len(rows)
+
+
+def _text_block(text: str) -> list[dict[str, str]]:
+    return [{"type": "text", "text": text}]
+
+
+def _has_image_part(content: object) -> bool:
+    return isinstance(content, list) and any(
+        isinstance(part, dict) and part.get("type") in ("image", "image_url") for part in content
+    )
+
+
 def test_bbox_iou_uses_bounding_box_prompt_and_skips_corrupting_variants() -> None:
     base = facts(1, PASSAGE, work="w1", short="[0.1000, 0.2500, 0.4500, 0.8000]")
     bbox_facts = replace(
@@ -405,6 +428,8 @@ def test_bbox_iou_uses_bounding_box_prompt_and_skips_corrupting_variants() -> No
             [bbox_facts, donor_facts],
             ExportProfile(trainer=trainer, sets=(SetKind.SFT, SetKind.RL), abstain_share=0.0),
         )
+        for kind_rows in (*sets.rows.values(), sets.variants):
+            _assert_arrow_jsonl([row.row for row in kind_rows])
         rl_row = next(row.row for row in sets.rows[SetKind.RL] if row.meta.qa_ids == (bbox_facts.pair.id,))
         if trainer == "mlx":
             assert rl_row["system"] == BBOX_SYSTEM
@@ -413,7 +438,7 @@ def test_bbox_iou_uses_bounding_box_prompt_and_skips_corrupting_variants() -> No
             assert proxy_parts(rl_row["prompt"]) == (PASSAGE, "Locate the scale bar in image 1.")
         else:
             msgs = rl_row["prompt"] if trainer in ("trl", "verl") else rl_row["messages"]
-            assert msgs[0]["content"] == BBOX_SYSTEM
+            assert msgs[0]["content"] == _text_block(BBOX_SYSTEM)
             bbox_text = msgs[1]["content"][-1]["text"]
             assert bbox_text.endswith(RL_BBOX_INSTRUCTION)
             assert RL_INSTRUCTION not in bbox_text
@@ -426,7 +451,7 @@ def test_bbox_iou_uses_bounding_box_prompt_and_skips_corrupting_variants() -> No
         ]
         assert len(sft_bbox) == 1
         sft_msgs = sft_bbox[0].row["prompt"] if trainer == "trl" else sft_bbox[0].row["messages"]
-        assert sft_msgs[0]["content"] == BBOX_SYSTEM
+        assert sft_msgs[0]["content"] == _text_block(BBOX_SYSTEM)
         assert sft_msgs[1]["content"][-1]["text"].endswith(RL_BBOX_INSTRUCTION)
 
         bbox_variants = [row for row in sets.variants if row.meta.qa_ids == (bbox_facts.pair.id,)]
@@ -442,7 +467,7 @@ def test_bbox_iou_uses_bounding_box_prompt_and_skips_corrupting_variants() -> No
                     assert row.row["prompt"].endswith(RL_BBOX_INSTRUCTION)
                 else:
                     key_name = "prompt" if trainer in ("trl", "verl") else "messages"
-                    assert row.row[key_name][0]["content"] == BBOX_SYSTEM
+                    assert row.row[key_name][0]["content"] == _text_block(BBOX_SYSTEM)
                     assert row.row[key_name][1]["content"][-1]["text"].endswith(RL_BBOX_INSTRUCTION)
 
 
@@ -472,6 +497,8 @@ def test_bbox_iou_distractor_and_preference_prompts_match_image_presence() -> No
                 abstain_share=1.0,
             ),
         )
+        for kind_rows in (*sets.rows.values(), sets.variants):
+            _assert_arrow_jsonl([row.row for row in kind_rows])
         bbox_prefs = {
             row.meta.variant: row.row
             for row in sets.rows[SetKind.PREFERENCE]
@@ -481,12 +508,11 @@ def test_bbox_iou_distractor_and_preference_prompts_match_image_presence() -> No
         for pref_variant, expected_sys in (("prefer_answer", BBOX_SYSTEM), ("prefer_abstain", SYSTEM)):
             pref_row = bbox_prefs[pref_variant]
             if trainer in ("trl", "verl"):
-                pref_sys = pref_row["prompt"][0]["content"]
+                assert pref_row["prompt"][0]["content"] == _text_block(expected_sys)
             elif trainer == "openai":
-                pref_sys = pref_row["input"]["messages"][0]["content"]
+                assert pref_row["input"]["messages"][0]["content"] == _text_block(expected_sys)
             else:
-                pref_sys = pref_row["system"]
-            assert pref_sys == expected_sys
+                assert pref_row["system"] == expected_sys
 
         distractors = [
             row.row
@@ -495,14 +521,18 @@ def test_bbox_iou_distractor_and_preference_prompts_match_image_presence() -> No
         ]
         assert len(distractors) == 1
         row = distractors[0]
-        assert "images" not in row
+        if trainer == "openai":
+            assert "images" not in row
+        else:
+            assert row["images"] == []
         if trainer == "mlx":
             assert row["system"] == SYSTEM
             assert row["prompt"].endswith(RL_INSTRUCTION)
         else:
             key_name = "prompt" if trainer in ("trl", "verl") else "messages"
-            assert row[key_name][0]["content"] == SYSTEM
-            assert row[key_name][1]["content"].endswith(RL_INSTRUCTION)
+            assert row[key_name][0]["content"] == _text_block(SYSTEM)
+            assert row[key_name][1]["content"][0]["type"] == "text"
+            assert row[key_name][1]["content"][0]["text"].endswith(RL_INSTRUCTION)
 
 
 def test_bbox_iou_multimodal_abstention_keeps_bbox_system_without_shortcut() -> None:
@@ -527,6 +557,8 @@ def test_bbox_iou_multimodal_abstention_keeps_bbox_system_without_shortcut() -> 
                 sft_abstain=True,
             ),
         )
+        for kind_rows in sets.rows.values():
+            _assert_arrow_jsonl([row.row for row in kind_rows])
         abstain_sft = [
             row.row
             for row in sets.rows[SetKind.SFT]
@@ -534,7 +566,7 @@ def test_bbox_iou_multimodal_abstention_keeps_bbox_system_without_shortcut() -> 
         ]
         assert len(abstain_sft) == 1
         sft_msgs = abstain_sft[0]["prompt"] if trainer == "trl" else abstain_sft[0]["messages"]
-        assert sft_msgs[0]["content"] == BBOX_SYSTEM
+        assert sft_msgs[0]["content"] == _text_block(BBOX_SYSTEM)
 
         bbox_prefs = {
             row.meta.variant: row.row
@@ -545,12 +577,11 @@ def test_bbox_iou_multimodal_abstention_keeps_bbox_system_without_shortcut() -> 
         for pref_variant in ("prefer_answer", "prefer_abstain"):
             pref_row = bbox_prefs[pref_variant]
             if trainer in ("trl", "verl"):
-                pref_sys = pref_row["prompt"][0]["content"]
+                assert pref_row["prompt"][0]["content"] == _text_block(BBOX_SYSTEM)
             elif trainer == "openai":
-                pref_sys = pref_row["input"]["messages"][0]["content"]
+                assert pref_row["input"]["messages"][0]["content"] == _text_block(BBOX_SYSTEM)
             else:
-                pref_sys = pref_row["system"]
-            assert pref_sys == BBOX_SYSTEM, (trainer, pref_variant)
+                assert pref_row["system"] == BBOX_SYSTEM, (trainer, pref_variant)
 
 
 def test_multimodal_export_uses_multimodal_system_prompts() -> None:
@@ -577,6 +608,8 @@ def test_multimodal_export_uses_multimodal_system_prompts() -> None:
                 sft_abstain=True,
             ),
         )
+        for kind_rows in (*sets.rows.values(), sets.variants):
+            _assert_arrow_jsonl([row.row for row in kind_rows])
         rl_by_ans = {row.row["answer"]: row.row for row in sets.rows[SetKind.RL]}
         mm_rl, text_rl = rl_by_ans["36 pamphlets"], rl_by_ans["Busan"]
         if trainer == "mlx":
@@ -585,31 +618,48 @@ def test_multimodal_export_uses_multimodal_system_prompts() -> None:
             assert proxy_parts(mm_rl["prompt"]) == (PASSAGE, mm_facts.pair.question)
             assert text_rl["system"] == SYSTEM
             assert text_rl["prompt"].endswith(RL_INSTRUCTION)
+            assert text_rl["images"] == []
         else:
             key = "prompt" if trainer in ("trl", "verl") else "messages"
-            assert mm_rl[key][0]["content"] == MULTIMODAL_SYSTEM
+            assert mm_rl[key][0]["content"] == _text_block(MULTIMODAL_SYSTEM)
             mm_text = mm_rl[key][1]["content"][-1]["text"]
             assert mm_text.endswith(RL_MULTIMODAL_INSTRUCTION)
             assert proxy_parts(mm_text) == (PASSAGE, mm_facts.pair.question)
-            assert text_rl[key][0]["content"] == SYSTEM
-            assert text_rl[key][1]["content"].endswith(RL_INSTRUCTION)
+            assert text_rl[key][0]["content"] == _text_block(SYSTEM)
+            assert text_rl[key][1]["content"][0]["type"] == "text"
+            assert text_rl[key][1]["content"][0]["text"].endswith(RL_INSTRUCTION)
+            if trainer != "openai":
+                assert text_rl["images"] == []
 
         for row in sets.rows[SetKind.SFT]:
             msgs = row.row["prompt"] if trainer == "trl" else row.row["messages"]
-            has_img = bool(row.row.get("images")) or isinstance(msgs[1]["content"], list)
-            assert msgs[0]["content"] == (MULTIMODAL_SYSTEM if has_img else SYSTEM)
+            has_img = bool(row.row.get("images")) or _has_image_part(msgs[1]["content"])
+            assert msgs[0]["content"] == _text_block(MULTIMODAL_SYSTEM if has_img else SYSTEM)
+            if trainer == "trl":
+                assert row.row["completion"][0]["content"][0]["type"] == "text"
+            else:
+                assert msgs[-1]["content"][0]["type"] == "text"
 
         pref_rows = sets.rows[SetKind.PREFERENCE]
         assert len(pref_rows) >= 2
         for row in pref_rows:
             if trainer in ("trl", "verl"):
-                sys_text, has_img = row.row["prompt"][0]["content"], bool(row.row.get("images"))
+                has_img = bool(row.row.get("images"))
+                assert row.row["prompt"][0]["content"] == _text_block(
+                    MULTIMODAL_SYSTEM if has_img else SYSTEM
+                )
+                assert row.row["chosen"][0]["content"][0]["type"] == "text"
+                assert row.row["rejected"][0]["content"][0]["type"] == "text"
             elif trainer == "openai":
                 msgs = row.row["input"]["messages"]
-                sys_text, has_img = msgs[0]["content"], isinstance(msgs[1]["content"], list)
+                has_img = _has_image_part(msgs[1]["content"])
+                assert msgs[0]["content"] == _text_block(MULTIMODAL_SYSTEM if has_img else SYSTEM)
+                assert row.row["preferred_output"][0]["content"][0]["type"] == "text"
+                assert row.row["non_preferred_output"][0]["content"][0]["type"] == "text"
             else:
-                sys_text, has_img = row.row["system"], bool(row.row.get("images"))
-            assert sys_text == (MULTIMODAL_SYSTEM if has_img else SYSTEM)
+                has_img = bool(row.row.get("images"))
+                assert row.row["system"] == (MULTIMODAL_SYSTEM if has_img else SYSTEM)
+                assert isinstance(row.row["images"], list)
 
 
 def test_recipe_summary_preserves_multimodal_kinds_and_decontamination_counts_visual_hits(
@@ -808,3 +858,265 @@ def test_export_result_populates_multimodal_fields_and_preserves_recipe_kinds(tm
         "visual_ground": {"kind": "visual_ground", "rows": 1},
         "visual_solve": {"kind": "visual_solve", "rows": 1},
     }
+
+
+def _seed_mixed_corpus_with_figures(tmp_path: Path) -> tuple[Path, str]:
+    root = tmp_path / "ws"
+    base_profile = ExportProfile(
+        rights=WorkspaceConfig().exports["research"].rights,
+        sensitivity=WorkspaceConfig().exports["research"].sensitivity,
+        recipes=("qa", "bridge", "solve", "interleaved_qa"),
+        sign=False,
+        judge=False,
+        abstain_share=1.0,
+        sft_abstain=True,
+        min_chars=10,
+    )
+    config = WorkspaceConfig(
+        recipes={
+            "qa": QaRecipe(),
+            "bridge": BridgeRecipe(),
+            "solve": SolveRecipe(),
+            "interleaved_qa": InterleavedQaRecipe(),
+        },
+        exports={"research": base_profile},
+    )
+    doc_a = "The northern observatory recorded 36 solar flares in October alongside Figure 1."
+    doc_b = "Harbor merchants unloaded 18 crates of cedar timber along the western pier."
+    names = seed_workspace(
+        root,
+        {
+            "paper.pdf": Seed(native(("title", "Solar Study"), doc_a), media_type="pdf"),
+            "notes.md": Seed(native(("title", "Harbor Notes"), doc_b), media_type="markdown"),
+        },
+        config=config,
+    )
+    assert curate(root, config).exit_code == 0
+    tables = TableStore(root)
+    conn = connect(tables)
+    png_bytes = _png_bytes((40, 120, 210))
+    asset_sha = ObjectStore(root).put_bytes(png_bytes)
+    policy = digest_of(base_profile.view)
+    lineage = Lineage(sources=(), steps=(factories.step("contexts"),))
+
+    contexts: dict[str, ContextRow] = {}
+    ctx_heads: list[HeadRow] = []
+    for key_name, text, asset_ids in (
+        ("paper.pdf", doc_a, (asset_sha,)),
+        ("notes.md", doc_b, ()),
+    ):
+        doc = names[key_name]
+        heads = dict(conn.execute("select entity, producer from t_heads where key = ?", [doc]).fetchall())
+        blocks = tables.rows("blocks", BlockRow, filter=f"doc_sha256 = '{doc}'")
+        block_ids = tuple(b.id for b in blocks)
+        ctx_prod = digest_of({"ctx": key_name, "doc": doc})
+        contexts[key_name] = make_object(
+            ContextRow,
+            producer=ctx_prod,
+            lineage=lineage,
+            doc_sha256=doc,
+            profile="research",
+            policy=policy,
+            composition=heads["composition"],
+            annotations=Annotations(language=heads["language"], pii=heads["pii"], quality=heads["quality"]),
+            context_no=0,
+            text=text,
+            text_sha256=digest_of({"text": text}),
+            chars=len(text),
+            language="en",
+            block_ids=block_ids,
+            block_starts=tuple(range(len(block_ids))),
+            pages=(),
+            redactions=0,
+            asset_ids=asset_ids,
+        )
+        ctx_heads.append(
+            HeadRow(
+                entity="contexts", key=f"research:{doc}", producer=ctx_prod, run_id="r", updated_at=utcnow()
+            )
+        )
+
+    asset_row = make_object(
+        AssetRow,
+        producer=digest_of({"asset": names["paper.pdf"]}),
+        lineage=lineage,
+        doc_sha256=names["paper.pdf"],
+        parse_id=None,
+        anchor="#/pictures/0",
+        role=AssetRole.FIGURE,
+        asset_sha256=asset_sha,
+        parent_page_sha256=None,
+        mime_type="image/png",
+        width=16,
+        height=16,
+        byte_size=len(png_bytes),
+        page_no=1,
+        raw_bbox=None,
+        crop_bbox=None,
+        page_width_pt=None,
+        page_height_pt=None,
+        render_dpi=None,
+        caption_text="Figure 1",
+        citing_element_refs=(),
+        structured_html=None,
+        structured_latex=None,
+        structured_table_md=None,
+        svg_source=None,
+        phash64="0123456789abcdef",
+        entropy=4.0,
+        blur_variance=100.0,
+        aspect_ratio=1.0,
+        c2pa_mining_policy="unspecified",
+        effective_rights="allowed",
+    )
+
+    def _pair(  # noqa: PLR0913
+        recipe: str,
+        ctx_name: str,
+        q: str,
+        a: str,
+        short: str,
+        *,
+        facets: tuple[Facet, ...] = (),
+        partner_name: str | None = None,
+    ) -> QaPairRow:
+        ctx = contexts[ctx_name]
+        partner = contexts[partner_name] if partner_name is not None else None
+        return make_object(
+            QaPairRow,
+            producer=digest_of({"syn": recipe, "ctx": ctx.id}),
+            lineage=lineage,
+            recipe=recipe,
+            context_id=ctx.id,
+            doc_sha256=ctx.doc_sha256,
+            sample=0,
+            facets=facets,
+            question=q,
+            answer=a,
+            short_answer=short,
+            evidence=(),
+            language="en",
+            generator_model="stub/model",
+            revision="unpinned",
+            prompt_id="p" * 64,
+            seed=1,
+            generation_id=digest_of({"gen": recipe, "ctx": ctx.id}),
+            finish_reason="stop",
+            checks=(),
+            accepted=True,
+            partner_context_id=None if partner is None else partner.id,
+            partner_doc_sha256=None if partner is None else partner.doc_sha256,
+        )
+
+    pairs = [
+        _pair("qa", "paper.pdf", "How many solar flares were recorded?", "36 solar flares.", "36"),
+        _pair("qa", "notes.md", "How many crates of cedar timber were unloaded?", "18 crates.", "18"),
+        _pair(
+            "bridge",
+            "notes.md",
+            "How many total events happened across observatory and harbor?",
+            "54 total events.",
+            "54",
+            partner_name="paper.pdf",
+        ),
+        _pair("solve", "paper.pdf", "Double the 36 solar flares.", "The answer is 72.", "72"),
+        _pair(
+            "interleaved_qa",
+            "paper.pdf",
+            "What peak does Figure 1 display for October?",
+            "Figure 1 shows a peak of 36 flares.",
+            "36",
+            facets=(Facet(name="multimodal", value="interleaved_qa"),),
+        ),
+    ]
+    tables.insert_if_absent("contexts", list(contexts.values()))
+    tables.insert_if_absent("assets", [asset_row])
+    tables.insert_if_absent("qa_pairs", pairs)
+    tables.upsert_heads(
+        [
+            *ctx_heads,
+            HeadRow(
+                entity="asset",
+                key=names["paper.pdf"],
+                producer=asset_row.producer,
+                run_id="r",
+                updated_at=utcnow(),
+            ),
+            *(
+                HeadRow(
+                    entity="synthesis",
+                    key=f"{pair.recipe}:{pair.context_id}",
+                    producer=pair.producer,
+                    run_id="r",
+                    updated_at=utcnow(),
+                )
+                for pair in pairs
+            ),
+        ]
+    )
+    return root, asset_sha
+
+
+@pytest.mark.parametrize("trainer", ["trl", "verl", "mlx", "mlx-vlm", "openai"])
+def test_all_five_trainers_export_arrow_safe_jsonl_and_gate_text_only_assets(
+    tmp_path: Path, trainer: str
+) -> None:
+    root, asset_sha = _seed_mixed_corpus_with_figures(tmp_path)
+    rights = WorkspaceConfig().exports["research"].rights
+    sensitivity = WorkspaceConfig().exports["research"].sensitivity
+    recipes_cfg: dict[str, Recipe] = {
+        "qa": QaRecipe(),
+        "bridge": BridgeRecipe(),
+        "solve": SolveRecipe(),
+        "interleaved_qa": InterleavedQaRecipe(),
+    }
+
+    # 1. Pure text-only export (zero vision recipes) on a corpus containing embedded PDF figures
+    text_profile = ExportProfile(
+        rights=rights,
+        sensitivity=sensitivity,
+        recipes=("qa", "bridge", "solve"),
+        trainer=trainer,  # type: ignore[arg-type]
+        sign=False,
+        judge=False,
+        abstain_share=1.0,
+        sft_abstain=True,
+        min_chars=10,
+    )
+    text_res = Exporter(
+        root, WorkspaceConfig(recipes=recipes_cfg, exports={"research": text_profile})
+    ).export("research")
+    assert text_res.set_assets == 0
+    assert not (text_res.path / "assets").exists()
+    text_jsonls = sorted(text_res.path.glob("*/*.jsonl"))
+    assert text_jsonls
+    for jsonl in text_jsonls:
+        table = paj.read_json(jsonl)
+        assert table.num_rows > 0
+        for line in jsonl.read_text(encoding="utf-8").splitlines():
+            row = json.loads(line)
+            assert "images" not in row
+            assert MULTIMODAL_SYSTEM not in line
+
+    # 2. Mixed text + multimodal export (interleaved_qa enabled) across all 5 trainers
+    mixed_profile = ExportProfile(
+        rights=rights,
+        sensitivity=sensitivity,
+        recipes=("qa", "bridge", "solve", "interleaved_qa"),
+        trainer=trainer,  # type: ignore[arg-type]
+        sign=False,
+        judge=False,
+        abstain_share=1.0,
+        sft_abstain=True,
+        min_chars=10,
+    )
+    mixed_res = Exporter(
+        root, WorkspaceConfig(recipes=recipes_cfg, exports={"research": text_profile, "mixed": mixed_profile})
+    ).export("mixed")
+    assert mixed_res.set_assets == 1
+    assert (mixed_res.path / "assets" / f"{asset_sha}.png").is_file()
+    mixed_jsonls = sorted(mixed_res.path.glob("*/*.jsonl"))
+    assert {p.parent.name for p in mixed_jsonls} >= {"sft", "preference", "rl", "variants"}
+    for jsonl in mixed_jsonls:
+        table = paj.read_json(jsonl)
+        assert table.num_rows > 0

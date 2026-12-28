@@ -15,6 +15,7 @@ from chaos_to_model.adapters.signing import generate_key
 from chaos_to_model.cli.app import app
 from chaos_to_model.config import WorkspaceConfig
 from chaos_to_model.core.digest import sha256_file
+from chaos_to_model.core.errors import ConfigError
 from chaos_to_model.export.bundle import ExportResult
 from chaos_to_model.store.tables import TableStore
 from chaos_to_model.store.views import connect
@@ -125,7 +126,7 @@ def test_an_export_applies_a_judge_only_in_the_languages_it_agrees_with_your_lab
     with stub_chat(respond, MODELS) as stub:
         workspace = configured(library, stub)
         before = workspace.export("research")
-        assert before.judge is None
+        assert ((before.judge.judges, before.judge.trusted) if before.judge is not None else None) == ((), ())
         workspace.judge()
         found, right = verdicts(workspace), correct(workspace)
         english = [pair for pair in workspace.calibration_queue() if pair.language == "en"]
@@ -356,3 +357,30 @@ def test_unlabelled_puts_languages_able_to_reach_the_gate_first(library: Path) -
     via_workspace = Workspace.open(library).calibration_queue()
     assert [pair.language for pair in via_workspace[:remaining_major]] == [major] * remaining_major
     assert {pair.language for pair in via_workspace[remaining_major:]} == {other}
+
+
+def test_same_family_judge_allows_unjudged_export_and_blocks_judge_and_judged_export(
+    library: Path,
+) -> None:
+    config = library / "c2m.toml"
+    text = config.read_text(encoding="utf-8")
+    text = re.sub(
+        r'(\[generator\][^\[]*?model = )"[^"]*"',
+        r'\1"mlx-community/Qwen3-4B-Instruct-2507-4bit"',
+        text,
+        count=1,
+    )
+    text = re.sub(
+        r'(\[judge\][^\[]*?model = )"[^"]*"',
+        r'\1"mlx-community/Qwen4-35B-A3B-4bit"',
+        text,
+        count=1,
+    )
+    config.write_text(text + UNJUDGED + '\n[recipes.solve]\nkind = "solve"\n', encoding="utf-8")
+    workspace = Workspace.open(library)
+    exported = workspace.export("unjudged")
+    assert exported.profile == "unjudged"
+    with pytest.raises(ConfigError, match=r"judge .*qwen.*deep generator"):
+        workspace.judge()
+    with pytest.raises(ConfigError, match=r"judge .*qwen.*deep generator"):
+        workspace.export("research")

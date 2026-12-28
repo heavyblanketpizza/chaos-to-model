@@ -93,5 +93,8 @@ def probe_model(base_url: str, model: str) -> tuple[bool, str, int | None]:
         return False, f"{url} answered with an unreadable model list", None
     served = next((entry for entry in listing.data if entry.id == model), None)
     if served is None:
+        if listing.data:
+            listed = ", ".join(entry.id for entry in listing.data)
+            return False, f"{base_url} does not list {model} (currently serving: {listed})", None
         return False, f"{base_url} does not list {model}", None
     return True, f"{base_url} serves {model}", served.max_model_len

@@ -1,11 +1,27 @@
+import io
+import json
 from collections import Counter
 from dataclasses import replace
 from typing import Any
 
+import pyarrow.json as paj
+import pytest
+
 from chaos_to_model.config import ExportProfile
 from chaos_to_model.core.digest import digest_of
-from chaos_to_model.core.synthesis import ABSTENTIONS, SetKind
-from chaos_to_model.export.sets import SYSTEM, PairFacts, SetRow, Sets, build_sets, split_file
+from chaos_to_model.core.synthesis import ABSTENTIONS, SetKind, Trainer
+from chaos_to_model.export import verifier
+from chaos_to_model.export.decontamination import Screening, Targets
+from chaos_to_model.export.sets import (
+    SYSTEM,
+    PairFacts,
+    SetRow,
+    Sets,
+    _Builder,  # pyright: ignore[reportPrivateUsage]
+    build_sets,
+    split_file,
+)
+from chaos_to_model.proxy import _conversation, _question, _said  # pyright: ignore[reportPrivateUsage]
 from chaos_to_model.store.rows import Evidence
 from tests import factories
 
@@ -303,3 +319,135 @@ def test_a_second_writers_held_out_pairs_are_decontamination_targets() -> None:
     assert not [row for rows in sets.rows.values() for row in rows if row.split == "train"], (
         "the training row shares the held-out question's passage"
     )
+
+
+def _read_arrow_rows(rows: list[SetRow]) -> int:
+    payload = "".join(json.dumps(row.row, ensure_ascii=False, separators=(",", ":")) + "\n" for row in rows)
+    return paj.read_json(io.BytesIO(payload.encode("utf-8"))).num_rows
+
+
+@pytest.mark.parametrize("trainer", ["trl", "verl", "mlx", "mlx-vlm", "openai"])
+def test_mixed_text_and_multimodal_sets_are_arrow_safe_and_preserve_deterministic_ids(
+    trainer: Trainer,
+) -> None:
+    text_pair = facts(1, PASSAGE, work="w1")
+    mm_pair = replace(
+        facts(2, OTHER, work="w2", short="12 warehouses"),
+        pair=facts(2, OTHER, work="w2", short="12 warehouses").pair.model_copy(
+            update={
+                "question": "How many warehouses did merchants from Osaka build near the harbor?",
+                "answer": "They built 12 warehouses near the harbor.",
+            }
+        ),
+        images=("assets/fig1.png",),
+    )
+    alt_mm = replace(alt(3, ELSEWHERE, work="w5", split="test"), images=("assets/fig2.png",))
+    alt_text = alt(
+        4,
+        "Carpenters in Jeonju carved wooden printing blocks for seasonal almanacs.",
+        work="w6",
+        split="validation",
+    )
+    profile = ExportProfile(
+        trainer=trainer,
+        sets=(SetKind.SFT, SetKind.PREFERENCE, SetKind.RL),
+        abstain_share=1.0,
+        sft_abstain=True,
+    )
+    first = built([text_pair, mm_pair, alt_mm, alt_text], profile)
+    again = built([text_pair, mm_pair, alt_mm, alt_text], profile)
+
+    for kind, rows in first.rows.items():
+        assert [row.row for row in rows] == [row.row for row in again.rows[kind]]
+        assert _read_arrow_rows(rows) == len(rows)
+        for row in rows:
+            content = {key: value for key, value in row.row.items() if key != "id"}
+            assert row.row["id"] == digest_of({"set": kind.value, "row": content})
+            assert row.meta.id == row.row["id"]
+            if trainer != "openai":
+                assert "images" in row.row
+
+    assert _read_arrow_rows(first.alt) == len(first.alt)
+    assert _read_arrow_rows(first.variants) == len(first.variants)
+    rl_ids = {row.row["id"] for row in (*first.rows[SetKind.RL], *first.alt)}
+    for variant in first.variants:
+        assert variant.row["of"] in rl_ids
+        content = {key: value for key, value in variant.row.items() if key != "id"}
+        assert variant.row["id"] == digest_of({"set": SetKind.RL.value, "variant": content})
+        assert variant.meta.id == variant.row["id"]
+
+    # proxy.py and rl/verifier.py read the normalized rows cleanly
+    trl = trainer == "trl"
+    for row in first.rows[SetKind.SFT]:
+        conv = _conversation(row.row, trl=trl)
+        assert _said(conv[-1])
+        expected = _said(conv[-1])[0]
+        assert verifier.reward([conv[-1:]], [expected]) == [1.0]
+    for row in first.rows[SetKind.RL]:
+        question = _question(
+            row.row,
+            {"qa_ids": list(row.meta.qa_ids), "work_ids": list(row.meta.work_ids), "split": row.split},
+            trl=trl,
+        )
+        assert question.question
+        assert verifier.reward(
+            [[{"role": "assistant", "content": [{"type": "text", "text": question.answer}]}]],
+            [question.answer],
+        ) == [1.0]
+
+
+def test_preference_images_rejected_and_text_only_variants_of_normalized_rl_stay_consistent() -> None:
+    profile = ExportProfile(trainer="trl", sets=(SetKind.PREFERENCE,), abstain_share=0.0)
+    builder = _Builder(profile, factories.step("export"))
+    one, two = facts(1, PASSAGE, work="w1"), facts(2, OTHER, work="w2")
+    builder._preference(  # pyright: ignore[reportPrivateUsage]
+        one,
+        "prefer_answer",
+        one.prompt(),
+        one.pair.answer,
+        ABSTENTIONS["en"],
+        (one.context, one.document),
+        images=("assets/a.png",),
+        images_rejected=("assets/b.png",),
+    )
+    builder._preference(  # pyright: ignore[reportPrivateUsage]
+        two,
+        "prefer_answer",
+        two.prompt(),
+        two.pair.answer,
+        ABSTENTIONS["en"],
+        (two.context, two.document),
+    )
+    sets = builder.done(targets=Targets(), screening=Screening())
+    pref_rows = sets.rows[SetKind.PREFERENCE]
+    assert len(pref_rows) == 2
+    assert _read_arrow_rows(pref_rows) == 2
+    by_qa = {row.meta.qa_ids[0]: row.row for row in pref_rows}
+    assert by_qa[one.pair.id]["images_rejected"] == ["assets/b.png"]
+    assert by_qa[two.pair.id]["images"] == []
+    assert by_qa[two.pair.id]["images_rejected"] == []
+
+    # RL set normalized while variants have zero images: variant `of` still points to normalized RL id
+    no_num = facts(1, OTHER, work="w1", short="Busan")
+    no_num = replace(
+        no_num,
+        pair=no_num.pair.model_copy(update={"question": "Which port?", "answer": "Busan."}),
+        document=replace(
+            no_num.document, metadata=no_num.document.metadata.model_copy(update={"title": "Harbor History"})
+        ),
+    )
+    mm_only = replace(
+        facts(2, "Texte court sans chiffre.", work="w2", language="fr", short="rouge"),
+        pair=facts(2, "Texte court sans chiffre.", work="w2", language="fr", short="rouge").pair.model_copy(
+            update={"question": "Quelle couleur?", "answer": "Rouge."}
+        ),
+        images=("assets/fig.png",),
+    )
+    sets_v = built(
+        [no_num, mm_only],
+        ExportProfile(trainer="trl", sets=(SetKind.RL,), abstain_share=0.0),
+    )
+    assert sets_v.variants
+    assert all("images" not in row.row for row in sets_v.variants)
+    rl_ids = {row.row["id"] for row in sets_v.rows[SetKind.RL]}
+    assert all(row.row["of"] in rl_ids for row in sets_v.variants)

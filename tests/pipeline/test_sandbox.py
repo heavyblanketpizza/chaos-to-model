@@ -332,3 +332,26 @@ def test_worker_pool_polls_stopping_during_long_unit(root: Path) -> None:
     assert len(results) == 1
     assert results[0].outcome == "done", "early poll wakeups must not kill an active worker"
     assert len(polls) >= 3, f"expected 0.25s poll slices during 0.7s unit, saw {len(polls)} polls"
+
+
+def _selected_env() -> dict[str, str]:
+    keys = ("XDG_CACHE_HOME", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES")
+    return {key: os.environ[key] for key in keys if key in os.environ}
+
+
+def test_unconfined_worker_receives_cache_and_gpu_environment(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_dir = str(tmp_path / "cache")
+    monkeypatch.setenv("XDG_CACHE_HOME", cache_dir)
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/opt/cuda/lib64")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", "0")
+    with sandbox(root, enabled=False) as unconfined:
+        seen = unconfined.call(_selected_env, decode=_STRINGS.validate_python)
+    assert seen == {
+        "XDG_CACHE_HOME": cache_dir,
+        "LD_LIBRARY_PATH": "/opt/cuda/lib64",
+        "CUDA_VISIBLE_DEVICES": "0",
+        "NVIDIA_VISIBLE_DEVICES": "0",
+    }

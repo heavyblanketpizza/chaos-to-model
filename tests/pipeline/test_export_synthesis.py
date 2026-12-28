@@ -293,3 +293,24 @@ def test_the_article_53_sources_count_every_character_once(shared: Library) -> N
     sources = disclosed["eu_ai_act_article_53_1_d"]["2. List of data sources"]
     assert sources["2.5 Synthetic data"]["characters"] > 0
     assert sum(heading["characters"] for heading in sources.values()) == disclosed["content"]["characters"]
+
+
+def test_unjudged_research_export_populates_empty_judge_summary_while_quick_stays_none(
+    shared: Library,
+) -> None:
+    quick_cfg = (
+        '\n[exports.quick]\nrights = ["public-domain", "open-license", "licensed", "unknown"]\n'
+        'sensitivity = ["public", "personal"]\nrecipes = ["qa"]\njudge = false\n'
+    )
+    with configured(shared, shared.config + RESEARCH + quick_cfg) as workspace:
+        research = workspace.export("research")
+        quick = workspace.export("quick")
+    assert research.judge is not None
+    assert research.judge.judges == ()
+    assert research.judge.trusted == ()
+    assert sum(research.judge.ungated.values()) > 0
+    assert quick.judge is None
+    card = " ".join((research.path / "README.md").read_text().split())
+    assert "No model judged the rows" in card
+    disclosed = json.loads((research.path / "disclosure.json").read_text())["synthetic_data"]
+    assert disclosed["verification"] == "deterministic checks only; no model judged the rows"

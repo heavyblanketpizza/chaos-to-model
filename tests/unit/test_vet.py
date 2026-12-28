@@ -201,6 +201,64 @@ def test_skip_check_skips_necessary_when_evidence_is_empty() -> None:
     assert not _skip_check("necessary", title="T", bridge=False, has_assets=False)
 
 
+def test_skip_check_scopes_visual_and_prose_necessary_by_recipe_modality() -> None:
+    for text_recipe in ("qa", "bridge", "solve"):
+        assert _skip_check(
+            "visual_necessary", title="T", bridge=text_recipe == "bridge", has_assets=True, recipe=text_recipe
+        )
+        assert _skip_check(
+            "prose_necessary", title="T", bridge=text_recipe == "bridge", has_assets=True, recipe=text_recipe
+        )
+    for visual_recipe in ("interleaved_qa", "visual_solve", "visual_ground", "contrastive_abstain"):
+        assert not _skip_check(
+            "visual_necessary",
+            title="T",
+            bridge=False,
+            has_assets=True,
+            recipe=visual_recipe,
+            multimodal_kind=visual_recipe,
+        )
+        assert _skip_check(
+            "visual_necessary",
+            title="T",
+            bridge=False,
+            has_assets=False,
+            recipe=visual_recipe,
+            multimodal_kind=visual_recipe,
+        )
+        assert _skip_check(
+            "prose_necessary",
+            title="T",
+            bridge=False,
+            has_assets=True,
+            recipe=visual_recipe,
+            multimodal_kind=visual_recipe,
+        )
+    assert not _skip_check(
+        "visual_necessary",
+        title="T",
+        bridge=False,
+        has_assets=True,
+        recipe="custom_bridge",
+        multimodal_kind="cross_modal_bridge",
+    )
+    assert not _skip_check(
+        "prose_necessary",
+        title="T",
+        bridge=False,
+        has_assets=True,
+        recipe="custom_bridge",
+        multimodal_kind="cross_modal_bridge",
+    )
+    assert not _skip_check(
+        "prose_necessary",
+        title="T",
+        bridge=False,
+        has_assets=True,
+        recipe="cross_modal_bridge",
+    )
+
+
 def test_vet_stage_routes_image_checks_to_deep_role_and_tracks_used_models() -> None:
     bulk = GeneratorConfig(model="stub/bulk", base_url="http://127.0.0.1:8080/v1")
     deep = GeneratorConfig(model="stub/deep-vlm", base_url="http://127.0.0.1:8081/v1")

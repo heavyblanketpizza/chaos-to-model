@@ -965,7 +965,7 @@ def _judged(summary: Summary) -> str:
             "from its evidence was not checked."
         )
     judge = summary.judge
-    if judge is None:
+    if judge is None or not judge.judges:
         return "No model judged the rows, so whether an answer follows from its evidence was not checked."
     generators = {generator for recipe in summary.synthesis for generator in recipe.generators}
     trusted = [found for found in judge.judges if found.judge_id in judge.trusted]
@@ -1400,7 +1400,7 @@ def _verification(summary: Summary) -> str:
     judge = summary.judge
     if not summary.policy.judge:
         return "deterministic checks only; the profile applies no judge"
-    if judge is None:
+    if judge is None or not judge.judges:
         return "deterministic checks only; no model judged the rows"
     if judge.trusted:
         return (

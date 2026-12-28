@@ -32,6 +32,7 @@ type PositiveFloat = Annotated[float, Field(gt=0.0)]
 BASE_READER = "base"
 UNPINNED = "unpinned"
 _LOCAL_URL = "http://127.0.0.1:8080/v1"
+_SPANS_URL = "http://127.0.0.1:8005/v1"
 _GENERATOR_MODEL = "mlx-community/gemma-4-26B-A4B-it-qat-4bit"
 _JUDGE_MODEL = "mlx-community/Qwen4-35B-A3B-4bit"
 _EMBEDDING_MODEL = "mlx-community/Qwen3-Embedding-4B-4bit-DWQ"
@@ -615,7 +616,7 @@ class SecondOpinionConfig(Frozen):
 
 class SpansConfig(CompletionConfig):
     enabled: bool = False
-    base_url: str = _LOCAL_URL
+    base_url: str = _SPANS_URL
     model: str = "KRLabsOrg/lettucedect-v2-qwen-2b"
     license: str = "Apache-2.0"
     extra: dict[str, JsonValue] = Field(default_factory=dict[str, JsonValue])
@@ -825,8 +826,12 @@ class RunnerConfig(Frozen):
     circuit_breaker: Positive = 5
 
 
+def _default_sandbox_enabled() -> bool:
+    return sys.platform == "darwin"
+
+
 class SandboxConfig(Frozen):
-    enabled: bool = True
+    enabled: bool = Field(default_factory=_default_sandbox_enabled)
     unit_timeout_s: PositiveFloat = 3600.0
 
 
@@ -929,13 +934,13 @@ class WorkspaceConfig(Frozen):
     rights: RightsPolicy = RightsPolicy()
     profile: ProfileConfig = ProfileConfig()
     screen: ScreenConfig = ScreenConfig()
-    parse: ParseConfig = ParseConfig()
+    parse: ParseConfig = Field(default_factory=ParseConfig)
     escalate: EscalateConfig = EscalateConfig()
     readers: dict[str, ReaderConfig] = Field(default_factory=_default_readers)
     assets: AssetsConfig = AssetsConfig()
     figures: FiguresConfig = FiguresConfig()
     runner: RunnerConfig = RunnerConfig()
-    sandbox: SandboxConfig = SandboxConfig()
+    sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     policy: PolicyConfig = PolicyConfig()
     compose: ComposeConfig = ComposeConfig()
     language: LanguageConfig = LanguageConfig()
@@ -1020,7 +1025,6 @@ class WorkspaceConfig(Frozen):
         )
         for who, license_ in models:
             self._licensed(who, license_)
-        self._judge_of_another_family()
         self._question_writers_usable()
         return self
 
@@ -1083,13 +1087,13 @@ class WorkspaceConfig(Frozen):
         )
         return {role: model for role, model in named if model is not None}
 
-    def _judge_of_another_family(self) -> None:
+    def validate_judge_family(self) -> None:
         writes = self.generators.deep is not None or any(
             recipe.generator == "deep" for recipe in self.recipes.values()
         )
         deep, judge = self.generator_for("deep").model_family, self.judge.model_family
         if writes and deep is not None and deep == judge:
-            raise ValueError(
+            raise ConfigError(
                 f"the judge {self.judge.model!r} is of the {judge} family, as the deep generator "
                 f"{self.generator_for('deep').model!r} is: a judge prefers its own family's writing; "
                 "name a judge of another family, or set its family"
@@ -1162,7 +1166,7 @@ def load_config(path: Path, platform: str | None = None) -> WorkspaceConfig:
     data, source = _read_toml(path), str(path)
     overlay = path.with_name(OVERLAYS[target]) if target in OVERLAYS else None
     if overlay is not None and overlay.is_file():
-        data, source = merged(data, _read_toml(overlay)), f"{path} with {overlay.name}"
+        data, source = _merge_overlay(data, _read_toml(overlay)), f"{path} with {overlay.name}"
     try:
         return WorkspaceConfig.model_validate(data)
     except ValidationError as error:
@@ -1172,6 +1176,53 @@ def load_config(path: Path, platform: str | None = None) -> WorkspaceConfig:
             for issue in error.errors()
         )
         raise ConfigError(f"{source}: {problems}") from None
+
+
+def _merge_overlay(base: Mapping[str, object], overlay: Mapping[str, object]) -> dict[str, object]:
+    result = _merged_clearing_revision(base, overlay)
+    overlay_readers = overlay.get("readers")
+    if not isinstance(overlay_readers, dict):
+        return result
+    defaults = {name: reader.model_dump(mode="json") for name, reader in _default_readers().items()}
+    base_readers = base.get("readers")
+    starting = (
+        dict(cast("dict[str, object]", base_readers)) if isinstance(base_readers, dict) else dict(defaults)
+    )
+    merged_readers = dict(starting)
+    for name, entry in cast("dict[str, object]", overlay_readers).items():
+        if isinstance(entry, dict):
+            under = merged_readers.get(name)
+            if not isinstance(under, dict) and name in defaults:
+                under = defaults[name]
+            merged_readers[name] = (
+                _merged_clearing_revision(cast("dict[str, object]", under), cast("dict[str, object]", entry))
+                if isinstance(under, dict)
+                else entry
+            )
+        else:
+            merged_readers[name] = entry
+    result["readers"] = merged_readers
+    return result
+
+
+def _merged_clearing_revision(base: Mapping[str, object], overlay: Mapping[str, object]) -> dict[str, object]:
+    result = dict(base)
+    for key, value in overlay.items():
+        under = result.get(key)
+        if isinstance(under, dict) and isinstance(value, dict):
+            result[key] = _merged_clearing_revision(
+                cast("dict[str, object]", under), cast("dict[str, object]", value)
+            )
+        else:
+            result[key] = value
+    if (
+        "model" in overlay
+        and "revision" not in overlay
+        and "revision" in result
+        and overlay["model"] != base.get("model")
+    ):
+        result.pop("revision", None)
+    return result
 
 
 def merged(base: Mapping[str, object], overlay: Mapping[str, object]) -> dict[str, object]:
@@ -1194,8 +1245,10 @@ def _read_toml(path: Path) -> dict[str, object]:
         raise ConfigError(f"{path} is not valid TOML: {error}") from None
 
 
-def default_config_toml() -> str:
-    return """\
+def default_config_toml(platform: str | None = None) -> str:
+    target = sys.platform if platform is None else platform
+    sandbox_enabled = "true " if target == "darwin" else "false"
+    return f"""\
 # chaos-to-model workspace configuration. Every key shown is the default; delete any you do not change.
 
 inbox = "raw"                        # put documents here; `c2m run` ingests them. Or an absolute or ~ path.
@@ -1261,7 +1314,7 @@ commit_every_seconds = 30.0
 circuit_breaker = 5                  # consecutive transient failures that stop a stage
 
 [sandbox]
-enabled = true                       # confine the stages that open documents (Seatbelt); c2m --no-sandbox
+enabled = {sandbox_enabled}                      # confine parsing stages (Seatbelt); c2m --no-sandbox
 unit_timeout_s = 3600.0              # a unit still running after this is killed and recorded as hung
 
 [policy]
@@ -1297,7 +1350,7 @@ base_url = "http://127.0.0.1:8003/v1"  # sidecar/serve.sh describer: mlx-vlm on 
 model = "mlx-community/Qwen4-35B-A3B-4bit"   # sees images when mlx-vlm serves it
 license = "Apache-2.0"               # must be in policy.allowed_model_licenses
 structured_output = true             # send the reply's JSON schema as response_format
-extra = { enable_thinking = false, chat_template_kwargs = { enable_thinking = false } }
+extra = {{ enable_thinking = false, chat_template_kwargs = {{ enable_thinking = false }} }}
 concurrency = 1                      # figures at once; match the server's batch slots
 timeout_s = 300.0
 max_tokens = 512                     # per reply: a kind and a few sentences
@@ -1335,7 +1388,7 @@ seed = 0
 [cluster]
 near_threshold = 0.8                 # estimated Jaccard similarity at which two documents are one work
 split_seed = 0
-splits = { train = 0.98, validation = 0.01, test = 0.01 }   # whole works are held out, never chunks
+splits = {{ train = 0.98, validation = 0.01, test = 0.01 }}   # whole works are held out, never chunks
 
 [signing]
 key = "~/.config/chaos-to-model/signing-key.pem"            # create it with `c2m keygen`
@@ -1347,12 +1400,12 @@ base_url = "http://127.0.0.1:8080/v1"  # mlx_lm.server locally, or scripts/serve
 model = "mlx-community/gemma-4-26B-A4B-it-qat-4bit"   # outside the judge's model family
 license = "Apache-2.0"               # must be in policy.allowed_model_licenses
 structured_output = true             # send JSON schemas as response_format (mlx-lm ignores it)
-extra = { chat_template_kwargs = { enable_thinking = false } }  # merged into every request: no thinking
+extra = {{ chat_template_kwargs = {{ enable_thinking = false }} }}  # merged into every request: no thinking
 concurrency = 4                      # match the server's batch slots
 timeout_s = 600.0
 # revision = "…"                     # the served snapshot; recorded on every synthetic row
 # serve = ["mlx_lm.server", "--model", "mlx-community/gemma-4-26B-A4B-it-qat-4bit"]  # c2m starts and stops it
-# serve = ["sidecar/serve.sh", "teacher"]  # multimodal MLX/vLLM alternative on :8080
+# serve = ["sidecar/serve.sh", "teacher"]  # required on Mac for vision recipes (mlx-vlm); vLLM on Linux
 
 # [generators.bulk]                  # optional: the model writing qa, spa, focal and entigraph rows
 # model = "…"                        # the same keys as [generator]; unset, [generator] writes them
@@ -1499,16 +1552,16 @@ generator = "bulk"
 # ---------------------------------------------------------------- judging: `c2m judge`, `c2m calibrate`
 
 [judge]                              # a local model that grades question-answer pairs against their evidence
-base_url = "http://127.0.0.1:8080/v1"  # or mlx_lm.server --model <model>, one model at a time
+base_url = "http://127.0.0.1:8080/v1"  # sidecar/serve.sh judge (Mac mlx-vlm, Linux vLLM), one at a time
 model = "mlx-community/Qwen4-35B-A3B-4bit"   # best from another family than the generator's
 license = "Apache-2.0"               # must be in policy.allowed_model_licenses
 structured_output = true             # send the verdict's JSON schema as response_format
-extra = { chat_template_kwargs = { enable_thinking = false } }  # merged into every request: no thinking
+extra = {{ chat_template_kwargs = {{ enable_thinking = false }} }}  # merged into every request: no thinking
 concurrency = 4                      # match the server's batch slots
 timeout_s = 300.0
 # revision = "…"                     # the served snapshot; recorded on every verdict
+# serve = ["sidecar/serve.sh", "judge"]  # primary (mlx-vlm supports qwen4_moe; vLLM on Linux)
 # serve = ["mlx_lm.server", "--model", "mlx-community/Qwen4-35B-A3B-4bit"]  # c2m starts and stops it
-# serve = ["sidecar/serve.sh", "judge"]  # multimodal MLX/vLLM alternative on :8080
 max_tokens = 512                     # per verdict, its reason included
 min_labels = 200                     # your labels (`c2m calibrate`) a judge is measured on to be trusted
 min_kappa = 0.6                      # its agreement with them (Cohen's kappa) before exports apply it
@@ -1521,8 +1574,8 @@ max_position_bias = 0.1              # the most |P(first) - 0.5| over the eviden
 # ---------------------------------------------------------------- span checking, in `c2m synthesize`
 
 [spans]                              # LettuceDetect: fail a pair whose answer says what its evidence does not
-enabled = false                      # needs the spans extra: uv sync --extra spans
-base_url = "http://127.0.0.1:8080/v1"  # an OpenAI-compatible URL, as for the generator
+enabled = false                      # needs the spans extra: uv sync --frozen --extra spans
+base_url = "http://127.0.0.1:8005/v1"  # separate port from [generator] (:8080)
 model = "KRLabsOrg/lettucedect-v2-qwen-2b"
 license = "Apache-2.0"               # must be in policy.allowed_model_licenses
 concurrency = 4
@@ -1563,7 +1616,7 @@ base_url = "http://127.0.0.1:8080/v1"
 model = "mlx-community/gemma-4-26B-A4B-it-qat-4bit"
 license = "Apache-2.0"               # must be in policy.allowed_model_licenses
 # revision = "…"                     # the served snapshot; recorded on every description
-extra = { chat_template_kwargs = { enable_thinking = false } }  # merged into every request: no thinking
+extra = {{ chat_template_kwargs = {{ enable_thinking = false }} }}  # merged into every request: no thinking
 concurrency = 1                      # documents at once; raise only if the server has batch slots
 timeout_s = 300.0
 require = ["title", "creators", "issued"]   # a document missing any of these is described by default
@@ -1586,7 +1639,7 @@ sensitivity = ["public"]             # documents whose metadata may be looked up
 benchmarks = []                      # public evaluation files: JSON Lines (its strings) or text (one a line)
 
 [decontamination.embedding]          # a semantic pass over the sft set's training rows; off by default
-enabled = false                      # on a Mac, `c2m serve-embeddings` serves the model at base_url (MLX)
+enabled = false                      # `c2m serve-embeddings` serves via MLX (Mac, Linux --extra cuda/cpu)
 base_url = "http://127.0.0.1:8004/v1"  # an OpenAI-compatible /embeddings URL
 model = "mlx-community/Qwen3-Embedding-4B-4bit-DWQ"
 license = "Apache-2.0"               # must be in policy.allowed_model_licenses
@@ -1685,7 +1738,7 @@ def platform_config_toml(template: str, platform: str | None = None) -> str:
             section = stripped.split("#", 1)[0].strip()
         if stripped.startswith(_LINUX_DROP_PREFIXES):
             continue
-        if section == "[sandbox]" and stripped.startswith("enabled = true"):
+        if section == "[sandbox]" and stripped.startswith(("enabled = true", "enabled = false")):
             lines.append(_LINUX_SANDBOX_LINE)
             continue
         updated = line

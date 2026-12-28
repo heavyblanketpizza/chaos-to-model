@@ -1,5 +1,6 @@
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 
+import io
 import json
 import shutil
 import sys
@@ -9,14 +10,30 @@ from typing import Any
 
 import pyarrow.parquet as pq
 import pytest
+from PIL import Image
 from typer.testing import CliRunner
 
 from chaos_to_model.cli.app import app
-from chaos_to_model.config import WorkspaceConfig
+from chaos_to_model.config import GeneratorConfig, VetConfig, WorkspaceConfig
 from chaos_to_model.core.digest import digest_of
+from chaos_to_model.core.lineage import Lineage
+from chaos_to_model.core.multimodal import AssetRole
 from chaos_to_model.export.sets import CLOSED_SYSTEM, RL_INSTRUCTION
+from chaos_to_model.store.cas import ObjectStore
+from chaos_to_model.store.rows import (
+    AssetRow,
+    ContextRow,
+    Evidence,
+    Facet,
+    HeadRow,
+    QaPairRow,
+    make_object,
+    utcnow,
+)
+from chaos_to_model.store.tables import TableStore
+from chaos_to_model.synthesis.vet import VetStage
 from chaos_to_model.workspace import Workspace
-from tests.pipeline.helpers import executed
+from tests.pipeline.helpers import executed, inline, run
 from tests.stub_chat import stub_chat
 from tests.synthesis import RECIPES, configure, grounded, synthesis_library
 
@@ -120,7 +137,8 @@ def test_vet_without_a_generator_is_a_usage_error(library: Path) -> None:
     assert shown.exit_code == 2
     output = " ".join(shown.output.split())
     assert "the generator is not ready" in output
-    assert "uncomment serve in c2m.toml" in output
+    expected_cfg = "c2m.toml" if sys.platform == "darwin" else "c2m.linux.toml"
+    assert f"uncomment serve in {expected_cfg}" in output
     assert "fix [generator] in c2m.toml" in output
     assert ("mlx_lm.server" if sys.platform == "darwin" else "scripts.serve_model") in output
     assert Workspace.open(library).vet_report().checks == {}
@@ -163,3 +181,192 @@ def test_vet_asks_the_bulk_generator(library: Path) -> None:
         configure(library, stub, recipes=table + RECIPES)
         assert Workspace.open(library).vet().exit_code == 0
         assert set(stub.calls) == {"stub/bulk"}
+
+
+def test_vet_scopes_visual_and_prose_necessary_to_matching_recipes_in_duckdb(library: Path) -> None:
+    workspace = Workspace.open(library)
+    tables = TableStore(library)
+    ctx_rows = tables.rows("contexts", ContextRow)
+    assert len(ctx_rows) >= 2
+    primary_ctx, partner_ctx = ctx_rows[0], ctx_rows[1]
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), (40, 120, 200)).save(buf, format="PNG")
+    png = buf.getvalue()
+    asset_sha = ObjectStore(library).put_bytes(png)
+    lineage = Lineage(sources=(), steps=())
+    asset_prod = digest_of({"vet_asset": primary_ctx.doc_sha256})
+    asset_row = make_object(
+        AssetRow,
+        producer=asset_prod,
+        lineage=lineage,
+        doc_sha256=primary_ctx.doc_sha256,
+        parse_id=None,
+        anchor="#/pictures/0",
+        role=AssetRole.FIGURE,
+        asset_sha256=asset_sha,
+        parent_page_sha256=None,
+        mime_type="image/png",
+        width=16,
+        height=16,
+        byte_size=len(png),
+        page_no=1,
+        raw_bbox=None,
+        crop_bbox=None,
+        page_width_pt=None,
+        page_height_pt=None,
+        render_dpi=None,
+        caption_text="Figure 1",
+        citing_element_refs=(),
+        structured_html=None,
+        structured_latex=None,
+        structured_table_md=None,
+        svg_source=None,
+        phash64="0123456789abcdef",
+        entropy=4.0,
+        blur_variance=100.0,
+        aspect_ratio=1.0,
+        c2pa_mining_policy="unspecified",
+        effective_rights="allowed",
+    )
+    ctx_with_asset_prod = digest_of({"vet_ctx_asset": primary_ctx.id})
+    ctx_with_asset = primary_ctx.model_copy(
+        update={
+            "id": digest_of({"vet_ctx_id": primary_ctx.id}),
+            "producer": ctx_with_asset_prod,
+            "asset_ids": (asset_sha,),
+        }
+    )
+    quote = primary_ctx.text[: min(40, len(primary_ctx.text))]
+    ev = (Evidence(quote=quote, start=0, end=len(quote)),)
+
+    def _pair(
+        recipe: str,
+        *,
+        facets: tuple[Facet, ...] = (),
+        evidence: tuple[Evidence, ...] = ev,
+        partner: ContextRow | None = None,
+        short: str = "42",
+    ) -> QaPairRow:
+        prod = digest_of({"vet_syn": recipe, "ctx": ctx_with_asset.id})
+        return make_object(
+            QaPairRow,
+            producer=prod,
+            lineage=lineage,
+            recipe=recipe,
+            context_id=ctx_with_asset.id,
+            doc_sha256=ctx_with_asset.doc_sha256,
+            sample=0,
+            facets=facets,
+            question=f"Question for {recipe}?",
+            answer=f"Answer for {recipe} is {short}.",
+            short_answer=short,
+            evidence=evidence,
+            language="en",
+            generator_model="stub/model",
+            revision="unpinned",
+            prompt_id="p" * 64,
+            seed=1,
+            generation_id=digest_of({"vet_gen": recipe}),
+            finish_reason="stop",
+            checks=(),
+            accepted=True,
+            partner_context_id=None if partner is None else partner.id,
+            partner_doc_sha256=None if partner is None else partner.doc_sha256,
+        )
+
+    mixed_pairs = [
+        _pair("qa", facets=(Facet(name="question", value="fact"),)),
+        _pair("bridge", partner=partner_ctx),
+        _pair("solve"),
+        _pair("interleaved_qa", facets=(Facet(name="multimodal", value="interleaved_qa"),)),
+        _pair(
+            "visual_ground",
+            facets=(
+                Facet(name="multimodal", value="visual_ground"),
+                Facet(name="verifier_type", value="bbox_iou"),
+            ),
+            evidence=(),
+            short="[0.1000, 0.2000, 0.5000, 0.6000]",
+        ),
+        _pair(
+            "cross_modal_bridge",
+            facets=(Facet(name="multimodal", value="cross_modal_bridge"),),
+        ),
+        _pair(
+            "visual_solve",
+            facets=(
+                Facet(name="multimodal", value="visual_solve"),
+                Facet(name="verifier_type", value="numeric"),
+            ),
+            evidence=(),
+        ),
+        _pair(
+            "contrastive_abstain",
+            facets=(
+                Facet(name="multimodal", value="contrastive_abstain"),
+                Facet(name="contrastive", value="answerable"),
+            ),
+            evidence=(),
+        ),
+    ]
+    tables.insert_if_absent("assets", [asset_row])
+    tables.insert_if_absent("contexts", [ctx_with_asset])
+    tables.insert_if_absent("qa_pairs", mixed_pairs)
+    tables.upsert_heads(
+        [
+            HeadRow(
+                entity="asset",
+                key=primary_ctx.doc_sha256,
+                producer=asset_prod,
+                run_id="r",
+                updated_at=utcnow(),
+            ),
+            HeadRow(
+                entity="contexts",
+                key=f"{ctx_with_asset.profile}:{ctx_with_asset.doc_sha256}",
+                producer=ctx_with_asset_prod,
+                run_id="r",
+                updated_at=utcnow(),
+            ),
+            *(
+                HeadRow(
+                    entity="synthesis",
+                    key=f"{pair.recipe}:{pair.context_id}",
+                    producer=pair.producer,
+                    run_id="r",
+                    updated_at=utcnow(),
+                )
+                for pair in mixed_pairs
+            ),
+        ]
+    )
+
+    all_checks = VetConfig(
+        checks=("answerable_without", "necessary", "visual_necessary", "prose_necessary", "difficulty_band")
+    )
+    with stub_chat(lambda _: {"content": "I do not know."}) as stub:
+        stage = VetStage(GeneratorConfig(base_url=stub.base_url, model="stub/model"), all_checks)
+        report = run(library, inline(stage))
+    assert report.exit_code == 0
+
+    rows = workspace.sql(
+        'select p.recipe, v."check".name, count(*) '
+        "from current_vettings v join current_qa_pairs p on p.id = v.candidate_id "
+        "where p.context_id = ? group by 1, 2 order by 1, 2",
+        [ctx_with_asset.id],
+    ).fetchall()
+    by_check: dict[str, set[str]] = {}
+    for recipe, check_name, count in rows:
+        assert count == 1
+        by_check.setdefault(str(check_name), set()).add(str(recipe))
+
+    assert by_check["visual_necessary"] == {
+        "interleaved_qa",
+        "visual_ground",
+        "cross_modal_bridge",
+        "visual_solve",
+        "contrastive_abstain",
+    }
+    assert by_check["prose_necessary"] == {"cross_modal_bridge"}
+    assert {"qa", "bridge", "solve"}.isdisjoint(by_check["visual_necessary"])
+    assert {"qa", "bridge", "solve"}.isdisjoint(by_check["prose_necessary"])

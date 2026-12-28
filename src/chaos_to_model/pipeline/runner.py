@@ -125,17 +125,18 @@ class Runner:
                     if interrupted.is_set():
                         notify_interrupt()
                         break
-                    reports.append(
-                        self._run_stage(
-                            stage,
-                            ctx,
-                            interrupted,
-                            notify_interrupt,
-                            retry_failed=retry_failed,
-                            limit=limit,
-                            ready=ready,
-                        )
+                    stage_report = self._run_stage(
+                        stage,
+                        ctx,
+                        interrupted,
+                        notify_interrupt,
+                        retry_failed=retry_failed,
+                        limit=limit,
+                        ready=ready,
                     )
+                    reports.append(stage_report)
+                    if stage_report.tripped:
+                        break
             except BaseException:
                 if reports:
                     try:

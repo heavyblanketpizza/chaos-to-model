@@ -747,3 +747,37 @@ def test_reexport_byte_identical(
     assert files(first.path) == files(again.path)
     assert again.export_id == first.export_id
     assert any(row["metadata"]["described_by"] for row in rows(first))  # type: ignore[index]
+
+
+def test_nothing_selected_omits_zero_duplicate_and_prints_actionable_hints(
+    tmp_path: Path, settings: WorkspaceConfig
+) -> None:
+    # 1. Empty workspace -> "no documents" hint
+    empty_ws = tmp_path / "empty_ws"
+    seed_workspace(empty_ws, {})
+    with pytest.raises(ConfigError, match=r"no documents; check the input folder.*`c2m status`"):
+        Exporter(empty_ws, settings).export("public")
+
+    # 2. Only rights:unknown documents -> c2m rights set hint, no "0 duplicate"
+    unknown_ws = tmp_path / "unknown_ws"
+    seed_workspace(unknown_ws, {"doc": Seed(UNKNOWN)})
+    assert curate(unknown_ws, settings).exit_code == 0
+    with pytest.raises(ConfigError) as exc_rights:
+        Exporter(unknown_ws, settings).export("public")
+    assert "0 duplicate" not in str(exc_rights.value)
+    assert "1 rights:unknown" in str(exc_rights.value)
+    assert "c2m rights set DOC --status ... --evidence ..." in str(exc_rights.value)
+
+    # 3. Only too_short documents -> min_chars hint, no "0 duplicate"
+    short_ws = tmp_path / "short_ws"
+    doc = seed_workspace(short_ws, {"tiny": Seed(native("Too short text."))})["tiny"]
+    assert_rights(short_ws, doc, RightsStatus.PUBLIC_DOMAIN)
+    assert curate(short_ws, settings).exit_code == 0
+    with pytest.raises(ConfigError) as exc_short:
+        Exporter(short_ws, settings).export("quick")
+    assert "0 duplicate" not in str(exc_short.value)
+    assert "1 too_short" in str(exc_short.value)
+    assert "min_chars" in str(exc_short.value)
+    assert "[exports.quick]" in str(exc_short.value)
+    selection = select_documents(connect(TableStore(short_ws)), settings.exports["quick"])
+    assert "duplicate" not in selection.excluded

@@ -1,4 +1,5 @@
 import json
+import shlex
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing
@@ -88,7 +89,14 @@ class MetadataReport:
     restored: int
 
 
-def describe_window(settings: DescribeConfig) -> int:
+def _search_command(root: Path | None = None) -> str:
+    from chaos_to_model.adapters.serving import resolve_serve  # noqa: PLC0415
+
+    resolved = resolve_serve(("sidecar/search.sh",), root or Path.cwd())
+    return shlex.join(resolved) if resolved is not None else "sidecar/search.sh"
+
+
+def describe_window(settings: DescribeConfig, *, root: Path | None = None) -> int:
     ready, detail, window = chat_http.probe_model(settings.base_url, settings.model)
     if not ready:
         raise ConfigError(
@@ -99,14 +107,15 @@ def describe_window(settings: DescribeConfig) -> int:
         with closing(search(settings)) as web:
             ready, detail = web.probe()
         if not ready:
+            search_cmd = _search_command(root)
             raise ConfigError(
-                f'web search is not ready: {detail}; run sidecar/search.sh, or set search = "off" under '
+                f'web search is not ready: {detail}; run {search_cmd}, or set search = "off" under '
                 "[describe.web] in c2m.toml"
             )
     return min(settings.context_tokens, window or settings.context_tokens)
 
 
-def describe_checks(settings: DescribeConfig) -> list[tuple[str, bool, str]]:
+def describe_checks(settings: DescribeConfig, *, root: Path | None = None) -> list[tuple[str, bool, str]]:
     ok, detail, window = chat_http.probe_model(settings.base_url, settings.model)
     if window is not None:
         detail = f"{detail}; context {min(settings.context_tokens, window)} tokens"
@@ -114,9 +123,8 @@ def describe_checks(settings: DescribeConfig) -> list[tuple[str, bool, str]]:
     if settings.web.search != "off":
         with closing(search(settings)) as web:
             ok, detail = web.probe()
-        checks.append(
-            ("search (optional)", ok, detail if ok else f"{detail}; start it with sidecar/search.sh")
-        )
+        search_cmd = _search_command(root)
+        checks.append(("search (optional)", ok, detail if ok else f"{detail}; start it with {search_cmd}"))
     return checks
 
 

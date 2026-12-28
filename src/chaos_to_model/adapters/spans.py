@@ -13,7 +13,10 @@ PROMPT_LANGUAGES: Mapping[str, str] = MappingProxyType(
     {**{code: code for code in ("en", "de", "fr", "es", "it", "pl", "hu")}, "zh-Hans": "cn", "zh-Hant": "cn"}
 )
 
-_EXTRA = "the span checker needs the spans extra: run `uv sync --extra spans`, or set [spans] enabled = false"
+_EXTRA = (
+    "the span checker needs the spans extra: run `uv sync --extra spans --frozen`, "
+    "or set [spans] enabled = false"
+)
 
 
 @dataclass(frozen=True, slots=True)
