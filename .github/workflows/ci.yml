@@ -33,8 +33,14 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0 fonts-nanum fonts-dejavu-core
       - run: uv sync --frozen --extra cpu
       - run: make check
+        env:
+          UV_NO_SYNC: "1"
       - run: make audit
+        env:
+          UV_NO_SYNC: "1"
       - run: make advisories
+        env:
+          UV_NO_SYNC: "1"
 
   macos:
     name: macOS, on demand - lint, types, layers, tests, licenses
@@ -51,7 +57,11 @@ jobs:
           prune-cache: true
       - run: uv sync --frozen
       - run: make check
+        env:
+          UV_NO_SYNC: "1"
       - run: make audit
+        env:
+          UV_NO_SYNC: "1"
 
   docling:
     name: macOS, on demand - Docling tier and exit gate
@@ -73,3 +83,5 @@ jobs:
           key: docling-models-${{ hashFiles('uv.lock') }}
           restore-keys: docling-models-
       - run: make test-docling
+        env:
+          UV_NO_SYNC: "1"
