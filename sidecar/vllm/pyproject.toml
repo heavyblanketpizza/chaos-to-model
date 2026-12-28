@@ -3,7 +3,7 @@ name = "c2m-sidecar-vllm"
 version = "0.1.0"
 description = "Isolated model server for chaos-to-model on Linux/CUDA: vLLM serves the OCR readers, the describer, and the teacher over an OpenAI-compatible API."
 requires-python = ">=3.13,<3.14"
-dependencies = ["vllm==0.34.0"]
+dependencies = ["vllm==0.36.0"]
 
 [tool.uv]
 package = false

@@ -35,7 +35,7 @@ dependencies = [
     "pyobjc-framework-naturallanguage>=12.2.2; sys_platform == 'darwin'",
     "pyobjc-framework-vision>=12.2; sys_platform == 'darwin'",
     "pyopenssl>=26.0.0",
-    "pypdf>=6.21.4,<7",
+    "pypdf>=7.2.0,<8",
     "pypdfium2>=5.14,<6",
     "pytz>=2025.2",
     "rfc8785==0.1.4",
