@@ -7,7 +7,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_version() -> None:
-    assert chaos_to_model.__version__ == "0.1.0"
+    assert chaos_to_model.__version__ == "0.1.1"
 
 
 def test_packaging_metadata_and_linux_extras_are_clean() -> None:

@@ -1,5 +1,3 @@
-"""Workspace snapshot loader for the Grand Signal Deck Live TUI."""
-
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from importlib.metadata import PackageNotFoundError, version
@@ -60,8 +58,6 @@ PAGED_MEDIA_TYPES: frozenset[str] = frozenset({"pdf", "jpeg", "png", "tiff", "we
 
 @dataclass(frozen=True, slots=True)
 class DeckCheck:
-    """One deterministic recipe or provenance check shown in the CHECKS panel."""
-
     name: str
     passed: bool
     detail: str | None = None
@@ -69,8 +65,6 @@ class DeckCheck:
 
 @dataclass(frozen=True, slots=True)
 class DeckJudge:
-    """Judge consensus state (or unjudged status) shown in the JUDGE panel."""
-
     model: str
     verdict: str
     passed_votes: int
@@ -81,8 +75,6 @@ class DeckJudge:
 
 @dataclass(frozen=True, slots=True)
 class DeckHop:
-    """One provenance chain hop shown in the LINEAGE panel."""
-
     name: str
     target: str
     payload: str
@@ -92,23 +84,19 @@ class DeckHop:
 
 @dataclass(frozen=True, slots=True)
 class DeckElement:
-    """One page layout element with coordinates in page points (`0..width_pt`, `0..height_pt`)."""
-
     ref: str
     label: str
     text: str
-    left: float
-    top: float
-    right: float
-    bottom: float
+    left_pt: float
+    top_pt: float
+    right_pt: float
+    bottom_pt: float
     active: bool = False
     tag: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class DeckVisualProof:
-    """Visual figure/plate evidence metadata and optional CAS image path."""
-
     ref: str
     asset_sha256: str
     size_str: str
@@ -123,8 +111,6 @@ class DeckVisualProof:
 
 @dataclass(frozen=True, slots=True)
 class DeckTextProof:
-    """Verbatim text evidence metadata anchored to a page element when available."""
-
     ref: str
     quote: str
     span_str: str
@@ -137,8 +123,6 @@ class DeckTextProof:
 
 @dataclass(frozen=True, slots=True)
 class DeckSnapshot:
-    """Complete universal domain snapshot driving Grand Signal Deck Live on any workspace row."""
-
     table: str
     row_id: str
     row_full: str
@@ -234,8 +218,6 @@ class _QaContext:
 
 
 class DeckShowInput(Protocol):
-    """Structural view of `Workspace.show()` results consumed by `build_deck_snapshot`."""
-
     @property
     def table(self) -> str: ...
     @property
@@ -255,7 +237,6 @@ def build_deck_snapshot(
     *,
     signer_fingerprint: str | None = None,
 ) -> DeckSnapshot:
-    """Build a universal `DeckSnapshot` for any row returned by `Workspace.show()`."""
     doc_sha = _resolve_doc_sha(shown.row)
     doc = _load_doc_context(con, doc_sha, shown.paths)
     signed, signer = _resolve_signer(con, doc_sha, signer_fingerprint)
@@ -793,10 +774,10 @@ def _load_page_elements(
                 ref=str(ref),
                 label=str(label or "text"),
                 text=_clean_line(str(text or "")),
-                left=float(bbox["l"]),
-                top=float(bbox["t"]),
-                right=float(bbox["r"]),
-                bottom=float(bbox["b"]),
+                left_pt=float(bbox["l"]),
+                top_pt=float(bbox["t"]),
+                right_pt=float(bbox["r"]),
+                bottom_pt=float(bbox["b"]),
             )
         )
     if parsed:
@@ -824,10 +805,10 @@ def _synthesize_epub_elements(
                 ref=primary.anchor,
                 label="picture",
                 text=primary.caption or f"plate {primary.width}{_TIMES}{primary.height}",
-                left=margin,
-                top=top_y,
-                right=width_pt - margin,
-                bottom=pic_bottom,
+                left_pt=margin,
+                top_pt=top_y,
+                right_pt=width_pt - margin,
+                bottom_pt=pic_bottom,
             )
         )
         top_y = pic_bottom + height_pt * 0.04
@@ -859,10 +840,10 @@ def _synthesize_epub_elements(
                 ref=ref,
                 label=label,
                 text=text,
-                left=margin,
-                top=y0,
-                right=width_pt - margin,
-                bottom=max(y0 + 12.0, y1),
+                left_pt=margin,
+                top_pt=y0,
+                right_pt=width_pt - margin,
+                bottom_pt=max(y0 + 12.0, y1),
             )
         )
     return tuple(out)
@@ -879,7 +860,7 @@ def _build_visual_proof(
     primary = assets[0]
     match = next((el for el in elements if el.ref == primary.anchor), None)
     if match is not None:
-        left, top, right, bottom = match.left, match.top, match.right, match.bottom
+        left, top, right, bottom = match.left_pt, match.top_pt, match.right_pt, match.bottom_pt
     elif primary.raw_bbox is not None:
         left = float(primary.raw_bbox["l"]) * width_pt
         top = float(primary.raw_bbox["t"]) * height_pt
@@ -932,9 +913,11 @@ def _build_text_proof(
 
     matched = _match_quote_element(quote, elements)
     if matched is not None:
-        box_str = f"{matched.left:.0f},{matched.top:.0f}→{matched.right:.0f},{matched.bottom:.0f} pt"
-        y_frac = max(0.05, min(0.95, ((matched.top + matched.bottom) / 2.0) / max(1.0, height_pt)))
-        y0_frac, y1_frac = _clamp_y_span(matched.top, matched.bottom, height_pt)
+        box_str = (
+            f"{matched.left_pt:.0f},{matched.top_pt:.0f}→{matched.right_pt:.0f},{matched.bottom_pt:.0f} pt"
+        )
+        y_frac = max(0.05, min(0.95, ((matched.top_pt + matched.bottom_pt) / 2.0) / max(1.0, height_pt)))
+        y0_frac, y1_frac = _clamp_y_span(matched.top_pt, matched.bottom_pt, height_pt)
         return DeckTextProof(
             ref=matched.ref,
             quote=quote,
@@ -1261,4 +1244,4 @@ def _pkg_version() -> str:
     try:
         return version("chaos-to-model")
     except PackageNotFoundError:
-        return "0.1.0"
+        return "0.1.1"

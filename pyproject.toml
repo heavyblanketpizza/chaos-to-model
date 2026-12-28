@@ -1,6 +1,6 @@
 [project]
 name = "chaos-to-model"
-version = "0.1.0"
+version = "0.1.1"
 description = "Turn a messy folder of documents into lineage-carrying tables for dataset synthesis, on Apple Silicon or a Linux GPU pod."
 readme = "README.md"
 license = "Apache-2.0"
@@ -188,7 +188,13 @@ include = [
 fail_under = 90
 show_missing = true
 skip_covered = true
-exclude_also = ["if TYPE_CHECKING:", "@overload", "raise NotImplementedError", "\\.\\.\\."]
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "@overload",
+    "raise NotImplementedError",
+    "\\.\\.\\.",
+    'if __name__ == "__main__":',
+]
 
 [tool.importlinter]
 root_package = "chaos_to_model"

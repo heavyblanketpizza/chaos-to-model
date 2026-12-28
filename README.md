@@ -216,7 +216,7 @@ Global flags accepted before any subcommand: `-w, --workspace PATH` (target a wo
 
 ## Where it stands
 
-Honest snapshot as of 21 December 2026.
+Honest snapshot as of 28 December 2026.
 
 - **Works end to end on macOS and Linux.** Every stage from ingest through signed export and inspection runs with crash-safe resume across all 16 formats. The Four-Act Cassette Deck and Signal Deck terminal view runs live with inline previews, raster scan previews (`PNG`, `JPEG`, `TIFF`, `WebP`), and Unicode wireframes. Seven text recipes run out of the box, and six vision recipes are ready in `c2m.toml`. Vetting (`c2m vet`), cross-family judging (`c2m judge`), and signed exports for `mlx-vlm`, `trl`, `verl`, and `openai` with text and image leak checks all work today. Verified across Korean, English, and French on Apple Silicon (M3 Max) and end to end on Ubuntu 24.04 NVIDIA RTX 4090 (all 30 raw files, 2,811 PDF pages, 6,878 extracted assets, 6.55M characters, signed export, and verified manifest), as well as on RunPod GPU pods with Gemma 4 and Qwen4 for writing, vetting, and grading.
 - **No OS sandbox on Linux.** The parser sandbox uses macOS Seatbelt. New Linux workspaces disable it explicitly in `c2m.toml` (`[sandbox] enabled = false`), and `c2m doctor` reports an unconfined-workers warning.

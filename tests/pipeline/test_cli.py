@@ -314,7 +314,7 @@ def test_no_sandbox_is_recorded_on_the_run_and_doctor_calls_it_out(library: Path
 def test_version() -> None:
     result = runner.invoke(app, ["--version"])
     assert result.exit_code == 0
-    assert "0.1.0" in result.output
+    assert "0.1.1" in result.output
 
 
 ESSAY = native(
