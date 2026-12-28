@@ -4,7 +4,7 @@ import signal
 import socket
 import sys
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from pathlib import Path
 
 import pytest
@@ -67,9 +67,9 @@ def pages(root: Path) -> list[int]:
 
 
 def attempts(target: str) -> dict[str, str]:
-    def attempt(action: object) -> str:
+    def attempt(action: Callable[[], object]) -> str:
         try:
-            action()  # pyright: ignore[reportCallIssue]
+            action()
         except OSError as error:
             return errno.errorcode.get(error.errno or 0, type(error).__name__)
         return "ok"

@@ -1,5 +1,3 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import io
 import json
 import shutil
@@ -8,7 +6,6 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-import pyarrow.parquet as pq
 import pytest
 from PIL import Image
 from typer.testing import CliRunner
@@ -36,6 +33,7 @@ from chaos_to_model.workspace import Workspace
 from tests.pipeline.helpers import executed, inline, run
 from tests.stub_chat import stub_chat
 from tests.synthesis import RECIPES, configure, grounded, synthesis_library
+from tests.typed import parquet_rows, sql_relation
 
 type Responder = Callable[[Mapping[str, Any]], dict[str, Any]]
 
@@ -76,8 +74,9 @@ def library(synthesized: Path, tmp_path: Path) -> Path:
 
 
 def short_answers(workspace: Workspace) -> dict[str, str]:
-    found = workspace.sql(
-        "select question, short_answer from current_qa_pairs where accepted and short_answer is not null"
+    found = sql_relation(
+        workspace,
+        "select question, short_answer from current_qa_pairs where accepted and short_answer is not null",
     )
     return dict(found.fetchall())
 
@@ -85,9 +84,10 @@ def short_answers(workspace: Workspace) -> dict[str, str]:
 def test_vet_asks_each_check_once_and_an_export_keeps_failed_pairs_out_of_rl_training(library: Path) -> None:
     workspace = Workspace.open(library)
     answers = short_answers(workspace)
-    titled = workspace.sql(
+    titled = sql_relation(
+        workspace,
         "select count(*) from current_qa_pairs p join document_metadata m using (doc_sha256) "
-        "where p.accepted and p.short_answer is not null and m.title is not null"
+        "where p.accepted and p.short_answer is not null and m.title is not null",
     ).fetchone()
     with stub_chat(scripted(answers)) as stub:
         workspace = configure(library, stub, recipes=RECIPES)
@@ -100,9 +100,9 @@ def test_vet_asks_each_check_once_and_an_export_keeps_failed_pairs_out_of_rl_tra
     assert report.checks["necessary"][0] == len(answers)
     expected = sum(chosen(question, "necessary") for question in answers)
     assert report.failed("necessary") == expected
-    meta = pq.read_table(after.path / "sft" / "meta.parquet").to_pylist()
+    meta = parquet_rows(after.path / "sft" / "meta.parquet")
     assert {row["necessary"] for row in meta if row["variant"] == "answer"} >= {True, False}
-    rl = pq.read_table(after.path / "rl" / "meta.parquet").to_pylist()
+    rl = parquet_rows(after.path / "rl" / "meta.parquet")
     withheld = [
         row for row in rl if row["split"] == "train" and (row["trivial"] or row["necessary"] is False)
     ]
@@ -158,11 +158,12 @@ def test_a_corrected_title_asks_answerable_without_again_and_nothing_else(librar
     with stub_chat(scripted(answers)) as stub:
         workspace = configure(library, stub, recipes=RECIPES)
         workspace.vet()
-        doc, pairs = workspace.sql(
+        doc, pairs = sql_relation(
+            workspace,
             "select p.doc_sha256, count(*) from current_qa_pairs p "
             "join document_metadata m using (doc_sha256) "
             "where p.accepted and p.short_answer is not null and m.title is not null "
-            "group by 1 order by 1 limit 1"
+            "group by 1 order by 1 limit 1",
         ).fetchone() or ("", 0)
         workspace.set_metadata(doc, title="A Corrected Title", note="checked by a test", write=False)
         asked = stub.calls["stub/model"]
@@ -349,7 +350,8 @@ def test_vet_scopes_visual_and_prose_necessary_to_matching_recipes_in_duckdb(lib
         report = run(library, inline(stage))
     assert report.exit_code == 0
 
-    rows = workspace.sql(
+    rows = sql_relation(
+        workspace,
         'select p.recipe, v."check".name, count(*) '
         "from current_vettings v join current_qa_pairs p on p.id = v.candidate_id "
         "where p.context_id = ? group by 1, 2 order by 1, 2",

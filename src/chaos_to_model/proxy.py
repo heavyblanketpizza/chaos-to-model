@@ -1,5 +1,3 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import hashlib
 import inspect
 import json
@@ -13,6 +11,7 @@ from math import ceil, fsum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 from pydantic import Field, ValidationError
 
@@ -249,7 +248,7 @@ class Proxy:
         self._student = student
 
     def run(self, directory: Path, on_progress: Progress | None = None) -> RunResult:
-        found = self._export(directory)
+        found = self.load_export(directory)
         config = self._config.proxy
         if self._student is not None:
             student: Student[Any] = self._student
@@ -373,7 +372,7 @@ class Proxy:
             questions=tuple(scored),
         )
 
-    def _export(self, directory: Path) -> _Export:
+    def load_export(self, directory: Path) -> _Export:
         verification = Exporter(self._root, self._config).verify(directory)
         try:
             manifest = Manifest.model_validate_json((directory / MANIFEST).read_bytes())
@@ -579,7 +578,7 @@ def contaminated(train: Sequence[Any], questions: Sequence[Question]) -> set[str
         window
         for row in train
         for message in _train_messages(row)
-        for text in _said(message)
+        for text in said_texts(message)
         for window in _windows(text)
     }
     return {
@@ -589,12 +588,13 @@ def contaminated(train: Sequence[Any], questions: Sequence[Question]) -> set[str
     }
 
 
-def _train_messages(row: Any) -> "Sequence[Message]":  # noqa: ANN401
+type _TrainEntry = Sequence[Message] | Mapping[str, Any]
+
+
+def _train_messages(row: _TrainEntry) -> "Sequence[Message]":
     if isinstance(row, Mapping):
         return cast("Sequence[Message]", row.get("messages", ()))
-    if isinstance(row, Sequence) and not isinstance(row, str | bytes):
-        return cast("Sequence[Message]", row)
-    return ()
+    return row
 
 
 def _windows(text: str) -> Iterable[str]:
@@ -602,19 +602,26 @@ def _windows(text: str) -> Iterable[str]:
     return (key[i : i + WINDOW] for i in range(len(key) - WINDOW + 1))
 
 
-def _content_text(content: Any) -> str:  # noqa: ANN401
+def _parquet_table(path: Path, columns: list[str] | None = None) -> pa.Table:
+    read = cast("Callable[..., pa.Table]", pq.read_table)
+    return read(path) if columns is None else read(path, columns=columns)
+
+
+def _content_text(content: object) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return "\n".join(
-            str(part.get("text", ""))
-            for part in content
-            if isinstance(part, Mapping) and part.get("type") == "text"
-        )
+        parts: list[str] = []
+        for part in cast("list[object]", content):
+            if isinstance(part, Mapping):
+                entry = cast("Mapping[str, object]", part)
+                if entry.get("type") == "text":
+                    parts.append(str(entry.get("text", "")))
+        return "\n".join(parts)
     return str(content or "")
 
 
-def _said(message: "Message") -> list[str]:
+def said_texts(message: "Message") -> list[str]:
     content = _content_text(message["content"])
     if message["role"] == "user":
         return list(filter(None, parts(content)))
@@ -777,7 +784,7 @@ def _blind_delta(
 
 
 def _facts(sidecar: Path) -> dict[str, dict[str, Any]]:
-    records = pq.read_table(sidecar, columns=["id", "qa_ids", "work_ids", "split"]).to_pylist()
+    records = _parquet_table(sidecar, columns=["id", "qa_ids", "work_ids", "split"]).to_pylist()
     return {record["id"]: record for record in records}
 
 
@@ -856,14 +863,14 @@ def _load_questions(  # noqa: PLR0913
             "have no rl rows (whole works are held out by [cluster] splits)"
         )
     opened = {
-        str(row["id"]): _question(
+        str(row["id"]): question_from_row(
             row, _row_facts(row, facts, default_split=split), trl=trl, directory=directory
         )
         for split, row in rl_rows
     }
     opened.update(
         {
-            str(row["id"]): _question(
+            str(row["id"]): question_from_row(
                 row,
                 _row_facts(row, facts, default_split="test"),
                 trl=trl,
@@ -881,7 +888,7 @@ def _load_questions(  # noqa: PLR0913
         base = opened.get(str(row["of"]))
         if base is not None:
             questions.append(
-                _question(
+                question_from_row(
                     row,
                     _row_facts(row, facts, default_split=base.split, fallback=base),
                     trl=trl,
@@ -906,7 +913,7 @@ def _read_rows(directory: Path, path: str | None, listed: Mapping[str, ExportFil
         return []
     target = directory / path
     if path.endswith(".parquet"):
-        return list(pq.read_table(target).to_pylist())
+        return list(_parquet_table(target).to_pylist())
     return [json.loads(line) for line in target.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
@@ -921,35 +928,41 @@ def score_multimodal_reply(reply: str, answer: str, *, verifier_type: str = "exa
 def _normalize_message(message: Mapping[str, Any]) -> dict[str, Any]:
     content = message.get("content")
     if isinstance(content, list):
-        cleaned = [
-            {k: v for k, v in part.items() if v is not None} if isinstance(part, Mapping) else part
-            for part in content
+        cleaned: list[Any] = [
+            {k: v for k, v in cast("Mapping[str, Any]", part).items() if v is not None}
+            if isinstance(part, Mapping)
+            else part
+            for part in cast("list[Any]", content)
         ]
         return {**message, "content": cleaned}
     return dict(message)
 
 
-def _parse_messages(raw: Any) -> list[dict[str, Any]] | None:  # noqa: ANN401
+def _parse_messages(raw: object) -> list[dict[str, Any]] | None:
     if isinstance(raw, list):
-        return [_normalize_message(item) for item in raw if isinstance(item, Mapping)]
+        return [
+            _normalize_message(cast("Mapping[str, Any]", item))
+            for item in cast("list[object]", raw)
+            if isinstance(item, Mapping)
+        ]
     if isinstance(raw, str):
         stripped = raw.strip()
         if stripped.startswith("["):
             try:
-                parsed = json.loads(stripped)
+                parsed: object = json.loads(stripped)
             except ValueError:
                 return None
-            if isinstance(parsed, list) and all(
-                isinstance(item, Mapping) and "role" in item for item in parsed
-            ):
-                return [_normalize_message(item) for item in parsed]
+            if isinstance(parsed, list):
+                items = cast("list[object]", parsed)
+                if all(isinstance(item, Mapping) and "role" in item for item in items):
+                    return [_normalize_message(cast("Mapping[str, Any]", item)) for item in items]
     return None
 
 
 _URI_PREFIXES = ("data:", "http://", "https://")
 
 
-def _image_url_paths(raw: Any) -> Iterator[str]:  # noqa: ANN401
+def _image_url_paths(raw: object) -> Iterator[str]:
     messages = _parse_messages(raw)
     if not messages:
         return
@@ -957,30 +970,34 @@ def _image_url_paths(raw: Any) -> Iterator[str]:  # noqa: ANN401
         content = message.get("content")
         if not isinstance(content, list):
             continue
-        for part in content:
-            if not isinstance(part, Mapping) or part.get("type") != "image_url":
+        for part in cast("list[Any]", content):
+            if not isinstance(part, Mapping):
                 continue
-            image_url = part.get("image_url")
+            part_map = cast("Mapping[str, Any]", part)
+            if part_map.get("type") != "image_url":
+                continue
+            image_url = part_map.get("image_url")
             if isinstance(image_url, Mapping):
-                url = image_url.get("url")
+                url = cast("Mapping[str, Any]", image_url).get("url")
                 if isinstance(url, str) and url and not url.strip().lower().startswith(_URI_PREFIXES):
                     yield url
 
 
-def _extract_images(row: Mapping[str, Any], directory: Path | None = None) -> tuple[bytes, ...]:  # noqa: C901, PLR0912
+def extract_images(row: Mapping[str, Any], directory: Path | None = None) -> tuple[bytes, ...]:  # noqa: C901, PLR0912
     resolved: list[bytes] = []
-    raw = row.get("images")
+    raw: Any = row.get("images")
     if raw:
-        items: Sequence[Any] = raw if isinstance(raw, list | tuple) else (raw,)
+        items: Sequence[Any] = cast("Sequence[Any]", raw) if isinstance(raw, list | tuple) else (raw,)
         for item in items:
             if isinstance(item, bytes | bytearray | memoryview):
-                resolved.append(bytes(item))
+                resolved.append(bytes(cast("bytes | bytearray | memoryview[Any]", item)))
             elif isinstance(item, Mapping):
-                payload = item.get("bytes")
+                entry = cast("Mapping[str, Any]", item)
+                payload = entry.get("bytes")
                 if isinstance(payload, bytes | bytearray | memoryview):
-                    resolved.append(bytes(payload))
-                elif isinstance(item.get("path"), str) and directory is not None:
-                    candidate = directory / str(item["path"])
+                    resolved.append(bytes(cast("bytes | bytearray | memoryview[Any]", payload)))
+                elif isinstance(entry.get("path"), str) and directory is not None:
+                    candidate = directory / str(entry["path"])
                     if candidate.is_file():
                         resolved.append(candidate.read_bytes())
             elif isinstance(item, str) and directory is not None:
@@ -991,7 +1008,7 @@ def _extract_images(row: Mapping[str, Any], directory: Path | None = None) -> tu
         sources: list[Any] = [row.get("messages"), row.get("prompt")]
         nested = row.get("input")
         if isinstance(nested, Mapping):
-            sources.append(nested.get("messages"))
+            sources.append(cast("Mapping[str, Any]", nested).get("messages"))
         for source in sources:
             for rel in _image_url_paths(source):
                 candidate = directory / rel
@@ -1006,13 +1023,13 @@ def _verifier_type(row: Mapping[str, Any]) -> str:
         return value
     extra = row.get("extra_info")
     if isinstance(extra, Mapping):
-        nested = extra.get("verifier_type")
+        nested = cast("Mapping[str, Any]", extra).get("verifier_type")
         if isinstance(nested, str) and nested:
             return nested
     return "exact"
 
 
-def _conversation(row: Mapping[str, Any], *, trl: bool) -> "list[Message]":
+def conversation(row: Mapping[str, Any], *, trl: bool) -> "list[Message]":
     if "prompt" in row and "completion" in row:
         prompt_msgs = _parse_messages(row.get("prompt")) or list(row["prompt"])
         completion_msgs = _parse_messages(row.get("completion")) or list(row["completion"])
@@ -1023,13 +1040,13 @@ def _conversation(row: Mapping[str, Any], *, trl: bool) -> "list[Message]":
     return [*row["prompt"], *row["completion"]]
 
 
-def _train_row(row: Mapping[str, Any], *, trl: bool, directory: Path | None = None) -> Any:  # noqa: ANN401
-    messages = _conversation(row, trl=trl)
-    images = _extract_images(row, directory)
+def _train_row(row: Mapping[str, Any], *, trl: bool, directory: Path | None = None) -> _TrainEntry:
+    messages = conversation(row, trl=trl)
+    images = extract_images(row, directory)
     return {"messages": messages, "images": images} if images else messages
 
 
-def _train_sort_key(entry: Any) -> str:  # noqa: ANN401
+def _train_sort_key(entry: _TrainEntry) -> str:
     if isinstance(entry, Mapping):
         return digest_of(
             {
@@ -1040,7 +1057,7 @@ def _train_sort_key(entry: Any) -> str:  # noqa: ANN401
     return digest_of(entry)
 
 
-def _question(  # noqa: PLR0913
+def question_from_row(  # noqa: PLR0913
     row: Mapping[str, Any],
     facts: Mapping[str, Any],
     *,
@@ -1061,7 +1078,7 @@ def _question(  # noqa: PLR0913
     if raw_answer is None and isinstance(row.get("reward_model"), Mapping):
         raw_answer = row["reward_model"].get("ground_truth", "")
     answer = str(raw_answer)
-    images = _extract_images(row, directory)
+    images = extract_images(row, directory)
     vtype = _verifier_type(row)
     user_msg = next((msg for msg in reversed(messages) if msg.get("role") == "user"), messages[-1])
     passage, question = parts(_content_text(user_msg["content"]))

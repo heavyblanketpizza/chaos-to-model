@@ -1,0 +1,46 @@
+import ctypes
+from typing import Any
+
+FPDF_ERR_PASSWORD: int
+FPDF_ERR_SECURITY: int
+FPDF_PAGEOBJ_PATH: int
+FPDF_PAGEOBJ_IMAGE: int
+FPDF_PAGEOBJ_FORM: int
+
+class FS_RECTF(ctypes.Structure):
+    left: float
+    top: float
+    right: float
+    bottom: float
+
+class FS_MATRIX(ctypes.Structure):
+    a: float
+    b: float
+    c: float
+    d: float
+    e: float
+    f: float
+
+def FPDF_GetDocPermissions(document: Any) -> int: ...
+def FPDFText_IsGenerated(text_page: Any, index: int) -> int: ...
+def FPDFText_GetUnicode(text_page: Any, index: int) -> int: ...
+def FPDFText_GetLooseCharBox(text_page: Any, index: int, rect: FS_RECTF) -> int: ...
+def FPDFText_GetTextObject(text_page: Any, index: int) -> Any: ...
+def FPDFTextObj_GetTextRenderMode(text_object: Any) -> int: ...
+def FPDFText_GetCharBox(
+    text_page: Any,
+    index: int,
+    left: ctypes.c_double,
+    right: ctypes.c_double,
+    bottom: ctypes.c_double,
+    top: ctypes.c_double,
+) -> int: ...
+def FPDFPage_CountObjects(page: Any) -> int: ...
+def FPDFPage_GetObject(page: Any, index: int) -> Any: ...
+def FPDFPageObj_GetType(page_object: Any) -> int: ...
+def FPDFPageObj_GetBounds(
+    page_object: Any, left: Any, bottom: Any, right: Any, top: Any
+) -> int: ...
+def FPDFPageObj_GetMatrix(page_object: Any, matrix: Any) -> int: ...
+def FPDFFormObj_CountObjects(form_object: Any) -> int: ...
+def FPDFFormObj_GetObject(form_object: Any, index: int) -> Any: ...

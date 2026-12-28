@@ -1,6 +1,3 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-# pyright: reportAttributeAccessIssue=false, reportMissingImports=false
-
 import NaturalLanguage
 
 from chaos_to_model.store.rows import LanguageScore

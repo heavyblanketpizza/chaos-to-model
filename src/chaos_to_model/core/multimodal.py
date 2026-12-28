@@ -38,8 +38,6 @@ class AssetRole(StrEnum):
 
 
 class NormBBox(Frozen):
-    """Canonical top-left bounding box normalized to [0.0, 1.0]."""
-
     l: float  # noqa: E741
     t: float
     r: float
@@ -77,15 +75,12 @@ class NormBBox(Frozen):
         )
 
     def to_1000(self) -> tuple[int, int, int, int]:
-        """Project to [0, 1000] integer coordinates (Qwen3-VL, Gemma 4)."""
         return (round(self.l * 1000), round(self.t * 1000), round(self.r * 1000), round(self.b * 1000))
 
     def to_500(self) -> tuple[int, int, int, int]:
-        """Project to [0, 500] discrete coordinates (DocLang / Granite-Docling)."""
         return (round(self.l * 500), round(self.t * 500), round(self.r * 500), round(self.b * 500))
 
     def to_pixels(self, width: int, height: int) -> tuple[int, int, int, int]:
-        """Project to pixel coordinates for cropping or pixel-space trainers (Qwen2.5-VL)."""
         left = min(max(0, round(self.l * width)), max(0, width - 1))
         top = min(max(0, round(self.t * height)), max(0, height - 1))
         right = min(width, max(left + 1, round(self.r * width)))
@@ -105,8 +100,6 @@ class NormBBox(Frozen):
 
 
 class Segment(Frozen):
-    """Arrow-storable tagged segment representing ordered prose or a native visual asset."""
-
     kind: Literal["text", "asset"]
     text: str | None = None
     element_ref: str | None = None
@@ -157,8 +150,6 @@ def asset_segment(
 
 
 class VisualEvidence(Frozen):
-    """Visual grounding citation pointing to an extracted asset and optional region or point."""
-
     asset_sha256: str
     bbox: NormBBox | None = None
     point_xy: tuple[float, float] | None = None
@@ -184,7 +175,6 @@ def strictest_policy(doc_policy: MiningPolicy, asset_policy: MiningPolicy) -> Mi
 
 
 def citation_targets(text: str) -> tuple[tuple[str, str], ...]:
-    """Extract normalized (kind, number) callouts such as ('figure', '3') or ('table', '2')."""
     found: dict[tuple[str, str], None] = {}
     for kind, pattern in _CITATION_PATTERNS:
         for match in pattern.finditer(text):
@@ -193,7 +183,6 @@ def citation_targets(text: str) -> tuple[tuple[str, str], ...]:
 
 
 def estimated_image_tokens(width: int, height: int, *, patch: int = 32) -> int:
-    """Estimate vision tokens using merged-patch NaViT sizing (32 px default for Qwen3-VL/Gemma 4)."""
     if width <= 0 or height <= 0 or patch <= 0:
         return 0
     return math.ceil(width / patch) * math.ceil(height / patch)

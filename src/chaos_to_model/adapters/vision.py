@@ -1,6 +1,3 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-# pyright: reportAttributeAccessIssue=false, reportMissingImports=false
-
 import io
 from collections.abc import Sequence
 
@@ -41,13 +38,13 @@ def supported_languages() -> tuple[str, ...]:
     return tuple(str(language) for language in languages)
 
 
-def _request() -> object:
+def _request() -> Vision.VNRecognizeTextRequest:
     request = Vision.VNRecognizeTextRequest.alloc().init()
     request.setRecognitionLevel_(_ACCURATE)
     return request
 
 
-def _line(observation: object) -> OcrLine:
+def _line(observation: Vision.VNRecognizedTextObservation) -> OcrLine:
     candidate = observation.topCandidates_(1)[0]
     box = observation.boundingBox()
     return OcrLine(

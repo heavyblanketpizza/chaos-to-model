@@ -1,20 +1,14 @@
-# pyright: reportUnknownMemberType=false, reportPrivateImportUsage=false
-
 import io
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-from docling_core.types.doc import (
-    BoundingBox,
-    ContentLayer,
-    CoordOrigin,
-    DocItemLabel,
-    DoclingDocument,
-    PictureItem,
-    ProvenanceItem,
-    Size,
-)
+from docling_core.types.doc.base import BoundingBox, CoordOrigin, Size
+from docling_core.types.doc.common.content_layer import ContentLayer
+from docling_core.types.doc.common.reference import ProvenanceItem
+from docling_core.types.doc.document import DoclingDocument
+from docling_core.types.doc.items.picture.picture import PictureItem
+from docling_core.types.doc.labels import DocItemLabel
 from pikepdf import Pdf
 from PIL import Image, ImageDraw, ImageFont
 from reportlab.lib.pagesizes import A4

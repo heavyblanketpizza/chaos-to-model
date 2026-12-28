@@ -1,5 +1,3 @@
-"""Data-driven Signal Deck choreography plans and CJK-safe transition renderer."""
-
 from __future__ import annotations
 
 import functools
@@ -391,8 +389,6 @@ class _VoidGlyph:
 
 @dataclass(frozen=True, slots=True)
 class RetractSpec:
-    """Source panel retraction into Tokyo Night background along a receding hairline."""
-
     rect: Rect
     start: float
     length: float
@@ -403,8 +399,6 @@ class RetractSpec:
 
 @dataclass(frozen=True, slots=True)
 class BridgeSpec:
-    """Horizontal spectrum bulkhead bridge with hollow `◈` diamond endcaps."""
-
     row: int
     col_start: int
     col_end: int
@@ -418,8 +412,6 @@ class BridgeSpec:
 
 @dataclass(frozen=True, slots=True)
 class TileItem:
-    """Single phosphor tile trajectory along a cubic Bezier arc."""
-
     src: tuple[float, float]
     ctrl1: tuple[float, float]
     ctrl2: tuple[float, float]
@@ -436,8 +428,6 @@ class TileItem:
 
 @dataclass(frozen=True, slots=True)
 class TileCascadeSpec:
-    """Wave of cubic-Bezier phosphor tiles sweeping between source and target bays."""
-
     name: str
     tiles: tuple[TileItem, ...]
     arrive_frac: float = _TILE_ARRIVE_FRAC
@@ -459,8 +449,6 @@ class TileCascadeSpec:
 
 @dataclass(frozen=True, slots=True)
 class OrganGlideSpec:
-    """Living deck organ gliding or morphing from a source rect into a destination rect."""
-
     name: str
     src_rect: Rect
     dst_rect: Rect
@@ -477,8 +465,6 @@ class OrganGlideSpec:
 
 @dataclass(frozen=True, slots=True)
 class BayRevealSpec:
-    """Destination bay perimeter plot and interior materialization schedule."""
-
     rect: Rect
     start: float
     length: float
@@ -496,8 +482,6 @@ class BayRevealSpec:
 
 @dataclass(frozen=True, slots=True)
 class TransitionPlan:
-    """Declarative choreography schedule executed by `run_transition`."""
-
     name: str
     duration: float
     width: int
@@ -1686,7 +1670,6 @@ def _opening_bays(layout: CassetteLayout) -> tuple[BayRevealSpec, ...]:
 
 @functools.lru_cache(maxsize=8)
 def opening_to_cassette_plan(width: int, height: int, *, banner_rect: Rect) -> TransitionPlan:
-    """Build the Act 1 Boss Cabinet to Act 3 Cassette Deck choreography plan."""
     layout = build_cassette_layout(width, height)
     clamped_banner = _clamp_rect(banner_rect, layout.width, layout.height)
     deck_x, deck_y, deck_w, _ = layout.deck
@@ -1919,7 +1902,6 @@ def _cassette_to_show_organs(cas: CassetteLayout, show: DeckLayout) -> tuple[Org
 
 @functools.lru_cache(maxsize=8)
 def cassette_to_show_plan(width: int, height: int) -> TransitionPlan:
-    """Build the Act 3 Cassette Deck to Act 4 Grand Signal Deck Show choreography plan."""
     cas = build_cassette_layout(width, height)
     show = build_layout(width, height)
     rail_x, _, rail_w, _ = show.crown_rail
@@ -2304,8 +2286,6 @@ def _paint_opening_deck_unfold(
         dh, max(_OPEN_DECK_MIN_VIS_H, round(_OPEN_DECK_MIN_VIS_H + (dh - _OPEN_DECK_MIN_VIS_H) * deck_k))
     )
     deck_alpha = min(1.0, 0.55 + 0.45 * deck_k)
-    # Early in unfold (ref 8.58s), lift the cassette's Braille reels + FFT directly below the bulkhead,
-    # then glide smoothly down into the full DECK bay revealing the SIDE A header and lower trapezoid.
     core_shift = -round((1.0 - deck_k) * _OPEN_DECK_SHIFT_MAX)
     if core_shift == 0:
         _copy_rect_fade(out, new, (dx, dy, dw, vis_dh), deck_alpha)
@@ -2550,7 +2530,6 @@ def _verify_bays(geom: _VerifyTargetGeom, dur: float) -> tuple[BayRevealSpec, ..
 
 @functools.lru_cache(maxsize=16)
 def provenance_seal_cascade_plan(width: int, height: int, *, source: VerifySource = "show") -> TransitionPlan:
-    """Build the Act 6 Show or Cassette -> Verify Architectural Provenance Seal Cascade plan."""
     w = max(1, width)
     h = max(1, height)
     geom = _verify_target_geom(w, h)
@@ -3085,12 +3064,6 @@ def run_transition(
     *,
     ltr: bool = True,
 ) -> cv.DeckCanvas:
-    """Render one CJK-safe frame of `plan` from `old` to `new` at normalized `progress` in `[0, 1]`.
-
-    Clamps `progress` safely, returns an exact copy of `old` (or blank `pal.BG` when `old is None`)
-    at `progress <= 0.0`, returns an exact copy of `new` at `progress >= 1.0`, and never mutates
-    either input canvas.
-    """
     width, height = new.width, new.height
     has_old = old is not None and old.width == width and old.height == height
     src_old = old if has_old and old is not None else cv.DeckCanvas(width, height, fill_bg=pal.BG)
@@ -3120,11 +3093,6 @@ def ledger_tile_cascade(
     *,
     ltr: bool = True,
 ) -> cv.DeckCanvas:
-    """Composite `old` -> `new` via **Ledger Tile Cascade** at `progress` in `[0, 1]`.
-
-    Endpoints are bit-exact: `progress <= 0.0` yields pure `old` (or blank Tokyo Night `BG`
-    canvas when `old is None`), and `progress >= 1.0` returns `new` untouched with `slots` intact.
-    """
     if progress >= 1.0:
         return new
     plan = _ledger_cascade_plan(new.width, new.height)

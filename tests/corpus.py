@@ -1,13 +1,25 @@
-# pyright: reportUnknownMemberType=false
-
+import html
+import json
 import sys
+import textwrap
 import zipfile
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 
+import c2pa
+import docx as python_docx
+import pypdfium2 as pdfium
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from odfdo import Document, DrawPage, Frame, Header, Paragraph, Table
 from PIL import ExifTags, Image, ImageDraw, ImageFont
 from reportlab.lib.pagesizes import A4
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
 
 OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
@@ -59,7 +71,7 @@ def hidden_text_pdf(path: Path) -> Path:
 
 def slugged_pdf(path: Path) -> Path:
     document = canvas.Canvas(str(path), pagesize=A4)
-    document.setCropBox((36, 36, A4[0] - 36, A4[1] - 36))  # pyright: ignore[reportUnknownMemberType]
+    document.setCropBox((36, 36, A4[0] - 36, A4[1] - 36))
     document.setFont("Helvetica", 12)
     document.drawString(72, 750, "Chapter One")
     document.drawString(72, 732, "This is a born-digital paragraph with real text.")
@@ -91,7 +103,7 @@ def scanned_pdf(path: Path, lines: list[str] | None = None) -> Path:
     image_path = path.with_suffix(".scan.png")
     scan_image(lines).save(image_path, format="PNG")
     document = canvas.Canvas(str(path), pagesize=A4)
-    document.drawImage(str(image_path), 0, 0, width=A4[0], height=A4[1])  # pyright: ignore[reportUnknownMemberType]
+    document.drawImage(str(image_path), 0, 0, width=A4[0], height=A4[1])
     document.showPage()
     document.save()
     image_path.unlink()
@@ -139,8 +151,6 @@ def epub(path: Path, *, rights: bool = False, encryption: str | None = None, met
 
 
 def docx(path: Path, paragraphs: list[str] | None = None) -> Path:
-    import docx as python_docx  # noqa: PLC0415
-
     document = python_docx.Document()
     document.add_heading("Quarterly Notes", level=1)
     for paragraph in paragraphs or ["A Word paragraph about optical character recognition."]:
@@ -168,8 +178,9 @@ def odt(path: Path) -> Path:
 def odp(path: Path) -> Path:
     document = Document("presentation")
     page = DrawPage("page1", name="Opening")
+    text_frame = cast("Callable[..., Frame]", Frame.text_frame)
     page.append(
-        Frame.text_frame("The first slide speaks of presses.", size=("20cm", "3cm"), position=("1cm", "1cm"))
+        text_frame("The first slide speaks of presses.", size=("20cm", "3cm"), position=("1cm", "1cm"))
     )
     document.body.append(page)
     document.save(path)
@@ -179,8 +190,9 @@ def odp(path: Path) -> Path:
 def ods(path: Path) -> Path:
     document = Document("spreadsheet")
     table = Table("Ledger")
-    table.set_value("A1", "Crates")
-    table.set_value("B1", 40)
+    set_value = cast("Callable[[str, Any], None]", table.set_value)
+    set_value("A1", "Crates")
+    set_value("B1", 40)
     document.body.append(table)
     document.save(path)
     return path
@@ -225,11 +237,9 @@ def page_crossing_pdf(path: Path, *, foot: str, head: str) -> Path:
 
 
 def zero_area_pdf(path: Path) -> Path:
-    import pypdfium2 as pdfium  # noqa: PLC0415
-
     document = pdfium.PdfDocument.new()
-    document.new_page(0, 0)  # pyright: ignore[reportUnknownMemberType]
-    document.save(str(path))  # pyright: ignore[reportUnknownMemberType]
+    document.new_page(0, 0)
+    document.save(str(path))
     document.close()
     return path
 
@@ -302,7 +312,7 @@ def scanned_pages(path: Path, count: int) -> Path:
     for number in range(1, count + 1):
         image_path = path.with_suffix(f".{number}.png")
         scan_image([f"Scanned page number {number}.", "The quick brown fox jumps."]).save(image_path)
-        document.drawImage(str(image_path), 0, 0, width=A4[0], height=A4[1])  # pyright: ignore[reportUnknownMemberType]
+        document.drawImage(str(image_path), 0, 0, width=A4[0], height=A4[1])
         document.showPage()
         image_path.unlink()
     document.save()
@@ -320,11 +330,8 @@ MULTILINGUAL_FONTS = (
 
 
 def multilingual_pdf(path: Path) -> Path:
-    from reportlab.pdfbase import pdfmetrics  # noqa: PLC0415
-    from reportlab.pdfbase.ttfonts import TTFont  # noqa: PLC0415
-
     for name, file in MULTILINGUAL_FONTS.items():
-        pdfmetrics.registerFont(TTFont(name, file))  # pyright: ignore[reportUnknownMemberType]
+        pdfmetrics.registerFont(TTFont(name, file))
     latin_hangul, arabic = next(iter(MULTILINGUAL_FONTS)), list(MULTILINGUAL_FONTS)[-1]
     document = canvas.Canvas(str(path), pagesize=A4)
     lines = [
@@ -347,7 +354,7 @@ def mixed_pdf(path: Path) -> Path:
     document.setFont("Helvetica", 12)
     document.drawString(72, 780, "A born-digital first page.")
     document.showPage()
-    document.drawImage(str(image_path), 0, 0, width=A4[0], height=A4[1])  # pyright: ignore[reportUnknownMemberType]
+    document.drawImage(str(image_path), 0, 0, width=A4[0], height=A4[1])
     document.showPage()
     document.save()
     image_path.unlink()
@@ -451,15 +458,6 @@ _DIGITAL_CAPTURE = "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCaptur
 
 
 def c2pa_signed_jpeg(path: Path, entries: dict[str, str]) -> Path:
-    import json  # noqa: PLC0415
-    from datetime import UTC, datetime, timedelta  # noqa: PLC0415
-
-    import c2pa  # noqa: PLC0415
-    from cryptography import x509  # noqa: PLC0415
-    from cryptography.hazmat.primitives import hashes, serialization  # noqa: PLC0415
-    from cryptography.hazmat.primitives.asymmetric import ec  # noqa: PLC0415
-    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID  # noqa: PLC0415
-
     def name(common: str) -> x509.Name:
         return x509.Name(
             [
@@ -579,8 +577,6 @@ BOOK: list[Section] = [
 
 
 def epub_book(path: Path, sections: list[Section], *, title: str = "On Presses") -> Path:
-    import html  # noqa: PLC0415
-
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr(
             zipfile.ZipInfo("mimetype"), "application/epub+zip", compress_type=zipfile.ZIP_STORED
@@ -613,8 +609,6 @@ def epub_book(path: Path, sections: list[Section], *, title: str = "On Presses")
 
 
 def pdf_book(path: Path, sections: list[Section]) -> Path:
-    import textwrap  # noqa: PLC0415
-
     document = canvas.Canvas(str(path), pagesize=A4)
     for heading, paragraphs in sections:
         y = 780.0

@@ -1,12 +1,9 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-# pyright: reportMissingTypeStubs=false
-
 import functools
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib.metadata import version
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -15,7 +12,7 @@ from chaos_to_model.core.digest import canonical_json
 from chaos_to_model.store.rows import LinearFeatures
 
 if TYPE_CHECKING:
-    from sklearn.feature_extraction.text import HashingVectorizer
+    from sklearn.feature_extraction.text import HashingVectorizer, SparseMatrix
 
 MIN_SCORE = 0.0
 MAX_SCORE = 5.0
@@ -28,7 +25,7 @@ def library() -> str:
     return f"scikit-learn {version('scikit-learn')}"
 
 
-def _matrix(features: LinearFeatures, texts: Sequence[str]) -> Any:  # noqa: ANN401
+def _matrix(features: LinearFeatures, texts: Sequence[str]) -> "SparseMatrix":
     return _vectorizer(
         features.ngram_min, features.ngram_max, features.n_features, lowercase=features.lowercase
     ).transform(list(texts))
@@ -77,10 +74,13 @@ class LinearScorer:
     def from_bytes(cls, data: bytes) -> "LinearScorer":
         head, separator, body = data.partition(b"\n")
         try:
-            header = json.loads(head)
+            raw_header: Any = json.loads(head)
         except (json.JSONDecodeError, UnicodeDecodeError) as error:
             raise ValueError("not quality classifier weights: no JSON header") from error
-        if not separator or not isinstance(header, dict) or header.get("format") != _FORMAT:
+        if not separator or not isinstance(raw_header, dict):
+            raise ValueError(f"not quality classifier weights in {_FORMAT}")
+        header = cast("dict[str, Any]", raw_header)
+        if header.get("format") != _FORMAT:
             raise ValueError(f"not quality classifier weights in {_FORMAT}")
         features = LinearFeatures.model_validate(header["features"])
         coef = np.frombuffer(body, dtype=_DTYPE)

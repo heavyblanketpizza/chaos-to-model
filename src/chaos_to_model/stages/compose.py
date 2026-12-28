@@ -128,14 +128,9 @@ def build_blocks(  # noqa: PLR0913
     assets: Sequence[AssetRow] = (),
     include_page_assets: bool = False,
 ) -> list[BlockDraft]:
-    tabs = thumb_tabs(elements, widths or {})
-    read = {(row.parse_id, row.anchor) for row in figures if row.part == "data"}
-    kinds = {
-        (row.parse_id, row.anchor): row.kind
-        for row in figures
-        if row.kind not in _DATA_KINDS or (row.parse_id, row.anchor) in read
-    }
-    order = _in_reading_order(elements, tabs, kinds, figures, assets, include_page_assets=include_page_assets)
+    order = _in_reading_order(
+        elements, widths or {}, figures, assets, include_page_assets=include_page_assets
+    )
     drafts = [
         first if isinstance(first, BlockDraft) else _item_block(cast("list[ElementRow]", [first, *rest]))
         for _, (first, *rest) in groupby(order, key=_item_of)
@@ -178,17 +173,10 @@ class _AssetIndex:
         return self._unscoped.get(anchor)
 
 
-def _in_reading_order(  # noqa: C901, PLR0912, PLR0913
-    elements: Sequence[ElementRow],
-    tabs: frozenset[str],
-    kinds: Mapping[tuple[str, str], FigureKind],
+def _index_figure_drafts(
     figures: Sequence[FigureRow],
-    assets: Sequence[AssetRow] = (),
-    *,
-    include_page_assets: bool = False,
-) -> list[ElementRow | BlockDraft]:
-    index = _AssetIndex(assets)
-    page_assets = index.page_assets
+    index: _AssetIndex,
+) -> tuple[defaultdict[int, list[BlockDraft]], defaultdict[tuple[str, str, int | None], list[BlockDraft]]]:
     anchored: defaultdict[tuple[str, str, int | None], list[BlockDraft]] = defaultdict(list)
     pages: defaultdict[int, list[BlockDraft]] = defaultdict(list)
     for row in sorted(figures, key=lambda row: (row.parse_id, row.anchor, row.part != "description")):
@@ -211,34 +199,47 @@ def _in_reading_order(  # noqa: C901, PLR0912, PLR0913
             pages[row.page_no].append(draft)
         else:
             anchored[row.parse_id, row.anchor, row.page_no].append(draft)
-    order: list[ElementRow | BlockDraft] = []
-    emitted_assets: set[str] = set()
-    for element in elements:
-        if element.page_no is not None:
-            for page in sorted(page for page in pages if page < element.page_no):
-                order.extend(pages.pop(page))
-            for page in sorted(page for page in page_assets if page < element.page_no):
-                order.extend(_asset_block(asset) for asset in page_assets.pop(page))
-        if _admitted(element, kinds) and element.id not in tabs:
-            order.append(element)
-        if element.label == _PICTURE:
-            matched = index.match(element.parse_id, element.self_ref, element.page_no)
-            if matched is not None and matched.id not in emitted_assets:
-                emitted_assets.add(matched.id)
-                order.append(_asset_block(matched, element_id=element.id))
-            elif drafts := (
-                anchored.pop((element.parse_id, element.self_ref, element.page_no), ())
-                or (
-                    anchored.pop((element.parse_id, element.self_ref, None), ())
-                    if element.page_no is not None
-                    else ()
-                )
-            ):
-                order.extend(replace(draft, element_ids=(element.id,)) for draft in drafts)
-    for page in sorted(pages):
-        order.extend(pages[page])
-    for page in sorted(page_assets):
-        order.extend(_asset_block(asset) for asset in page_assets[page])
+    return pages, anchored
+
+
+def _flush_before(
+    page_no: int,
+    pages: defaultdict[int, list[BlockDraft]],
+    page_assets: defaultdict[int, list[AssetRow]],
+    order: list[ElementRow | BlockDraft],
+) -> None:
+    for page in sorted(page for page in pages if page < page_no):
+        order.extend(pages.pop(page))
+    for page in sorted(page for page in page_assets if page < page_no):
+        order.extend(_asset_block(asset) for asset in page_assets.pop(page))
+
+
+def _append_picture_item(
+    element: ElementRow,
+    index: _AssetIndex,
+    anchored: defaultdict[tuple[str, str, int | None], list[BlockDraft]],
+    emitted_assets: set[str],
+    order: list[ElementRow | BlockDraft],
+) -> None:
+    matched = index.match(element.parse_id, element.self_ref, element.page_no)
+    if matched is not None and matched.id not in emitted_assets:
+        emitted_assets.add(matched.id)
+        order.append(_asset_block(matched, element_id=element.id))
+        return
+    drafts = anchored.pop((element.parse_id, element.self_ref, element.page_no), ()) or (
+        anchored.pop((element.parse_id, element.self_ref, None), ()) if element.page_no is not None else ()
+    )
+    if drafts:
+        order.extend(replace(draft, element_ids=(element.id,)) for draft in drafts)
+
+
+def _append_trailing_assets(
+    assets: Sequence[AssetRow],
+    emitted_assets: set[str],
+    *,
+    include_page_assets: bool,
+    order: list[ElementRow | BlockDraft],
+) -> None:
     for asset in assets:
         if (
             asset.role is not AssetRole.PAGE
@@ -253,6 +254,40 @@ def _in_reading_order(  # noqa: C901, PLR0912, PLR0913
             if asset.role is AssetRole.PAGE and asset.id not in emitted_assets:
                 emitted_assets.add(asset.id)
                 order.append(_asset_block(asset))
+
+
+def _in_reading_order(
+    elements: Sequence[ElementRow],
+    widths: Mapping[tuple[str, int], float],
+    figures: Sequence[FigureRow],
+    assets: Sequence[AssetRow] = (),
+    *,
+    include_page_assets: bool = False,
+) -> list[ElementRow | BlockDraft]:
+    tabs = thumb_tabs(elements, widths)
+    read = {(row.parse_id, row.anchor) for row in figures if row.part == "data"}
+    kinds = {
+        (row.parse_id, row.anchor): row.kind
+        for row in figures
+        if row.kind not in _DATA_KINDS or (row.parse_id, row.anchor) in read
+    }
+    index = _AssetIndex(assets)
+    page_assets = index.page_assets
+    pages, anchored = _index_figure_drafts(figures, index)
+    order: list[ElementRow | BlockDraft] = []
+    emitted_assets: set[str] = set()
+    for element in elements:
+        if element.page_no is not None:
+            _flush_before(element.page_no, pages, page_assets, order)
+        if _admitted(element, kinds) and element.id not in tabs:
+            order.append(element)
+        if element.label == _PICTURE:
+            _append_picture_item(element, index, anchored, emitted_assets, order)
+    for page in sorted(pages):
+        order.extend(pages[page])
+    for page in sorted(page_assets):
+        order.extend(_asset_block(asset) for asset in page_assets[page])
+    _append_trailing_assets(assets, emitted_assets, include_page_assets=include_page_assets, order=order)
     return order
 
 

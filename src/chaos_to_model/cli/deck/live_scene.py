@@ -1,5 +1,3 @@
-"""Live Pipeline Execution Grand Signal Deck renderer (`c2m make`, `c2m run`, `synthesize`, `judge`)."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -55,8 +53,6 @@ _LEDGER_ROWS = 7
 
 @dataclass(frozen=True, slots=True)
 class LiveStageState:
-    """Progress snapshot for one pipeline stage inside an active live run."""
-
     name: str
     done: int
     total: int
@@ -67,8 +63,6 @@ class LiveStageState:
 
 @dataclass(frozen=True, slots=True)
 class LiveDeckState:
-    """Immutable snapshot passed into `render_live()` at each animation tick."""
-
     command: str
     active_stage: str
     stages: tuple[LiveStageState, ...]
@@ -79,7 +73,6 @@ class LiveDeckState:
 
 
 def rail_index_for(stage_name: str) -> int:
-    """Map a real stage name (including prefixed names like `1/2 train`) to rail index `0..16`."""
     tail = stage_name.strip().lower().rsplit(" ", 1)[-1]
     if tail in STAGE_TO_RAIL:
         return STAGE_TO_RAIL[tail]
@@ -102,7 +95,6 @@ class _LiveFrame:
 
 
 def render_live(state: LiveDeckState, *, width: int = 120) -> cv.DeckCanvas:
-    """Render the compact 15-row in-place **Grand Signal Deck Live** pipeline monitor."""
     w = max(LIVE_MIN_W, min(width, LIVE_MAX_W))
     scr = cv.DeckCanvas(w, LIVE_HEIGHT, fill_bg=pal.BG)
     active = _find_active(state)

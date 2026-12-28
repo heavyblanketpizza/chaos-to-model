@@ -1,30 +1,35 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-# pyright: reportIncompatibleVariableOverride=false, reportUnknownParameterType=false, reportMissingParameterType=false
-
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import ClassVar, Literal
+from typing import ClassVar, cast
 
 from docling.datamodel.accelerator_options import AcceleratorOptions
-from docling.datamodel.pipeline_options import OcrMacOptions, OcrMode
+from docling.datamodel.pipeline_options import OcrMacOptions, OcrMode, OcrOptions
 from docling.models.base_ocr_model import BaseOcrModel
 from docling.models.factories import get_ocr_factory
 from docling.models.stages.ocr.ocr_mac_model import OcrMacModel
 from PIL import Image
+from pydantic import ConfigDict, Field
 
 from chaos_to_model.adapters.ocr import recognize, supported_languages
 
 
-class VisionAutoOcrOptions(OcrMacOptions):
-    kind: ClassVar[Literal["c2m_vision_auto"]] = "c2m_vision_auto"
+class _AutoOcrOptions(OcrOptions):
+    lang: list[str] = Field(default_factory=lambda: ["en-US", "es-ES", "fr-FR", "de-DE"])
+    recognition: str = "accurate"
+    framework: str = "vision"
+    model_config = ConfigDict(extra="forbid")
 
 
-class RapidAutoOcrOptions(OcrMacOptions):
-    kind: ClassVar[Literal["c2m_rapid_auto"]] = "c2m_rapid_auto"
+class VisionAutoOcrOptions(_AutoOcrOptions):
+    kind: ClassVar[str] = "c2m_vision_auto"
 
 
-class _Reader:
+class RapidAutoOcrOptions(_AutoOcrOptions):
+    kind: ClassVar[str] = "c2m_rapid_auto"
+
+
+class OcrReader:
     def __init__(
         self,
         image: Image.Image | str,
@@ -57,10 +62,10 @@ class VisionAutoOcrModel(OcrMacModel):
         super().__init__(
             enabled=enabled,
             artifacts_path=artifacts_path,
-            options=options,
+            options=cast("OcrMacOptions", options),
             accelerator_options=accelerator_options,
         )
-        self.reader_RIL = _Reader
+        self.reader_RIL = OcrReader
 
     @classmethod
     def get_options_type(cls) -> type[VisionAutoOcrOptions]:
@@ -82,19 +87,19 @@ class RapidAutoOcrModel(OcrMacModel):
             options=options,
             accelerator_options=accelerator_options,
         )
-        self.options: RapidAutoOcrOptions = options
+        self.options = cast("OcrMacOptions", options)
         self.scale = options.scale
         self._vision_languages: list[str] = list(supported_languages()) if enabled else []
         self._native_codes: list[str] = self.resolve_ocr_languages() if enabled else []
-        self.reader_RIL = _Reader
+        self.reader_RIL = OcrReader
 
     @classmethod
     def get_options_type(cls) -> type[RapidAutoOcrOptions]:
         return RapidAutoOcrOptions
 
 
-def ocr_options(languages: Sequence[str], *, full_page: bool, scale: float) -> OcrMacOptions:
-    kind = VisionAutoOcrOptions if sys.platform == "darwin" else RapidAutoOcrOptions
+def ocr_options(languages: Sequence[str], *, full_page: bool, scale: float) -> OcrOptions:
+    kind: type[_AutoOcrOptions] = VisionAutoOcrOptions if sys.platform == "darwin" else RapidAutoOcrOptions
     return kind(lang=list(languages), mode=OcrMode.FULL_PAGE if full_page else OcrMode.DEFAULT, scale=scale)
 
 

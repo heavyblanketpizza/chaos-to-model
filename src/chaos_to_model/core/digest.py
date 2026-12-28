@@ -2,7 +2,7 @@ import hashlib
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import NewType, cast
+from typing import NewType, TypeIs, cast
 
 import rfc8785
 from pydantic import BaseModel
@@ -37,22 +37,26 @@ def sha256_file(path: Path, chunk: int = 1 << 20) -> Digest:
     return Digest(hasher.hexdigest())
 
 
+def _is_mapping(value: object) -> TypeIs[Mapping[object, object]]:
+    return isinstance(value, Mapping)
+
+
+def _is_sequence(value: object) -> TypeIs[list[object] | tuple[object, ...]]:
+    return isinstance(value, list | tuple)
+
+
 def _jsonable(value: object) -> JSONValue:
-    match value:
-        case BaseModel():
-            return cast("dict[str, JSONValue]", value.model_dump(mode="json"))
-        case Mapping():
-            items: Mapping[object, object] = value  # pyright: ignore[reportUnknownVariableType]
-            mapping: dict[str, JSONValue] = {}
-            for key, item in items.items():
-                if not isinstance(key, str):
-                    raise TypeError("value has no canonical JSON form: mapping keys must be strings")
-                mapping[key] = _jsonable(item)
-            return mapping
-        case list() | tuple():
-            sequence: list[object] | tuple[object, ...] = value  # pyright: ignore[reportUnknownVariableType]
-            return [_jsonable(item) for item in sequence]
-        case str() | int() | float() | bool() | None:
-            return value
-        case _:
-            raise TypeError(f"value has no canonical JSON form: unsupported type {type(value).__name__}")
+    if isinstance(value, BaseModel):
+        return cast("dict[str, JSONValue]", value.model_dump(mode="json"))
+    if _is_mapping(value):
+        mapping: dict[str, JSONValue] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError("value has no canonical JSON form: mapping keys must be strings")
+            mapping[key] = _jsonable(item)
+        return mapping
+    if _is_sequence(value):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, str | int | float | bool) or value is None:
+        return value
+    raise TypeError(f"value has no canonical JSON form: unsupported type {type(value).__name__}")

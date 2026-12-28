@@ -3,7 +3,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
 from itertools import chain, zip_longest
-from typing import ClassVar
+from typing import ClassVar, NamedTuple
 
 from chaos_to_model.adapters.engine import LANGUAGE
 from chaos_to_model.adapters.generator import ImageAttachment
@@ -46,7 +46,7 @@ from chaos_to_model.store.rows import (
 from chaos_to_model.store.tables import quote
 from chaos_to_model.synthesis.checks import Verifier
 from chaos_to_model.synthesis.contexts import Partners, partner_passages
-from chaos_to_model.synthesis.memo import Memo, Replies
+from chaos_to_model.synthesis.memo import Memo, Replies, ReplyStore
 from chaos_to_model.synthesis.prompts import PROMPT_VERSION
 from chaos_to_model.synthesis.recipes import (
     Ask,
@@ -73,13 +73,17 @@ _MULTIMODAL_RECIPES = (
 )
 
 
-def recipe_requirements(recipe: Recipe) -> tuple[bool, bool]:
-    """Return ``(requires_assets, requires_text)`` for a synthesis recipe."""
+class RecipeRequirements(NamedTuple):
+    assets: bool
+    text: bool
+
+
+def recipe_requirements(recipe: Recipe) -> RecipeRequirements:
     if isinstance(recipe, CrossModalBridgeRecipe):
-        return True, True
+        return RecipeRequirements(assets=True, text=True)
     if isinstance(recipe, _MULTIMODAL_RECIPES):
-        return True, False
-    return False, True
+        return RecipeRequirements(assets=True, text=False)
+    return RecipeRequirements(assets=False, text=True)
 
 
 class SynthesizePlan(Frozen):
@@ -125,9 +129,13 @@ class SynthesizeStage:
             session=partial(serving, self.used()),
         )
         self._verifier = Verifier(language=language, regions=pii.phone_regions)
-        self._replies = {served(model): Replies(model) for model in models}
+        self._replies: dict[str, ReplyStore] = {served(model): Replies(model) for model in models}
         self._pools: dict[str, Partners] = {}
         self._pools_lock = threading.Lock()
+
+    def use_replies(self, replies: ReplyStore) -> None:
+        for key in list(self._replies):
+            self._replies[key] = replies
 
     def partners(self, ctx: StageContext, source: str) -> Partners:
         with self._pools_lock:

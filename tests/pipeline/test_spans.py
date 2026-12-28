@@ -18,6 +18,7 @@ from chaos_to_model.workspace import Workspace
 from tests.pipeline.helpers import executed
 from tests.stub_chat import ChatStub, stub_chat
 from tests.synthesis import RECIPES, configure, grounded, synthesis_library
+from tests.typed import sql_relation
 
 GENERATOR, CHECKER, JUDGE = "stub/model", "stub/spans", "stub/judge"
 MODELS = (GENERATOR, CHECKER, JUDGE)
@@ -65,7 +66,9 @@ def library(curated: Path, tmp_path: Path) -> Path:
 
 
 def pairs(workspace: Workspace) -> list[dict[str, Any]]:
-    found = workspace.sql("select id, language, answer, accepted, checks from current_qa_pairs order by id")
+    found = sql_relation(
+        workspace, "select id, language, answer, accepted, checks from current_qa_pairs order by id"
+    )
     return found.to_arrow_table().to_pylist()
 
 
@@ -110,10 +113,14 @@ def test_a_flagged_pair_fails_spans_and_the_judge_never_sees_it(library: Path) -
                 assert check["detail"] == f"unsupported_addition: {first}"
         rejected = {pair["id"] for pair in checked if not pair["accepted"]}
         assert rejected, "some pairs are flagged"
-        stored = workspace.sql("select count(*) from t_generations where model = 'stub/spans@unpinned'")
+        stored = sql_relation(
+            workspace, "select count(*) from t_generations where model = 'stub/spans@unpinned'"
+        )
         assert stored.fetchone() == (stub.calls[CHECKER],)
         assert executed(workspace.judge())["judge"] == sum(pair["accepted"] for pair in found)
-        judged = {pair for (pair,) in workspace.sql("select pair_id from current_judgments").fetchall()}
+        judged = {
+            pair for (pair,) in sql_relation(workspace, "select pair_id from current_judgments").fetchall()
+        }
         assert not judged & rejected
 
 
@@ -190,7 +197,9 @@ def test_a_second_opinion_confirms_a_flag_before_a_pair_fails(
     assert all(pair["accepted"] for pair in overruled)
     assert all(str((spans_check(pair) or {})["detail"]).startswith("hhem 0.10; ") for pair in flags)
     assert len(hhem.asked) == len({(premise, answer) for premise, answer in hhem.asked}), "each asked once"
-    stored = workspace.sql("select content from t_generations where model = ?", [config.label]).fetchall()
+    stored = sql_relation(
+        workspace, "select content from t_generations where model = ?", [config.label]
+    ).fetchall()
     assert sorted(json.loads(content)["score"] for (content,) in stored) == sorted(
         supports(answer) for _, answer in hhem.asked
     )

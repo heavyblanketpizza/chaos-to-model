@@ -1,7 +1,6 @@
-# pyright: reportUnknownMemberType=false
-
 import io
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from typing import cast
 
 from pikepdf import Array, Dictionary, Encryption, Name, ObjectStreamMode, Pdf, Stream
 from reportlab.lib.pagesizes import A4
@@ -107,14 +106,16 @@ def _packet(xmp: str | None, *, pdfa: bool) -> str | None:
 
 
 def _metadata_stream(pdf: Pdf, packet: str) -> Stream:
-    stream = pdf.make_stream(packet.encode())
+    make_stream = cast("Callable[[bytes], Stream]", pdf.make_stream)
+    stream = make_stream(packet.encode())
     stream.Type = Name.Metadata
     stream.Subtype = Name.XML
     return stream
 
 
 def _add_image(pdf: Pdf, packet: str) -> None:
-    image = pdf.make_stream(b"\xff\xff\xff")
+    make_stream = cast("Callable[[bytes], Stream]", pdf.make_stream)
+    image = make_stream(b"\xff\xff\xff")
     image.Type = Name.XObject
     image.Subtype = Name.Image
     image.Width = image.Height = 1

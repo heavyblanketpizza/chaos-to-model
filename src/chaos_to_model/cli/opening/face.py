@@ -1,5 +1,3 @@
-"""Quarter-block retro-arcade display faces for the Signal Deck Boss Cabinet opening."""
-
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -8,8 +6,6 @@ QUARTERS = " ▘▝▀▖▌▞▛▗▚▐▜▄▙▟█"
 
 @dataclass(frozen=True, slots=True)
 class GlyphCell:
-    """One inked character cell inside a rendered word."""
-
     row: int
     col: int
     char: str
@@ -192,7 +188,6 @@ def word_cells(
     *,
     gap: int = 1,
 ) -> tuple[GlyphCell, ...]:
-    """Return every inked cell of `text` laid out in `face` starting at `(row, col)`."""
     cells: list[GlyphCell] = []
     cursor = col
     for index, letter in enumerate(text):

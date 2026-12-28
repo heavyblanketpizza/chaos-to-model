@@ -13,6 +13,7 @@ from chaos_to_model.adapters.page_image import (
     png_of,
     render_page_image,
 )
+from chaos_to_model.adapters.pdfium import Box
 from chaos_to_model.adapters.sniff import MediaType
 from tests import corpus, figures
 from tests.figures import BLUE, ILLUSTRATION, RED
@@ -21,10 +22,21 @@ from tests.pdfs import turned_pdf
 A4_WIDTH, A4_HEIGHT = 595.2756, 841.8898
 
 
-def shown(path: Path, media: MediaType, page: int = 1, **options: object) -> PageImage:
-    settings: dict[str, object] = {"dpi": 72.0, "max_side": 4000, "crop": None} | options
-    rendered = render_page_image(path, media, page, **settings)  # pyright: ignore[reportArgumentType]
-    return page_image_of(rendered.model_dump(mode="json"), max_side=int(str(settings["max_side"])))
+def shown(
+    path: Path,
+    media: MediaType,
+    page: int = 1,
+    *,
+    dpi: float = 72.0,
+    max_side: int = 4000,
+) -> PageImage:
+    rendered = render_page_image(path, media, page, dpi=dpi, max_side=max_side)
+    return page_image_of(rendered.model_dump(mode="json"), max_side=max_side)
+
+
+def shown_crop(path: Path, media: MediaType, crop: Box, *, max_side: int = 4000) -> PageImage:
+    rendered = render_page_image(path, media, 1, dpi=72.0, max_side=max_side, crop=crop)
+    return page_image_of(rendered.model_dump(mode="json"), max_side=max_side)
 
 
 def image(page: PageImage) -> Image.Image:
@@ -72,7 +84,7 @@ def test_a_turned_page_renders_as_it_is_shown_so_its_boxes_land_on_its_ink(tmp_p
 
 
 def test_a_crop_is_rendered_to_fill_max_side(tmp_path: Path) -> None:
-    page = shown(figures.illustrated_pdf(tmp_path / "a.pdf"), MediaType.PDF, max_side=400, crop=ILLUSTRATION)
+    page = shown_crop(figures.illustrated_pdf(tmp_path / "a.pdf"), MediaType.PDF, ILLUSTRATION, max_side=400)
     assert (page.width, page.height) == (400, 300)
     assert page.dpi == pytest.approx(72.0)
     picture = image(page)
@@ -84,7 +96,7 @@ def test_a_crop_of_a_turned_page_is_cut_from_the_page_as_shown(tmp_path: Path) -
     pdf = figures.illustrated_pdf(tmp_path / "a.pdf", rotate=90)
     left, top, right, bottom = ILLUSTRATION
     turned = (figures.HEIGHT - bottom, left, figures.HEIGHT - top, right)
-    page = shown(pdf, MediaType.PDF, max_side=400, crop=turned)
+    page = shown_crop(pdf, MediaType.PDF, turned, max_side=400)
     assert about((page.width, page.height), (300, 400))
     assert page.height == 400
     picture = image(page)

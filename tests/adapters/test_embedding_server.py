@@ -131,7 +131,7 @@ def test_the_workspace_serves_what_its_config_names(monkeypatch: pytest.MonkeyPa
         return FakeEmbedder()
 
     fake = types.ModuleType("chaos_to_model.adapters.mlx_embedding")
-    fake.load_embedder = load_embedder  # pyright: ignore[reportAttributeAccessIssue]
+    fake.__dict__["load_embedder"] = load_embedder
     monkeypatch.setitem(sys.modules, fake.__name__, fake)
     monkeypatch.setattr(sys, "platform", "darwin")
     config = load_config(Workspace.init(tmp_path).root / "c2m.toml").decontamination.embedding

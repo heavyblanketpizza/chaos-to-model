@@ -5,11 +5,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, runtime_checkable
 
 import click
 import typer
 from pydantic import ValidationError
+from typer._click.core import Context as _ClickContext
+from typer._click.formatting import HelpFormatter as _HelpFormatter
 from typer.core import TyperCommand, TyperGroup
 
 from chaos_to_model.cli import opening, render
@@ -46,44 +48,36 @@ _BARE = "chaos_to_model.bare"
 
 
 class _FrontDoor(TyperGroup):
-    """The `c2m` group, which greets a terminal before its help: with the opening when run bare."""
-
-    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:  # noqa: ANN401
+    def parse_args(self, ctx: _ClickContext, args: list[str]) -> list[str]:
         ctx.meta[_BARE] = not args
         return super().parse_args(ctx, args)
 
-    def format_help(self, ctx: Any, formatter: Any) -> None:  # noqa: ANN401
+    def format_help(self, ctx: _ClickContext, formatter: _HelpFormatter) -> None:
         opening.greet(render.out, front_door=ctx.meta.get(_BARE, False))
         super().format_help(ctx, formatter)
 
 
 class _SubcommandHelp(TyperCommand):
-    """A subcommand that prints the one-line Signal Deck mark above its help on a terminal."""
-
-    def format_help(self, ctx: Any, formatter: Any) -> None:  # noqa: ANN401
+    def format_help(self, ctx: _ClickContext, formatter: _HelpFormatter) -> None:
         opening.greet(render.out, front_door=False)
         super().format_help(ctx, formatter)
 
 
 class _SubgroupHelp(TyperGroup):
-    """A subcommand group that prints the one-line Signal Deck mark above its help on a terminal."""
-
-    def format_help(self, ctx: Any, formatter: Any) -> None:  # noqa: ANN401
+    def format_help(self, ctx: _ClickContext, formatter: _HelpFormatter) -> None:
         opening.greet(render.out, front_door=False)
         super().format_help(ctx, formatter)
 
 
 class _Typer(typer.Typer):
-    """A Typer application whose subcommands default to `_SubcommandHelp`."""
-
-    def command[F: Callable[..., Any]](  # pyright: ignore[reportIncompatibleMethodOverride]
+    def subcommand[F: Callable[..., Any]](
         self,
         name: str | None = None,
         *,
-        cls: type[TyperCommand] | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        hidden: bool = False,
+        help: str | None = None,
     ) -> Callable[[F], F]:
-        return cast("Callable[[F], F]", super().command(name, cls=cls or _SubcommandHelp, **kwargs))
+        return super().command(name, cls=_SubcommandHelp, hidden=hidden, help=help)
 
 
 app = _Typer(
@@ -470,7 +464,7 @@ def _root(
     ctx.obj = _Options(workspace=workspace, sandbox=not no_sandbox)
 
 
-@app.command()
+@app.subcommand()
 def init(
     ctx: typer.Context,
     directory: Annotated[Path | None, typer.Argument(help="Where to create the workspace.")] = None,
@@ -502,7 +496,7 @@ def init(
         )
 
 
-@app.command()
+@app.subcommand()
 def ingest(
     ctx: typer.Context,
     paths: Annotated[
@@ -553,7 +547,7 @@ def ingest(
     raise typer.Exit(run.exit_code)
 
 
-@app.command()
+@app.subcommand()
 def run(
     ctx: typer.Context,
     until: Annotated[str | None, typer.Option(help="Stop after this stage.")] = None,
@@ -585,7 +579,7 @@ def run(
     raise typer.Exit(report.exit_code)
 
 
-@app.command()
+@app.subcommand()
 def synthesize(
     ctx: typer.Context,
     retry_failed: _RetryFailed = False,
@@ -609,7 +603,7 @@ def synthesize(
     raise typer.Exit(report.exit_code)
 
 
-@app.command()
+@app.subcommand()
 def questions(
     ctx: typer.Context,
     retry_failed: _RetryFailed = False,
@@ -625,7 +619,7 @@ def questions(
     raise typer.Exit(report.exit_code)
 
 
-@app.command()
+@app.subcommand()
 def judge(
     ctx: typer.Context,
     retry_failed: _RetryFailed = False,
@@ -642,7 +636,7 @@ def judge(
     raise typer.Exit(report.exit_code)
 
 
-@app.command()
+@app.subcommand()
 def vet(
     ctx: typer.Context,
     retry_failed: _RetryFailed = False,
@@ -657,7 +651,7 @@ def vet(
     raise typer.Exit(report.exit_code)
 
 
-@quality_app.command("label")
+@quality_app.subcommand("label")
 def quality_label(
     ctx: typer.Context,
     retry_failed: _RetryFailed = False,
@@ -679,7 +673,7 @@ def quality_label(
     raise typer.Exit(report.exit_code)
 
 
-@quality_app.command("train")
+@quality_app.subcommand("train")
 def quality_train(
     ctx: typer.Context,
     name: Annotated[str, typer.Argument(help="The new classifier's name; a name is never reused.")],
@@ -690,7 +684,7 @@ def quality_train(
     render.quality_classifier(record)
 
 
-@quality_app.command("classifiers")
+@quality_app.subcommand("classifiers")
 def quality_classifiers(ctx: typer.Context) -> None:
     """List the stored quality classifiers and how each agreed with labels it did not see."""
     with _usage_errors():
@@ -705,7 +699,7 @@ _LABELS = {"y": True, "n": False, "s": None}
 _QUIT = "q"
 
 
-@app.command()
+@app.subcommand()
 def calibrate(
     ctx: typer.Context,
     limit: Annotated[int | None, typer.Option(min=1, help="Label at most this many pairs now.")] = None,
@@ -758,7 +752,7 @@ def calibrate(
             render.judge(workspace.judge_report())
 
 
-@app.command()
+@app.subcommand()
 def status(
     ctx: typer.Context,
     failures: Annotated[bool, typer.Option("--failures", help="Break failures down by error code.")] = False,
@@ -824,7 +818,7 @@ def _resolve_show_ident(workspace: "Workspace", ident: str | None, *, interactiv
     return found
 
 
-@app.command()
+@app.subcommand()
 def show(
     ctx: typer.Context,
     ident: Annotated[
@@ -923,7 +917,7 @@ def show(
         deck.perform_show(request)
 
 
-@app.command()
+@app.subcommand()
 def search(
     ctx: typer.Context,
     query: Annotated[str, typer.Argument(help="What to look for, in words the documents would use.")],
@@ -935,7 +929,7 @@ def search(
     render.search(result)
 
 
-@app.command()
+@app.subcommand()
 def sql(
     ctx: typer.Context,
     query: Annotated[str, typer.Argument(help="SQL over t_<table> and the current_* views.")],
@@ -944,13 +938,13 @@ def sql(
     """Query the workspace with DuckDB."""
     with _usage_errors():
         relation = _workspace(ctx).sql(query)
-        if relation is None:  # pyright: ignore[reportUnnecessaryComparison]
+        if relation is None:
             return
         records = relation.fetchmany(max_rows + 1)
         render.rows(relation.columns, records[:max_rows], more=len(records) > max_rows)
 
 
-@app.command()
+@app.subcommand()
 def export(
     ctx: typer.Context,
     profile: Annotated[
@@ -966,7 +960,7 @@ def export(
     render.exported(result)
 
 
-@app.command("make")
+@app.subcommand("make")
 def make_(
     ctx: typer.Context,
     folders: Annotated[
@@ -1067,7 +1061,7 @@ def make_(
     raise typer.Exit(report.exit_code)
 
 
-@app.command()
+@app.subcommand()
 def verify(
     ctx: typer.Context,
     directory: Annotated[Path, typer.Argument(help="An export's directory.")],
@@ -1136,7 +1130,7 @@ def verify(
         deck.play_verify(deck.VerifyRequest(state=verify_state, console=render.out, still=still))
 
 
-@app.command()
+@app.subcommand()
 def proxy(
     ctx: typer.Context,
     directory: Annotated[Path, typer.Argument(help="An export's directory.")],
@@ -1156,7 +1150,7 @@ def proxy(
     render.proxy(report)
 
 
-@app.command("proxy-arms")
+@app.subcommand("proxy-arms")
 def proxy_arms(
     ctx: typer.Context,
     figure: Annotated[Path, typer.Argument(help="Export directory for the figure-crop arm.")],
@@ -1186,7 +1180,7 @@ def proxy_arms(
     render.proxy(report)
 
 
-@app.command("serve-embeddings")
+@app.subcommand("serve-embeddings")
 def serve_embeddings(ctx: typer.Context) -> None:
     r"""Serve \[decontamination.embedding] at base_url with MLX (Apple Silicon or Linux), until Ctrl-C."""
     with _usage_errors():
@@ -1206,7 +1200,7 @@ def serve_embeddings(ctx: typer.Context) -> None:
             render.out.print("Stopped.")
 
 
-@app.command()
+@app.subcommand()
 def keygen(
     ctx: typer.Context,
     force: Annotated[bool, typer.Option("--force", help="Replace an existing key.")] = False,
@@ -1219,7 +1213,7 @@ def keygen(
     render.keygen(key)
 
 
-@app.command()
+@app.subcommand()
 def maintain(ctx: typer.Context) -> None:
     """Compact the tables, remove versions older than a week, and bring the search index up to date."""
     with _usage_errors():
@@ -1227,7 +1221,7 @@ def maintain(ctx: typer.Context) -> None:
     render.out.print("Tables compacted; the search index is up to date.")
 
 
-@app.command()
+@app.subcommand()
 def doctor(ctx: typer.Context) -> None:
     """Check the machine, workspace, readers, and generator, and the optional judge, describe, and search."""
     with _usage_errors():
@@ -1237,7 +1231,7 @@ def doctor(ctx: typer.Context) -> None:
         raise typer.Exit(1)
 
 
-@rights_app.command("set")
+@rights_app.subcommand("set")
 def rights_set(
     ctx: typer.Context,
     doc: Annotated[str, typer.Argument(help=_DOC_HELP)],
@@ -1279,7 +1273,7 @@ def rights_set(
     render.out.print(f"Rights of {full} are now {status.value}.")
 
 
-@sensitivity_app.command("set")
+@sensitivity_app.subcommand("set")
 def sensitivity_set(
     ctx: typer.Context,
     doc: Annotated[str, typer.Argument(help=_DOC_HELP)],
@@ -1294,7 +1288,7 @@ def sensitivity_set(
     render.out.print(f"Sensitivity of {full} is now {level.value}.")
 
 
-@review_app.command("list")
+@review_app.subcommand("list")
 def review_list(ctx: typer.Context) -> None:
     """Pages whose readers disagreed and that no one has settled yet."""
     with _usage_errors():
@@ -1302,7 +1296,7 @@ def review_list(ctx: typer.Context) -> None:
     render.review_queue(items)
 
 
-@review_app.command("resolve")
+@review_app.subcommand("resolve")
 def review_resolve(
     ctx: typer.Context,
     target: Annotated[
@@ -1322,7 +1316,7 @@ def review_resolve(
     render.out.print(f"Page {page} of {doc[:12]} now reads from {pick}.", markup=False)
 
 
-@app.command("inspect")
+@app.subcommand("inspect")
 def inspect_(
     ctx: typer.Context,
     document: Annotated[str, typer.Argument(help=_DOC_HELP)],
@@ -1367,7 +1361,7 @@ def inspect_(
         typer.launch(str(written.html))
 
 
-@metadata_app.command("describe")
+@metadata_app.subcommand("describe")
 def metadata_describe(
     ctx: typer.Context,
     docs: Annotated[
@@ -1421,7 +1415,7 @@ def metadata_describe(
     raise typer.Exit(report.exit_code)
 
 
-@metadata_app.command("set")
+@metadata_app.subcommand("set")
 def metadata_set(
     ctx: typer.Context,
     doc: Annotated[str, typer.Argument(help=_DOC_HELP)],
@@ -1466,7 +1460,7 @@ def metadata_set(
     raise typer.Exit(write_exit_code(results))
 
 
-@metadata_app.command("write")
+@metadata_app.subcommand("write")
 def metadata_write(
     ctx: typer.Context,
     docs: Annotated[list[str] | None, typer.Argument(help=f"{_DOCS_HELP} Default: all that need it.")] = None,
@@ -1482,7 +1476,7 @@ def metadata_write(
     raise typer.Exit(write_exit_code(results))
 
 
-@metadata_app.command("restore")
+@metadata_app.subcommand("restore")
 def metadata_restore(
     ctx: typer.Context,
     docs: Annotated[list[str] | None, typer.Argument(help=_DOCS_HELP)] = None,
@@ -1518,8 +1512,8 @@ _OPENING_HELP = (
 )
 
 
-@app.command("opening", help=_OPENING_HELP)
-@app.command("banner", hidden=True, help=_OPENING_HELP)
+@app.subcommand("opening", help=_OPENING_HELP)
+@app.subcommand("banner", hidden=True, help=_OPENING_HELP)
 def _opening(
     still: Annotated[bool, typer.Option("--still", help="Print it at rest, without the motion.")] = False,
     seed: Annotated[

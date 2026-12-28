@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from importlib import metadata
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Protocol, cast
 
 from chaos_to_model.adapters.generator import ChatRequest
 from chaos_to_model.core.errors import ConfigError
@@ -79,12 +79,16 @@ def hhem_request(premise: str, hypothesis: str) -> ChatRequest:
     )
 
 
+class _HhemModel(Protocol):
+    def predict(self, pairs: Sequence[tuple[str, str]]) -> Sequence[float]: ...
+
+
 class Hhem:
     def __init__(self, model: str, revision: str) -> None:
         self.model = model
         self.revision = revision
         self._lock = threading.Lock()
-        self._loaded: Any = None
+        self._loaded: _HhemModel | None = None
 
     def score(self, premise: str, hypothesis: str) -> float:
         with self._lock:
@@ -93,14 +97,17 @@ class Hhem:
             return float(self._loaded.predict([(premise, hypothesis)])[0])
 
 
-def load_hhem(model: str, revision: str) -> Any:  # noqa: ANN401
+def load_hhem(model: str, revision: str) -> _HhemModel:
     try:
         transformers: Any = importlib.import_module("transformers")
     except ImportError:
         raise ConfigError(_EXTRA) from None
-    return transformers.AutoModelForSequenceClassification.from_pretrained(
-        model, revision=revision, trust_remote_code=True
-    ).eval()
+    return cast(
+        "_HhemModel",
+        transformers.AutoModelForSequenceClassification.from_pretrained(
+            model, revision=revision, trust_remote_code=True
+        ).eval(),
+    )
 
 
 def _label(value: object) -> str | None:

@@ -1,10 +1,11 @@
 import unicodedata
 from collections.abc import Iterable
 from functools import cache
-from typing import override
+from typing import cast, override
 
 import duckdb
 import lance
+import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as pads
 
@@ -25,14 +26,46 @@ from chaos_to_model.store.tables import TableStore, quote
 _NESTED_REFERENCE = "FieldRef.Nested"
 
 
-class _SqlDataset(lance.LanceDataset):
+class _SqlDataset(pads.Dataset):
+    def __init__(self, path: str) -> None:
+        self._inner = lance.LanceDataset(path)
+
+    @property
     @override
-    def scanner(  # pyright: ignore[reportIncompatibleMethodOverride]
-        self, columns: list[str] | None = None, filter: pc.Expression | None = None, **kwargs: object
+    def schema(self) -> pa.Schema:
+        return self._inner.schema
+
+    @override
+    def scanner(
+        self,
+        columns: list[str] | None = None,
+        filter: pc.Expression | None = None,
+        batch_size: int = 131072,
+        batch_readahead: int = 16,
+        fragment_readahead: int = 4,
+        fragment_scan_options: pads.FragmentScanOptions | None = None,
+        use_threads: bool = True,
+        cache_metadata: bool = True,
+        memory_pool: pa.MemoryPool | None = None,
     ) -> pads.Scanner:
+        del fragment_scan_options, use_threads, cache_metadata, memory_pool
         if filter is None or _NESTED_REFERENCE not in str(filter):
-            return super().scanner(columns=columns, filter=filter, **kwargs)  # pyright: ignore[reportArgumentType]
-        batches = super().scanner(columns=columns, **kwargs).to_reader()  # pyright: ignore[reportArgumentType]
+            return cast(
+                "pads.Scanner",
+                self._inner.scanner(
+                    columns=columns,
+                    filter=filter,
+                    batch_size=batch_size,
+                    batch_readahead=batch_readahead,
+                    fragment_readahead=fragment_readahead,
+                ),
+            )
+        batches = self._inner.scanner(
+            columns=columns,
+            batch_size=batch_size,
+            batch_readahead=batch_readahead,
+            fragment_readahead=fragment_readahead,
+        ).to_reader()
         return pads.Scanner.from_batches(batches, filter=filter)
 
 

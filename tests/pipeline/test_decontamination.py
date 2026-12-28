@@ -1,11 +1,8 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import json
 import shutil
 from pathlib import Path
 from typing import Any
 
-import pyarrow.parquet as pq
 import pytest
 
 from chaos_to_model.config import WorkspaceConfig
@@ -14,6 +11,7 @@ from chaos_to_model.workspace import Workspace
 from tests.stub_chat import stub_chat
 from tests.stub_embeddings import MODEL, stub_embeddings
 from tests.synthesis import RECIPES, configure, grounded, synthesis_library
+from tests.typed import parquet_rows, sql_relation
 
 
 @pytest.fixture(scope="module")
@@ -32,9 +30,9 @@ def test_an_export_writes_its_screen_and_lists_it_in_the_manifest(exported: tupl
     assert report["method"] == "c2m.decontaminate/1"
     assert (report["flag"], report["long"]) == (8, 13)
     for name, found in report["sets"].items():
-        meta = pq.read_table(path / name / "meta.parquet").to_pylist()
+        meta = parquet_rows(path / name / "meta.parquet")
         assert found["screened"] == sum(row["split"] == "train" for row in meta), name
-    sft = pq.read_table(path / "sft" / "meta.parquet").to_pylist()
+    sft = parquet_rows(path / "sft" / "meta.parquet")
     assert report["targets"] == len({row["qa_ids"][0] for row in sft if row["split"] != "train"})
     manifest = json.loads((path / "manifest.json").read_text())
     assert "decontamination.json" in {file["path"] for file in manifest["files"]}
@@ -55,7 +53,7 @@ def library(exported: tuple[Workspace, Path], tmp_path: Path) -> Path:
 
 
 def training_rows(path: Path) -> list[dict[str, Any]]:
-    meta = {row["id"]: row for row in pq.read_table(path / "sft" / "meta.parquet").to_pylist()}
+    meta = {row["id"]: row for row in parquet_rows(path / "sft" / "meta.parquet")}
     rows = [json.loads(line) for line in (path / "sft" / "train.jsonl").read_text().splitlines()]
     return [row | {"meta": meta[row["id"]]} for row in rows]
 
@@ -92,8 +90,10 @@ def test_the_semantic_pass_removes_a_reworded_copy_from_the_sft_train_split(libr
         first = configure(library, stub).export("research").path
     target = training_rows(first)[0]["meta"]
     [pair_id] = target["qa_ids"]
-    question, answer = Workspace.open(library).sql(
-        "select question, answer from current_qa_pairs where id = ?", [pair_id]
+    question, answer = sql_relation(
+        Workspace.open(library),
+        "select question, answer from current_qa_pairs where id = ?",
+        [pair_id],
     ).fetchone() or ("", "")
     reworded = " ".join(sorted(f"{question}\n{answer}".split()))
     (library / "quiz.txt").write_text(reworded + "\n")

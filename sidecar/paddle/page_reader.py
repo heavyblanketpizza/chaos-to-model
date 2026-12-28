@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import io
 import json
 import os
@@ -8,7 +9,7 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import TCPServer
@@ -125,7 +126,8 @@ def main() -> None:
                     else:
                         result, layout = _read_page(pipeline, image)
                         reply = {"res": result, "layout": layout}
-            except Exception as error:  # noqa: BLE001
+            except (RuntimeError, OSError, ValueError, LookupError, TypeError) as error:
+                traceback.print_exc(file=sys.stderr)
                 self._reply(500, {"error": f"{type(error).__name__}: {error}"})
                 return
             self._reply(200, {**reply, "seconds": round(time.monotonic() - started, 3)})
@@ -207,15 +209,28 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _wait_for(url: str, model: str, timeout_s: float, *, vlm_pid: int | None = None) -> None:
+    parsed = urlsplit(url.rstrip("/"))
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise SystemExit(f"unsupported --vlm-url {url!r}: expected http:// or https:// URL")
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    models_path = f"{parsed.path}/v1/models"
     deadline = time.monotonic() + timeout_s
     while True:
         if vlm_pid is not None and not _pid_alive(vlm_pid):
             raise SystemExit(f"the model server (pid {vlm_pid}) exited before answering at {url}")
         try:
-            with urllib.request.urlopen(f"{url.rstrip('/')}/v1/models", timeout=5) as response:  # noqa: S310
-                if any(entry.get("id") == model for entry in json.load(response).get("data", [])):
-                    return
-        except OSError:
+            conn = conn_cls(parsed.hostname, parsed.port, timeout=5)
+            try:
+                conn.request("GET", models_path)
+                response = conn.getresponse()
+                body = response.read()
+            finally:
+                conn.close()
+            if response.status == 200 and any(
+                entry.get("id") == model for entry in json.loads(body).get("data", [])
+            ):
+                return
+        except (OSError, http.client.HTTPException, ValueError):
             pass
         if vlm_pid is not None and not _pid_alive(vlm_pid):
             raise SystemExit(f"the model server (pid {vlm_pid}) exited before answering at {url}")

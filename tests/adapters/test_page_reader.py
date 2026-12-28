@@ -163,7 +163,6 @@ def test_page_reader_vlm_pid_aborts_immediately_when_vlm_process_dies(tmp_path: 
     from tests.served import free_port  # noqa: PLC0415
 
     page_reader = Path(__file__).resolve().parents[2] / "sidecar" / "paddle" / "page_reader.py"
-    # Spawn a child that exits immediately and stay un-reaped (zombie) to prove zombie detection too
     vlm = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(1)"])
     try:
         time.sleep(0.2)

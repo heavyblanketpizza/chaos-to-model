@@ -1,5 +1,3 @@
-"""Typed domain model and adaptive viewport layout for the full-screen Cassette Deck."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -85,8 +83,6 @@ _PCT_BASE = 100
 
 @dataclass(frozen=True, slots=True)
 class CassetteDoc:
-    """One document entry rendered in the left-wing MANIFEST panel."""
-
     name: str
     pages: int | None
     kind: str
@@ -96,8 +92,6 @@ class CassetteDoc:
 
 @dataclass(frozen=True, slots=True)
 class CassetteStage:
-    """Per-stage progress and timing entry rendered in the J-CARD C-17 ledger."""
-
     index: int
     code: str
     name: str
@@ -112,8 +106,6 @@ class CassetteStage:
 
 @dataclass(frozen=True, slots=True)
 class CassetteLevels:
-    """Live corpus counter totals shown below the READ/WRITE VU meters."""
-
     pages: int = 0
     screens: int = 0
     blocks: int = 0
@@ -124,8 +116,6 @@ class CassetteLevels:
 
 @dataclass(frozen=True, slots=True)
 class CassetteLivePage:
-    """Active page wireframe or inline-graphic preview shown in the LIVE PAGE bay."""
-
     doc_name: str
     page_no: int
     total_pages: int
@@ -143,8 +133,6 @@ class CassetteLivePage:
 
 @dataclass(frozen=True, slots=True)
 class CassetteTickerEntry:
-    """One timestamped event line rendered in the scrolling right-wing TICKER."""
-
     timestamp: str
     badge: str
     message: str
@@ -153,8 +141,6 @@ class CassetteTickerEntry:
 
 @dataclass(frozen=True, slots=True)
 class CassetteState:
-    """Complete immutable state snapshot rendered by the full-screen Cassette Deck."""
-
     command: str
     profile: str
     workspace_label: str
@@ -195,8 +181,6 @@ class CassetteState:
 
 @dataclass(frozen=True, slots=True)
 class CassetteLayout:
-    """Non-overlapping panel and cassette-shell geometry for one terminal viewport."""
-
     width: int
     height: int
     header: Rect
@@ -221,7 +205,6 @@ def build_cassette_layout(
     width: int = CASSETTE_FULL_W,
     height: int = CASSETTE_FULL_H,
 ) -> CassetteLayout:
-    """Compute adaptive non-overlapping Cassette Deck rects clamped to `140..160` x `40..45`."""
     w = max(CASSETTE_MIN_W, min(CASSETTE_FULL_W, width))
     h = max(CASSETTE_MIN_H, min(CASSETTE_FULL_H, height))
 

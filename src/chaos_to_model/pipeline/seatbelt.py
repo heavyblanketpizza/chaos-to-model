@@ -1,3 +1,4 @@
+import ipaddress
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -94,8 +95,6 @@ def endpoint_of(base_url: str) -> Endpoint:
 
 
 def _is_address(host: str) -> bool:
-    import ipaddress  # noqa: PLC0415
-
     try:
         ipaddress.ip_address(host)
     except ValueError:

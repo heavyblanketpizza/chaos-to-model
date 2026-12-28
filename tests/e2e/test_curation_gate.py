@@ -1,14 +1,12 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import re
 import subprocess
 import sys
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
+from typing import Any
 
 import mlcroissant as mlc
-import pyarrow.parquet as pq
 import pytest
 
 from chaos_to_model import AcquisitionMethod, ExportResult, Rights, RightsStatus, RunReport, Workspace
@@ -25,6 +23,7 @@ from tests.e2e.test_exit_gate import configure
 from tests.pipeline.helpers import executed
 from tests.stub_pages import PagesStub
 from tests.stub_vlm import StubServer
+from tests.typed import as_list, parquet_rows, sql_relation
 
 pytestmark = pytest.mark.docling
 
@@ -60,12 +59,8 @@ class Gate:
     research: ExportResult
 
 
-def rows(result: ExportResult) -> list[dict[str, object]]:
-    return [
-        row
-        for path in sorted((result.path / "data").glob("*.parquet"))
-        for row in pq.read_table(path).to_pylist()
-    ]
+def rows(result: ExportResult) -> list[dict[str, Any]]:
+    return [row for path in sorted((result.path / "data").glob("*.parquet")) for row in parquet_rows(path)]
 
 
 @pytest.fixture(scope="module")
@@ -93,12 +88,14 @@ def gate(tmp_path_factory: pytest.TempPathFactory, server: StubServer, pages: Pa
 def test_gate_1_everything_curated_and_settled(gate: Gate) -> None:
     workspace = gate.workspace
     assert all(executed(gate.first_run)[name] > 0 for name in CURATION)
-    composed = {doc for (doc,) in workspace.sql("select doc_sha256 from current_compositions").fetchall()}
+    composed = {
+        doc for (doc,) in sql_relation(workspace, "select doc_sha256 from current_compositions").fetchall()
+    }
     assert composed == set(gate.docs.values())
     for entity in ("language", "pii", "quality", "sketch", "catalog"):
-        heads = workspace.sql("select count(*) from t_heads where entity = ?", [entity]).fetchone()
+        heads = sql_relation(workspace, "select count(*) from t_heads where entity = ?", [entity]).fetchone()
         assert heads == (len(composed),), entity
-    assert workspace.sql("select count(*) from current_works").fetchone() == (len(composed),)
+    assert sql_relation(workspace, "select count(*) from current_works").fetchone() == (len(composed),)
     assert all(count == 0 for count in workspace.status(outstanding=True).outstanding.values())
 
 
@@ -114,15 +111,15 @@ def test_gate_4_rows_trace_to_originals(gate: Gate) -> None:
     exported = rows(gate.research)
     assert exported
     for row in exported:
-        sources = row["lineage"]["sources"]  # type: ignore[index]
+        sources = row["lineage"]["sources"]
         assert {source["doc_sha256"] for source in sources} == {row["doc_sha256"]}
         assert objects.exists(str(row["doc_sha256"]))
     pdf_rows = [row for row in exported if row["doc_sha256"] == gate.docs["unknown.pdf"]]
     assert pdf_rows
     for row in pdf_rows:
-        assert {source["bbox_precision"] for source in row["lineage"]["sources"]} == {"element"}  # type: ignore[index]
+        assert {source["bbox_precision"] for source in row["lineage"]["sources"]} == {"element"}
     for row in exported:
-        for source in row["lineage"]["sources"]:  # type: ignore[index]
+        for source in row["lineage"]["sources"]:
             if source["page"] is None:
                 continue
             frame = source["frame"]
@@ -138,37 +135,39 @@ def test_gate_5_policy_is_honored(gate: Gate) -> None:
     included = {row["doc_sha256"] for row in exported}
     assert included == {gate.docs["book.epub"], gate.docs["essay.html"], gate.docs["notes.md"]}
     for row in exported:
-        assert row["rights"]["status"] in {"public-domain", "open-license"}  # type: ignore[index]
-        assert row["rights"]["opt_out"]["reserved"] is False  # type: ignore[index]
-        assert row["rights"]["opt_out"]["aipref"]["train_ai"] != "n"  # type: ignore[index]
-        assert row["flags"]["sensitivity"] == "public"  # type: ignore[index]
+        assert row["rights"]["status"] in {"public-domain", "open-license"}
+        assert row["rights"]["opt_out"]["reserved"] is False
+        assert row["rights"]["opt_out"]["aipref"]["train_ai"] != "n"
+        assert row["flags"]["sensitivity"] == "public"
         assert BOILERPLATE not in str(row["text"])
         assert detect(str(row["text"]), gate.workspace.config.pii.phone_regions) == []
     [book] = [row for row in exported if row["doc_sha256"] == gate.docs["book.epub"]]
     acquisition = {"method": "purchase", "detail": "bookshop", "path": None}
-    assert book["rights"]["acquisition"] == acquisition  # type: ignore[index]
-    assert book["rights"]["jurisdiction"] == "US"  # type: ignore[index]
+    assert book["rights"]["acquisition"] == acquisition
+    assert book["rights"]["jurisdiction"] == "US"
     for front_matter in ("Copyright", "ISBN", "Contents", "fairs, 3"):
         assert front_matter not in str(book["text"]), front_matter
     essay = " ".join(str(row["text"]) for row in exported if row["doc_sha256"] == gate.docs["essay.html"])
     assert "[EMAIL]" in essay
     assert "[PHONE]" in essay
     level = "select level from document_sensitivity where doc_sha256 = ?"
-    assert gate.workspace.sql(level, [gate.docs["invoice.pdf"]]).fetchone() == ("private",)
+    assert sql_relation(gate.workspace, level, [gate.docs["invoice.pdf"]]).fetchone() == ("private",)
     opted = "select opted_out from current_catalog where doc_sha256 = ?"
-    assert gate.workspace.sql(opted, [gate.docs["reserved.html"]]).fetchone() == (True,)
+    assert sql_relation(gate.workspace, opted, [gate.docs["reserved.html"]]).fetchone() == (True,)
 
 
 def test_gate_6_editions_are_one_work(gate: Gate) -> None:
-    works = dict(gate.workspace.sql("select doc_sha256, work_id from current_works").fetchall())
+    works = dict(sql_relation(gate.workspace, "select doc_sha256, work_id from current_works").fetchall())
     assert works[gate.docs["book.epub"]] == works[gate.docs["book.pdf"]]
     included = {row["doc_sha256"] for row in rows(gate.public)}
     assert gate.docs["book.epub"] in included
     assert gate.docs["book.pdf"] not in included
     [book] = [row for row in rows(gate.public) if row["doc_sha256"] == gate.docs["book.epub"]]
     assert (book["work_size"], book["near_duplicate_count"]) == (2, 1)
-    straddling = gate.workspace.sql(
-        "select count(*) from (select work_id from current_works group by 1 having count(distinct split) > 1)"
+    straddling = sql_relation(
+        gate.workspace,
+        "select count(*) from "
+        "(select work_id from current_works group by 1 having count(distinct split) > 1)",
     ).fetchone()
     assert straddling == (0,)
 
@@ -219,14 +218,11 @@ def test_gate_3_a_review_recomposes_one_document(gate: Gate) -> None:
 def test_gate_9_row_geometry(gate: Gate, tmp_path: Path) -> None:
     exported = rows(gate.public)
     [book] = [row for row in exported if row["doc_sha256"] == gate.docs["book.epub"]]
-    spans = book["section_spans"]
-    assert isinstance(spans, list)
+    spans = as_list(book["section_spans"])
     assert [span["title"] for span in spans if span["depth"] == 0] == ["Chapter One", "Chapter Two"]
     tokenizer = load_tokenizer(gate.workspace.config.exports["public"].tokenizer)
     for row in [*exported, *rows(gate.research)]:
-        text, spans, ends = str(row["text"]), row["section_spans"], row["page_ends"]
-        assert isinstance(spans, list)
-        assert isinstance(ends, list)
+        text, spans, ends = str(row["text"]), as_list(row["section_spans"]), as_list(row["page_ends"])
         assert spans[0]["start"] == 0
         assert spans[-1]["end"] == len(text)
         assert all(a["end"] == b["start"] for a, b in pairwise(spans))
@@ -244,6 +240,6 @@ def test_gate_9_row_geometry(gate: Gate, tmp_path: Path) -> None:
     exported_chapters = Exporter(gate.workspace.root, sectioned).export("chapters", tmp_path)
     parts = [row for row in rows(exported_chapters) if row["doc_sha256"] == gate.docs["book.epub"]]
     text = str(book["text"])
-    starts = [span["start"] for span in book["section_spans"] if span["depth"] == 0]  # type: ignore[union-attr]
+    starts = [span["start"] for span in book["section_spans"] if span["depth"] == 0]
     bounds = zip(starts, [*starts[1:], len(text)], strict=True)
     assert [row["text"] for row in parts] == [text[a:b].removesuffix("\n\n") for a, b in bounds]

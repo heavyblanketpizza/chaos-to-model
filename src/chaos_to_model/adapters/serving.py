@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
 from typing import IO, Protocol
@@ -383,8 +383,10 @@ def _members_after(members: Sequence[str], since: str) -> bool:
         if sys.platform == "linux":
             origin = int(since)
             return all(int(member) >= origin for member in members)
-        origin_dt = datetime.strptime(since, _PS_TIME_FORMAT)  # noqa: DTZ007
-        return all(datetime.strptime(member, _PS_TIME_FORMAT) >= origin_dt for member in members)  # noqa: DTZ007
+        origin_dt = datetime.strptime(since, _PS_TIME_FORMAT).replace(tzinfo=UTC)
+        return all(
+            datetime.strptime(member, _PS_TIME_FORMAT).replace(tzinfo=UTC) >= origin_dt for member in members
+        )
     except ValueError:
         return False
 

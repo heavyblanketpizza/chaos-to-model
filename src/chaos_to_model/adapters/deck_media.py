@@ -1,5 +1,3 @@
-"""Image annotation and terminal inline-graphics encoding for the Signal Deck TUI."""
-
 import base64
 import io
 from collections.abc import Sequence
@@ -56,8 +54,6 @@ class _TagObstacles:
 
 @dataclass(frozen=True, slots=True)
 class DeckBox:
-    """One layout element bounding box in page-point coordinates for inline page annotation."""
-
     ref: str
     label: str
     left: float
@@ -75,7 +71,6 @@ def annotate_page_png(
     max_width: int,
     max_height: int,
 ) -> bytes:
-    """Render a `PageImage` scaled to fit `(max_width, max_height)` with bounding boxes and proof reticles."""
     base = Image.frombytes("RGB", (page.width, page.height), page.rgb)
     resized, overlay, draw = _prepare_overlay(base, max_width=max_width, max_height=max_height)
     target_w, target_h = resized.size
@@ -130,7 +125,6 @@ def frame_asset_png(
     border_rgb: RGB = _NEON,
     label: str = "",
 ) -> bytes | None:
-    """Decode raw figure/plate bytes, scale to fit `(max_width, max_height)`, and add a Signal Deck frame."""
     try:
         with Image.open(io.BytesIO(raw_bytes)) as opened:
             image = opened.convert("RGB")
@@ -173,7 +167,6 @@ def _compose_png(base: Image.Image, overlay: Image.Image) -> bytes:
 
 
 def encode_kitty(png_bytes: bytes, *, cols: int, rows: int, image_id: int = 1) -> str:
-    """Encode PNG bytes as chunked Kitty Graphics Protocol APC escape sequences."""
     payload = base64.b64encode(png_bytes).decode("ascii")
     if not payload:
         return ""
@@ -191,12 +184,10 @@ def encode_kitty(png_bytes: bytes, *, cols: int, rows: int, image_id: int = 1) -
 
 
 def clear_kitty() -> str:
-    """Return the Kitty Graphics Protocol escape sequence that clears all placed images."""
     return "\x1b_Ga=d,d=A,q=2\x1b\\"
 
 
 def encode_iterm2(png_bytes: bytes, *, cols: int, rows: int) -> str:
-    """Encode PNG bytes as an iTerm2 / WezTerm OSC 1337 inline image sequence."""
     payload = base64.b64encode(png_bytes).decode("ascii")
     if not payload:
         return ""

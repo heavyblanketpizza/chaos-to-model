@@ -1,8 +1,10 @@
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
 
 from chaos_to_model.adapters.docling import Conversion, DoclingAdapter
+from chaos_to_model.adapters.sniff import MediaType
 from chaos_to_model.config import ParseConfig, ScreenConfig, WorkspaceConfig
 from chaos_to_model.core.digest import sha256_file
 from chaos_to_model.core.errors import ParseError
@@ -10,8 +12,8 @@ from chaos_to_model.stages.flatten import page_texts
 from chaos_to_model.stages.parse import ParseStage
 from chaos_to_model.stages.profile import ProfileStage
 from chaos_to_model.stages.screen import ScreenStage
-from chaos_to_model.store.rows import LedgerRow, PageRange, ParseRow
-from chaos_to_model.store.tables import TableStore
+from chaos_to_model.store.rows import EventRow, LedgerRow, ObjectRow, PageRange, ParseRow
+from chaos_to_model.store.tables import TableName, TableStore
 from tests import corpus
 from tests.pipeline.helpers import ingest, new_workspace, run
 
@@ -91,13 +93,21 @@ def test_rerun_executes_nothing(parsed: Path, adapter: DoclingAdapter) -> None:
 
 
 class _Failing:
-    def convert(self, *_args: object, **_kwargs: object) -> object:
+    def convert(
+        self,
+        path: Path,
+        media: MediaType,
+        *,
+        page_range: tuple[int, int] | None = None,
+        full_page_ocr: bool = False,
+    ) -> Conversion:
+        del path, media, page_range, full_page_ocr
         raise ParseError("docling could not read it")
 
 
 def test_failure_is_parse_error(tmp_path: Path, inbox: Path) -> None:
     workspace = prepared(tmp_path, inbox)
-    assert run(workspace, ParseStage(ParseConfig(), _Failing)).stages[0].failed == 4  # pyright: ignore[reportArgumentType, reportReturnType]
+    assert run(workspace, ParseStage(ParseConfig(), _Failing)).stages[0].failed == 4
     codes = {
         entry.error_code
         for entry in TableStore(workspace).rows("ledger", LedgerRow)
@@ -110,7 +120,15 @@ class _Timed:
     def __init__(self) -> None:
         self.calls = 0
 
-    def convert(self, *_args: object, **_kwargs: object) -> Conversion:
+    def convert(
+        self,
+        path: Path,
+        media: MediaType,
+        *,
+        page_range: tuple[int, int] | None = None,
+        full_page_ocr: bool = False,
+    ) -> Conversion:
+        del path, media, page_range, full_page_ocr
         self.calls += 1
         return Conversion("success", (), "{}", {}, duration_s=float(self.calls))
 
@@ -126,16 +144,16 @@ def test_rows_stored_before_a_crash_are_not_parsed_again(
     converter = _Timed()
     real = TableStore.insert_if_absent
 
-    def crash_on_ledger(self: TableStore, name: str, rows: list[LedgerRow]) -> int:
+    def crash_on_ledger(self: TableStore, name: TableName, rows: Sequence[ObjectRow | EventRow]) -> int:
         if name == "ledger" and rows:
             raise OSError("disk vanished")
-        return real(self, name, rows)  # pyright: ignore[reportArgumentType]
+        return real(self, name, rows)
 
     monkeypatch.setattr(TableStore, "insert_if_absent", crash_on_ledger)
     with pytest.raises(OSError, match="disk vanished"):
-        run(workspace, ParseStage(ParseConfig(), lambda: converter))  # pyright: ignore[reportArgumentType, reportReturnType]
+        run(workspace, ParseStage(ParseConfig(), lambda: converter))
     assert len(TableStore(workspace).rows("parses", ParseRow)) == 1
     monkeypatch.setattr(TableStore, "insert_if_absent", real)
-    run(workspace, ParseStage(ParseConfig(), lambda: converter))  # pyright: ignore[reportArgumentType, reportReturnType]
+    run(workspace, ParseStage(ParseConfig(), lambda: converter))
     assert converter.calls == 1
     assert len(TableStore(workspace).rows("parses", ParseRow)) == 1

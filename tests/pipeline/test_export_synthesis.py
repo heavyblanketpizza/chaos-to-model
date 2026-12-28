@@ -1,5 +1,3 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import json
 from collections import Counter
 from collections.abc import Generator
@@ -9,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 import mlcroissant as mlc
-import pyarrow.parquet as pq
 import pytest
 
 from chaos_to_model.adapters.signing import generate_key
@@ -20,6 +17,7 @@ from chaos_to_model.export.bundle import ExportResult
 from chaos_to_model.workspace import Workspace
 from tests.stub_chat import stub_chat
 from tests.synthesis import BRIDGE, SOLVE, T1_TEXTS, configure, grounded, synthesis_library
+from tests.typed import parquet_rows
 
 
 @dataclass(frozen=True)
@@ -54,11 +52,7 @@ def library(tmp_path: Path) -> Library:
 
 
 def rows(result: ExportResult) -> list[dict[str, Any]]:
-    return [
-        row
-        for path in sorted((result.path / "data").glob("*.parquet"))
-        for row in pq.read_table(path).to_pylist()
-    ]
+    return [row for path in sorted((result.path / "data").glob("*.parquet")) for row in parquet_rows(path)]
 
 
 def synthetic(result: ExportResult) -> list[dict[str, Any]]:
@@ -146,7 +140,7 @@ def test_research_exports_every_set_with_its_sidecar_and_verifier(shared: Librar
         folder = result.path / kind
         written = [row for path in sorted(folder.glob("*.jsonl")) for row in lines(path)]
         assert len(written) == count > 0
-        meta = pq.read_table(folder / "meta.parquet").to_pylist()
+        meta = parquet_rows(folder / "meta.parquet")
         assert sorted(row["id"] for row in meta) == sorted(row["id"] for row in written)
         assert all(row["synthesis"]["kind"] == "qa" for row in meta)
     sft = lines(result.path / "sft" / "train.jsonl")
@@ -158,7 +152,7 @@ def test_research_exports_every_set_with_its_sidecar_and_verifier(shared: Librar
 def test_a_preference_set_is_balanced(shared: Library) -> None:
     with configured(shared, shared.config + RESEARCH) as workspace:
         result = workspace.export("research")
-    meta = pq.read_table(result.path / "preference" / "meta.parquet").to_pylist()
+    meta = parquet_rows(result.path / "preference" / "meta.parquet")
     variants = Counter(row["variant"] for row in meta)
     assert variants["prefer_answer"] == variants["prefer_abstain"] > 0
 
@@ -281,7 +275,7 @@ def test_a_bridge_is_asked_of_both_its_passages(library: Library) -> None:
     manifest = json.loads((result.path / "manifest.json").read_text())
     assert manifest["summary"]["sets"]["questions"] == {"repeated": 1}
     assert all(row["prompt"][1]["content"].startswith("Passage 1:\n\n") for row in rl)
-    meta = pq.read_table(result.path / "rl" / "meta.parquet").to_pylist()
+    meta = parquet_rows(result.path / "rl" / "meta.parquet")
     assert all(len(row["context_ids"]) == 2 for row in meta)
     variants = result.path / "rl" / "variants.jsonl"
     assert not variants.exists() or not lines(variants)

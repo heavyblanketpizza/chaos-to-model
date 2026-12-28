@@ -40,7 +40,7 @@ class Scores:
         self.model = opinion
         self._hhem = Hhem(opinion.model, opinion.revision)
 
-    def complete(self, key: str, request: ChatRequest) -> ChatReply:  # noqa: ARG002
+    def complete(self, _key: str, request: ChatRequest, /) -> ChatReply:
         (_, premise), (_, hypothesis) = request.messages
         score = self._hhem.score(premise, hypothesis)
         return ChatReply(

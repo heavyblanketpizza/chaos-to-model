@@ -1,11 +1,17 @@
 import base64
 import hashlib
 import io
+from collections.abc import Iterator
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
+from docling_core.types.doc.base import Size
+from docling_core.types.doc.common.reference import ImageRef
+from docling_core.types.doc.document import DoclingDocument
+from docling_core.types.doc.items.picture.picture import PictureItem
 from PIL import Image, ImageDraw
-from pydantic import ValidationError
+from pydantic import AnyUrl, ValidationError
 
 from chaos_to_model.adapters.credentials import mining_policy, read_bytes_credentials
 from chaos_to_model.adapters.docling import extract_embedded_pictures
@@ -20,7 +26,9 @@ from chaos_to_model.adapters.figure_images import (
 from chaos_to_model.adapters.metadata import Signal
 from chaos_to_model.adapters.pdfium import vector_regions
 from chaos_to_model.adapters.sniff import MediaType
+from chaos_to_model.core.digest import Digest
 from chaos_to_model.core.lineage import SourceRef
+from chaos_to_model.core.model import Frozen
 from chaos_to_model.core.multimodal import (
     AssetRole,
     NormBBox,
@@ -32,7 +40,7 @@ from chaos_to_model.core.multimodal import (
     strictest_policy,
     text_segment,
 )
-from chaos_to_model.pipeline.stage import Output, decode_output, shipped
+from chaos_to_model.pipeline.stage import ExecutorSpec, Output, StageContext, Unit, decode_output, shipped
 from chaos_to_model.store.cas import ObjectStore
 from tests import factories, figures
 
@@ -112,11 +120,27 @@ def test_cas_put_bytes_read_delete_and_shipped_round_trip(tmp_path: Path) -> Non
     assert store.delete(digest)
     assert not store.delete(digest)
 
+    class _Cfg(Frozen):
+        pass
+
     class _FakeStage:
-        def run(self, _unit: object, _key: object, _ctx: object) -> Output:
+        name: ClassVar[str] = "fake"
+        version: ClassVar[int] = 1
+        fingerprint_keys: ClassVar[tuple[str, ...]] = ()
+        owns: ClassVar[tuple[str, ...]] = ()
+        config: Frozen = _Cfg()
+        executor: ExecutorSpec = ExecutorSpec()
+
+        def pending(self, ctx: StageContext) -> Iterator[Unit]:
+            del ctx
+            return iter(())
+
+        def run(self, unit: Unit, key: Digest, ctx: StageContext) -> Output:
+            del unit, key, ctx
             return Output(rows={"assets": [factories.asset_row()]}, objects={digest: payload})
 
-    parcel = shipped(_FakeStage(), None, None, None)  # type: ignore[arg-type]
+    ctx = StageContext(tmp_path, "run-1", {})
+    parcel = shipped(_FakeStage(), Unit(key="u", inputs={}), Digest("0" * 64), ctx)
     decoded = decode_output(
         {
             "output": {
@@ -155,12 +179,6 @@ def test_phash_quality_webp_and_pdf_direct_crop(tmp_path: Path) -> None:
 
 
 def test_extract_embedded_pictures_decodes_base64_and_chart_table() -> None:
-    from docling_core.types.doc.base import Size  # noqa: PLC0415
-    from docling_core.types.doc.common.reference import ImageRef  # noqa: PLC0415
-    from docling_core.types.doc.document import DoclingDocument  # noqa: PLC0415
-    from docling_core.types.doc.items.picture.picture import PictureItem  # noqa: PLC0415
-    from pydantic import AnyUrl  # noqa: PLC0415
-
     img = Image.new("RGB", (64, 64), "navy")
     draw = ImageDraw.Draw(img)
     draw.line((0, 0, 63, 63), fill="yellow", width=4)
@@ -184,7 +202,7 @@ def test_extract_embedded_pictures_decodes_base64_and_chart_table() -> None:
 def test_cut_asset_clamps_padding_against_neighbors_without_clipping_nested_labels(tmp_path: Path) -> None:
     pdf = figures.illustrated_pdf(tmp_path / "clamped.pdf")
     page_size = (figures.WIDTH, figures.HEIGHT)
-    box = figures.ILLUSTRATION  # (100.0, 150.0, 500.0, 450.0)
+    box = figures.ILLUSTRATION
     raw_expected = NormBBox.from_frame(box, *page_size)
     full_pad = raw_expected.padded(0.015, 0.015)
 
@@ -192,7 +210,6 @@ def test_cut_asset_clamps_padding_against_neighbors_without_clipping_nested_labe
     assert raw_open == raw_expected
     assert crop_open == full_pad
 
-    # Caption below (gap 6 pt) and heading above (gap 7 pt) clamp top/bottom, leaving left/right open.
     caption_below = (150.0, 456.0, 450.0, 468.0)
     heading_above = (120.0, 130.0, 400.0, 143.0)
     _, _, clamped_tb = cut_asset(
@@ -210,7 +227,6 @@ def test_cut_asset_clamps_padding_against_neighbors_without_clipping_nested_labe
     assert clamped_tb.t == pytest.approx((143.0 + 1.0) / figures.HEIGHT, abs=1e-5)
     assert clamped_tb.b == pytest.approx((456.0 - 1.0) / figures.HEIGHT, abs=1e-5)
 
-    # Tight left sibling (0.4 pt gap) and barely-touching caption (-1 pt) never shrink raw.
     sibling_left = (20.0, 150.0, 99.6, 450.0)
     touching_below = (150.0, 449.0, 450.0, 462.0)
     _, _, clamped_tight = cut_asset(
@@ -228,7 +244,6 @@ def test_cut_asset_clamps_padding_against_neighbors_without_clipping_nested_labe
     assert clamped_tight.t == full_pad.t
     assert clamped_tight.r == full_pad.r
 
-    # Nested labels (including one protruding slightly past raw_b with center inside) never clamp.
     nested_inside = (180.0, 200.0, 260.0, 220.0)
     nested_edge_label = (120.0, 443.0, 160.0, 451.5)
     _, _, unclipped = cut_asset(

@@ -1,5 +1,3 @@
-"""Behavioral tests for the 22-band harmonic-field RTA FFT engine, palettes, and VU physics."""
-
 from __future__ import annotations
 
 import math
@@ -84,11 +82,9 @@ def test_calibrated_musical_range_and_mode_calmness() -> None:
     assert done_mean < rec_mean
     assert standby_mean < done_mean
 
-    # Higher activity lifts sustained active spectrum energy cleanly
     assert _mean_energy("play", activity=1.0) > _mean_energy("play", activity=0.0)
     assert _mean_energy("rec", activity=1.0) > _mean_energy("rec", activity=0.0)
 
-    # Active play/rec spectra evolve over time rather than freezing on a constant frame
     assert eval_fft_at(1.0, mode="play").levels != eval_fft_at(2.5, mode="play").levels
     assert eval_fft_at(1.0, mode="rec").levels != eval_fft_at(2.5, mode="rec").levels
 
@@ -120,10 +116,8 @@ def test_smooth_mode_crossfades_and_done_peak_landing() -> None:
             prev_snap = snap
             t += dt
 
-    # Step-to-step changes across all live ticks and mode switches remain smooth (no teleport spikes)
     assert max_step_delta < 0.25
 
-    # Every mode transition ramps palette_mix monotonically from 0.0 to 1.0 with matching palette_from
     expected_from: tuple[tuple[FftMode, FftMode], ...] = (
         ("rec", "play"),
         ("rew", "rec"),
@@ -138,7 +132,6 @@ def test_smooth_mode_crossfades_and_done_peak_landing() -> None:
         assert any(0.05 < m < 0.95 for m in mixes)
         assert all(mixes[i] <= mixes[i + 1] + 1e-9 for i in range(len(mixes) - 1))
 
-    # Entering `done` keeps peak_alpha > 0 during early landing (< 0.34s) before settling cleanly to 0.0
     early_done = [snap.peak_alpha for age, snap in segments["done"] if 0.02 <= age < 0.32]
     settled_done = [snap.peak_alpha for age, snap in segments["done"] if age >= 0.36]
     assert early_done
@@ -146,7 +139,6 @@ def test_smooth_mode_crossfades_and_done_peak_landing() -> None:
     assert settled_done
     assert all(alpha == 0.0 for alpha in settled_done)
 
-    # Stateless evaluator reproduces crossfade ramp and reset clears stateful history cleanly
     mid_stateless = eval_fft_at(5.0, mode="done", prev_mode="rew", mode_age=0.15)
     _assert_valid_snapshot(mid_stateless, "done")
     assert 0.0 < mid_stateless.palette_mix < 1.0
@@ -167,27 +159,24 @@ def test_boundary_resilience_handles_non_finite_negative_and_jumped_timestamps()
             snap = eval_fft_at(bad_t, mode="play", activity=bad_act, mode_age=bad_t)
             _assert_valid_snapshot(snap, "play")
 
-    # Uninitialized RtaFftState with non-finite / negative inputs
     for bad_t in bad_floats:
         fresh = RtaFftState(initial_mode="play")
         _assert_valid_snapshot(fresh.step(bad_t, mode="play", activity=float("nan")), "play")
 
-    # Initialized RtaFftState with non-finite inputs, backward time jump, and dt > 2.0s jump
     state = RtaFftState(initial_mode="play")
     _assert_valid_snapshot(state.step(3.0, mode="play", activity=0.7), "play")
     _assert_valid_snapshot(state.step(float("nan"), mode="play", activity=float("inf")), "play")
     _assert_valid_snapshot(state.step(float("inf"), mode="rec", activity=float("-inf")), "rec")
     _assert_valid_snapshot(state.step(-4.0, mode="rec", activity=-1.0), "rec")
     _assert_valid_snapshot(state.step(5.0, mode="rec", activity=0.8), "rec")
-    _assert_valid_snapshot(state.step(1.2, mode="rec", activity=0.8), "rec")  # backward jump
-    _assert_valid_snapshot(state.step(8.75, mode="rew", activity=0.6), "rew")  # large forward jump dt > 2.0s
+    _assert_valid_snapshot(state.step(1.2, mode="rec", activity=0.8), "rec")
+    _assert_valid_snapshot(state.step(8.75, mode="rew", activity=0.6), "rew")
 
 
 def test_resamplers_preserve_area_mean_and_global_peak_max() -> None:
     snap = eval_fft_at(3.7, mode="rec", activity=0.85)
     mean_orig = sum(snap.levels) / len(snap.levels)
 
-    # Insert a sharp narrow peak at edge and middle indices to prove max preservation
     for peak_idx in (0, 7, 11, 21):
         spiked = [0.2 + 0.01 * i for i in range(FFT_BANDS)]
         spiked[peak_idx] = 0.985
@@ -200,13 +189,11 @@ def test_resamplers_preserve_area_mean_and_global_peak_max() -> None:
             assert len(maxed) == target_n
             assert max(maxed) == pytest.approx(0.985, abs=1e-12)
 
-    # Resampled peaks stay >= resampled area levels when peaks >= levels
     for target_n in (12, 6):
         area_lv = resample_fft_area(snap.levels, target_n)
         max_pk = resample_fft_max(snap.peaks, target_n)
         assert all(pk >= lv - 1e-12 for lv, pk in zip(area_lv, max_pk, strict=True))
 
-    # Degenerate zero/negative widths and empty sequences return empty tuples
     assert resample_fft_area(snap.levels, 0) == ()
     assert resample_fft_area(snap.levels, -4) == ()
     assert resample_fft_area((), 12) == ()
@@ -226,18 +213,15 @@ def test_color_helpers_return_valid_distinct_24bit_palettes() -> None:
                 assert isinstance(led, int)
                 assert 0 <= led <= 0xFFFFFF
 
-    # Core modes have distinct palettes
     core_colors = {mode: fft_bar_color(0.5, 0.55, mode=mode) for mode in ("play", "rec", "rew", "done")}
     assert len(set(core_colors.values())) == 4
 
-    # Crossfade palette endpoints match exact source and target colors
     assert fft_bar_color(0.5, 0.55, mode="rec", palette_from="play", palette_mix=0.0) == core_colors["play"]
     assert fft_bar_color(0.5, 0.55, mode="rec", palette_from="play", palette_mix=1.0) == core_colors["rec"]
     mid_rgb = fft_bar_color(0.5, 0.55, mode="rec", palette_from="play", palette_mix=0.5)
     assert mid_rgb not in (core_colors["play"], core_colors["rec"])
     assert 0 <= mid_rgb <= 0xFFFFFF
 
-    # Cavity background returns valid 24-bit colors and settles to CAS_VOID on the bottom row
     assert 0 <= fft_cavity_bg(0, 1) <= 0xFFFFFF
     cav_rows = [fft_cavity_bg(r, 6) for r in range(6)]
     assert all(0 <= c <= 0xFFFFFF for c in cav_rows)
@@ -262,17 +246,14 @@ def test_vu_physics_and_stereo_vu_contracts() -> None:
                 prev_raw = raw
                 prev_pk = pk
 
-        # Non-finite timestamps remain clamped and valid
         r_nan = vu_raw(float("nan"), mode=mode, channel=0)
         p_nan = vu_peak(float("inf"), mode=mode, channel=0)
         assert 0.0 <= r_nan <= 1.0
         assert 0.0 <= p_nan <= 1.0
 
-    # Channel dominance matches tape transport role (PLAY -> READ ch 0, REC -> WRITE ch 1)
     assert vu_raw(2.0, mode="play", channel=0) > vu_raw(2.0, mode="play", channel=1)
     assert vu_raw(2.0, mode="rec", channel=1) > vu_raw(2.0, mode="rec", channel=0)
 
-    # fft_stereo_vu bounds across all modes, custom widths, and empty snapshots
     for mode in ALL_MODES:
         snap = eval_fft_at(2.5, mode=mode)
         left, right, peak_db = fft_stereo_vu(snap)

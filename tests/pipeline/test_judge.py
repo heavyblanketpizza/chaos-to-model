@@ -1,5 +1,3 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import json
 import re
 import shutil
@@ -7,7 +5,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-import pyarrow.parquet as pq
 import pytest
 from typer.testing import CliRunner
 
@@ -24,6 +21,7 @@ from chaos_to_model.workspace import Workspace
 from tests.pipeline.helpers import executed
 from tests.stub_chat import ChatStub, stub_chat
 from tests.synthesis import RECIPES, configure, grounded, passage_of, synthesis_library
+from tests.typed import maybe_dict, parquet_rows, sql_relation
 
 GENERATOR, JUDGE, OTHER = "stub/model", "stub/judge", "stub/other-judge"
 UNJUDGED = """
@@ -84,11 +82,11 @@ def library(synthesized: Path, tmp_path: Path) -> Path:
 
 
 def verdicts(workspace: Workspace) -> dict[str, bool]:
-    return dict(workspace.sql("select pair_id, verdict.passed from current_judgments").fetchall())
+    return dict(sql_relation(workspace, "select pair_id, verdict.passed from current_judgments").fetchall())
 
 
 def correct(workspace: Workspace) -> dict[str, bool]:
-    return dict(workspace.sql("select pair_id, correct.passed from current_judgments").fetchall())
+    return dict(sql_relation(workspace, "select pair_id, correct.passed from current_judgments").fetchall())
 
 
 def set_files(result: ExportResult) -> dict[str, str]:
@@ -103,12 +101,17 @@ def test_the_judge_grades_each_accepted_pair_once_and_a_new_judge_grades_them_ag
     with stub_chat(respond, MODELS) as stub:
         workspace = configured(library, stub)
         accepted = {
-            pair for (pair,) in workspace.sql("select id from current_qa_pairs where accepted").fetchall()
+            pair
+            for (pair,) in sql_relation(
+                workspace, "select id from current_qa_pairs where accepted"
+            ).fetchall()
         }
         asked = 2 * len(accepted)
         assert executed(workspace.judge())["judge"] == len(accepted)
         assert stub.calls[JUDGE] == asked
-        stored = workspace.sql("select count(*) from t_generations where model = 'stub/judge@unpinned'")
+        stored = sql_relation(
+            workspace, "select count(*) from t_generations where model = 'stub/judge@unpinned'"
+        )
         assert stored.fetchone() == (asked,), "a request asked twice in a unit is stored once"
         found = verdicts(workspace)
         assert set(found) == accepted
@@ -152,8 +155,10 @@ def test_an_export_applies_a_judge_only_in_the_languages_it_agrees_with_your_lab
     assert trusted.judge.trusted
     assert trusted.judge.trusted_languages == {trusted.judge.trusted[0]: ("en",)}
     assert trusted.unjudged == 0
-    languages = dict(Workspace.open(library).sql("select id, language from current_qa_pairs").fetchall())
-    meta = pq.read_table(trusted.path / "sft" / "meta.parquet").to_pylist()
+    languages = dict(
+        sql_relation(Workspace.open(library), "select id, language from current_qa_pairs").fetchall()
+    )
+    meta = parquet_rows(trusted.path / "sft" / "meta.parquet")
     judged = [row for row in meta if languages[row["qa_ids"][0]] == "en"]
     kept = [row for row in meta if languages[row["qa_ids"][0]] == "ko"]
     assert judged, "English pairs reach the sets"
@@ -200,7 +205,7 @@ def test_a_verdict_its_votes_disagree_on_is_split_and_keeps_each_vote(library: P
         workspace.judge()
         report = workspace.judge_report()
     assert report.split == report.judged == report.pairs
-    rows = workspace.sql("select verdict.passed, votes from current_judgments").fetchall()
+    rows = sql_relation(workspace, "select verdict.passed, votes from current_judgments").fetchall()
     for passed, votes in rows:
         assert [vote["passed"] for vote in votes] == [passed, passed, not passed]
     shown = CliRunner().invoke(app, ["-w", str(library), "status", "--judge"])
@@ -234,7 +239,7 @@ def test_calibrate_saves_each_answer_and_never_asks_again_what_you_could_not_tel
     assert labelled.exit_code == 0, labelled.output
     assert first.question in labelled.output
     assert labelled.output.count("Supported?") == 2
-    found = workspace.sql("select pair_id, supported, correct from current_labels").fetchall()
+    found = sql_relation(workspace, "select pair_id, supported, correct from current_labels").fetchall()
     labels = {pair: (supported, right) for pair, supported, right in found}
     assert labels == {first.id: (True, True), second.id: (False, False), third.id: (None, None)}
     assert {first.id, second.id, third.id}.isdisjoint(pair.id for pair in workspace.calibration_queue())
@@ -279,13 +284,14 @@ def two_quotes(request: Mapping[str, Any]) -> dict[str, Any]:
         found = json.loads(reply["content"])
     except json.JSONDecodeError:
         return reply
-    if not isinstance(found, dict) or "evidence" not in found:
+    parsed = maybe_dict(found)
+    if parsed is None or "evidence" not in parsed:
         return reply
     sentences = re.split(r"(?<=[.!?])\s+", passage.replace("\n\n", " "))
-    [quote] = found["evidence"]
+    [quote] = parsed["evidence"]
     if quote in sentences and (after := sentences.index(quote) + 1) < len(sentences):
-        found["evidence"] = [quote, sentences[after]]
-    return {"content": json.dumps(found, ensure_ascii=False)}
+        parsed["evidence"] = [quote, sentences[after]]
+    return {"content": json.dumps(parsed, ensure_ascii=False)}
 
 
 def leaning(request: Mapping[str, Any]) -> dict[str, Any]:
@@ -333,7 +339,9 @@ def test_a_judge_leaning_towards_the_evidences_own_order_is_not_trusted(tmp_path
 def test_unlabelled_puts_languages_able_to_reach_the_gate_first(library: Path) -> None:
     workspace = Workspace.open(library)
     counts = dict(
-        workspace.sql("select language, count(*) from current_qa_pairs where accepted group by 1").fetchall()
+        sql_relation(
+            workspace, "select language, count(*) from current_qa_pairs where accepted group by 1"
+        ).fetchall()
     )
     major = max(counts, key=lambda lang: (counts[lang], lang))
     other = next(lang for lang in counts if lang != major)

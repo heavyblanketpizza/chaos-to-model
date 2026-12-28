@@ -1076,7 +1076,7 @@ def _pairs(  # noqa: PLR0913
                 )
             )
     assembly.judge = judging.outcome
-    assembly.spans = _spans(connection, [facts.pair for facts in found])
+    assembly.spans = spans_summary(connection, [facts.pair for facts in found])
     assembly.recipes.extend(_recipe_summaries([facts.pair for facts in found], recipe_kinds))
     return found
 
@@ -1109,7 +1109,7 @@ _RUN_CONFIGS = (
 UNRECORDED = "unrecorded"
 
 
-def _spans(connection: duckdb.DuckDBPyConnection, pairs: Sequence[QaPairRow]) -> SpansSummary | None:
+def spans_summary(connection: duckdb.DuckDBPyConnection, pairs: Sequence[QaPairRow]) -> SpansSummary | None:
     checked, unchecked = Counter[str](), Counter[str]()
     runs: set[str] = set()
     for pair in pairs:
@@ -1155,10 +1155,10 @@ def _recipe_summaries(
     rows: Sequence[_Made], recipe_kinds: Mapping[str, str] = MappingProxyType({})
 ) -> list[RecipeSummary]:
     names = sorted({row.recipe for row in rows})
-    return [_recipe(name, [row for row in rows if row.recipe == name], recipe_kinds) for name in names]
+    return [recipe_summary(name, [row for row in rows if row.recipe == name], recipe_kinds) for name in names]
 
 
-def _recipe(
+def recipe_summary(
     name: str, rows: Sequence[_Made], recipe_kinds: Mapping[str, str] = MappingProxyType({})
 ) -> RecipeSummary:
     first = rows[0]
@@ -1227,7 +1227,7 @@ def _write_sets(staging: Path, assembly: _Assembly) -> SetsSummary | None:
         questions=dict(sorted(sets.questions.items())),
         spans=assembly.spans,
         decontamination=None if sets.decontamination is None else _counts(sets.decontamination),
-        decontaminated=_write_decontamination(staging, sets),
+        decontaminated=write_decontamination(staging, sets),
         variants=_write_rl(staging, VARIANTS, sets.variants),
         sets=tuple(written),
         alt=alt,
@@ -1290,7 +1290,7 @@ def _write_set_assets(staging: Path, assembly: _Assembly) -> tuple[ExportFile, .
     return tuple(written)
 
 
-def _write_decontamination(staging: Path, sets: Sets) -> ExportFile | None:
+def write_decontamination(staging: Path, sets: Sets) -> ExportFile | None:
     if sets.decontamination is None:
         return None
     report = sets.decontamination

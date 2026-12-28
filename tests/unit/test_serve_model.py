@@ -468,7 +468,6 @@ esac
     clean_env["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
     clean_env["C2M_SIDECAR_BACKEND"] = "mlx"
 
-    # Case 1: page_reader crashes -> serve_paddle must be terminated, not orphaned
     began = time.monotonic()
     res1 = subprocess.run(
         ["bash", str(SIDECAR_SERVE), "paddleocr-vl"],
@@ -484,7 +483,6 @@ esac
     with pytest.raises(ProcessLookupError):
         os.kill(vlm_pid, 0)
 
-    # Case 2: serve_paddle crashes -> page_reader must be terminated, not hang 900s
     vlm_pid_file.unlink()
     reader_pid_file.unlink(missing_ok=True)
     began = time.monotonic()

@@ -1,5 +1,3 @@
-# pyright: reportUnknownMemberType=false
-
 import math
 from collections.abc import Generator
 from contextlib import contextmanager

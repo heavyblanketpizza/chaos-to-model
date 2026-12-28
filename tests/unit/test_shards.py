@@ -1,7 +1,7 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import hashlib
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any, cast
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -9,6 +9,7 @@ import pyarrow.parquet as pq
 from chaos_to_model.export.records import ExportRecord
 from chaos_to_model.export.shards import plan_shards, portable, write_shards
 from tests import factories
+from tests.typed import parquet_schema, parquet_table
 
 
 def record(split: str, number: int) -> ExportRecord:
@@ -31,10 +32,11 @@ def test_shards_split_by_split_and_size(tmp_path: Path) -> None:
 
 def test_shards_use_only_portable_list_types(tmp_path: Path) -> None:
     [file] = write_shards(tmp_path, [record("train", 0)], shard_rows=10, shard_bytes=1 << 30)
-    schema = pq.read_schema(tmp_path / file.path)
+    schema = parquet_schema(tmp_path / file.path)
     assert "fixed_size_list" not in str(schema)
-    table = pq.read_table(tmp_path / file.path)
-    assert table.to_pandas().shape == (1, len(schema))
+    table = parquet_table(tmp_path / file.path)
+    to_pandas = cast("Callable[[], Any]", table.to_pandas)
+    assert to_pandas().shape == (1, len(schema))
 
 
 def test_portable_rewrites_nested_fixed_size_lists() -> None:

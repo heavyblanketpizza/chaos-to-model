@@ -3,6 +3,7 @@ import json
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -15,6 +16,7 @@ from chaos_to_model.adapters.epub_images import epub_extract, epub_images
 from chaos_to_model.adapters.figure_images import (
     Box,
     Crop,
+    ImageQuality,
     crop_bytes,
     cut_asset,
     measure_quality_bytes,
@@ -106,8 +108,6 @@ type _Recorder = Callable[[AssetRow, bytes], None]
 
 
 class ExtractAssetsStage:
-    """Deterministic CPU-only extraction of figure, table, formula, and page binary assets into CAS."""
-
     name: ClassVar[str] = "assets"
     version: ClassVar[int] = ASSETS_VERSION
     fingerprint_keys: ClassVar[tuple[str, ...]] = ("pypdfium2", "pillow", "docling-core", "c2pa-python")
@@ -166,56 +166,26 @@ class ExtractAssetsStage:
                     )
                 )
 
+        job = _DocExtraction(
+            ctx=ctx,
+            doc=doc,
+            media=media,
+            path=path,
+            key=key,
+            doc_policy=doc_policy,
+            elements=elements,
+            citations=citations,
+            stage_step=stage_step,
+            record=record,
+        )
         if media.paginated:
-            self._extract_paginated(
-                ctx,
-                connection,
-                doc=doc,
-                media=media,
-                path=path,
-                key=key,
-                doc_policy=doc_policy,
-                elements=elements,
-                citations=citations,
-                stage_step=stage_step,
-                record=record,
-            )
+            self._extract_paginated(job, connection)
         elif media is MediaType.EPUB:
-            self._extract_epub(
-                ctx,
-                doc=doc,
-                path=path,
-                key=key,
-                doc_policy=doc_policy,
-                elements=elements,
-                citations=citations,
-                stage_step=stage_step,
-                record=record,
-            )
+            self._extract_epub(job)
         elif media in _OFFICE:
-            self._extract_office(
-                ctx,
-                connection,
-                doc=doc,
-                path=path,
-                key=key,
-                doc_policy=doc_policy,
-                citations=citations,
-                stage_step=stage_step,
-                record=record,
-            )
+            self._extract_office(job, connection)
         elif media in {MediaType.HTML, MediaType.MARKDOWN}:
-            self._extract_markup(
-                ctx,
-                doc=doc,
-                path=path,
-                key=key,
-                doc_policy=doc_policy,
-                elements=elements,
-                citations=citations,
-                stage_step=stage_step,
-                record=record,
-            )
+            self._extract_markup(job)
 
         head = HeadUpdate(entity="asset", key=doc, producer=key)
         return Output(
@@ -226,28 +196,14 @@ class ExtractAssetsStage:
             objects=blobs,
         )
 
-    def _extract_paginated(  # noqa: C901, PLR0912, PLR0913, PLR0915
-        self,
-        ctx: StageContext,
-        connection: duckdb.DuckDBPyConnection,
-        *,
-        doc: str,
-        media: MediaType,
-        path: Path,
-        key: Digest,
-        doc_policy: MiningPolicy,
-        elements: Sequence[tuple[Any, ...]],
-        citations: Mapping[tuple[str, str], tuple[str, ...]],
-        stage_step: Step,
-        record: _Recorder,
-    ) -> None:
-        sizes = _page_sizes(connection, doc, media)
+    def _extract_paginated(self, job: "_DocExtraction", connection: duckdb.DuckDBPyConnection) -> None:
+        sizes = _page_sizes(connection, job.doc, job.media)
         page_parses = {
-            int(page_no): str(parse_id) for page_no, parse_id in connection.execute(_PAGES, [doc]).fetchall()
+            int(page_no): str(parse_id)
+            for page_no, parse_id in connection.execute(_PAGES, [job.doc]).fetchall()
         }
-        page_digests: dict[int, str] = {}
         page_elements: defaultdict[int, list[tuple[str, Box]]] = defaultdict(list)
-        for _parse_id, self_ref, _label, _layer, page_no, bbox, *_rest in elements:
+        for _parse_id, self_ref, _label, _layer, page_no, bbox, *_rest in job.elements:
             if page_no is not None and bbox is not None:
                 page_elements[int(page_no)].append(
                     (
@@ -255,80 +211,75 @@ class ExtractAssetsStage:
                         (float(bbox["l"]), float(bbox["t"]), float(bbox["r"]), float(bbox["b"])),
                     )
                 )
+        state = _PageState(sizes=sizes, page_parses=page_parses, page_elements=page_elements, page_digests={})
+        self._extract_page_assets(job, state)
+        self._extract_body_elements(job, state)
+        if job.media is MediaType.PDF and self.config.detect_vectors:
+            self._extract_vector_regions(job, state)
 
-        if self.config.include_pages:
-            for page_no, parse_id in sorted(page_parses.items()):
-                size = sizes.get(page_no)
-                crop = render_page_asset(
-                    path,
-                    media,
-                    page_no,
-                    dpi=self.config.dpi,
-                    max_side=self.config.page_max_side,
-                    fmt=self.config.format,
-                )
-                page_digests[page_no] = crop.sha256
-                quality = measure_quality_bytes(crop.png)
-                asset_policy = _asset_policy(crop.png, crop.mime_type)
-                upstream = page_lineage(ctx, doc, page_no)
-                source = SourceRef(
-                    doc_sha256=doc,
-                    page=page_no,
-                    bbox_precision="page",
-                    element_ref=f"page:{page_no}",
-                    asset_sha256=crop.sha256,
-                )
-                row = make_object(
-                    AssetRow,
-                    producer=key,
-                    lineage=upstream.extend(stage_step, sources=(*upstream.sources, source)),
-                    doc_sha256=doc,
-                    parse_id=parse_id,
-                    anchor=f"page:{page_no}",
-                    role=AssetRole.PAGE,
-                    asset_sha256=crop.sha256,
-                    parent_page_sha256=crop.sha256,
-                    mime_type=crop.mime_type,
-                    width=crop.width,
-                    height=crop.height,
-                    byte_size=len(crop.png),
-                    page_no=page_no,
-                    raw_bbox=NormBBox(l=0.0, t=0.0, r=1.0, b=1.0),
-                    crop_bbox=NormBBox(l=0.0, t=0.0, r=1.0, b=1.0),
-                    page_width_pt=None if size is None else size[0],
-                    page_height_pt=None if size is None else size[1],
-                    render_dpi=self.config.dpi,
-                    caption_text="",
-                    citing_element_refs=(),
-                    structured_html=None,
-                    structured_latex=None,
-                    structured_table_md=None,
-                    svg_source=None,
-                    phash64=phash64_bytes(crop.png),
-                    entropy=quality.entropy,
-                    blur_variance=quality.blur_variance,
-                    aspect_ratio=quality.aspect_ratio,
-                    c2pa_mining_policy=asset_policy,
-                    effective_rights=strictest_policy(doc_policy, asset_policy),
-                )
-                record(row, crop.png)
+    def _extract_page_assets(self, job: "_DocExtraction", state: "_PageState") -> None:
+        if not self.config.include_pages:
+            return
+        for page_no, parse_id in sorted(state.page_parses.items()):
+            size = state.sizes.get(page_no)
+            crop = render_page_asset(
+                job.path,
+                job.media,
+                page_no,
+                dpi=self.config.dpi,
+                max_side=self.config.page_max_side,
+                fmt=self.config.format,
+            )
+            state.page_digests[page_no] = crop.sha256
+            quality = measure_quality_bytes(crop.png)
+            asset_policy = _asset_policy(crop.png, crop.mime_type)
+            upstream = page_lineage(job.ctx, job.doc, page_no)
+            source = SourceRef(
+                doc_sha256=job.doc,
+                page=page_no,
+                bbox_precision="page",
+                element_ref=f"page:{page_no}",
+                asset_sha256=crop.sha256,
+            )
+            job.record(
+                _asset_row(
+                    job,
+                    crop,
+                    _AssetSpec(
+                        quality=quality,
+                        asset_policy=asset_policy,
+                        lineage=upstream.extend(job.stage_step, sources=(*upstream.sources, source)),
+                        parse_id=parse_id,
+                        anchor=f"page:{page_no}",
+                        role=AssetRole.PAGE,
+                        parent_page_sha256=crop.sha256,
+                        page_no=page_no,
+                        raw_bbox=NormBBox(l=0.0, t=0.0, r=1.0, b=1.0),
+                        crop_bbox=NormBBox(l=0.0, t=0.0, r=1.0, b=1.0),
+                        size=size,
+                        render_dpi=self.config.dpi,
+                    ),
+                ),
+                crop.png,
+            )
 
+    def _extract_body_elements(self, job: "_DocExtraction", state: "_PageState") -> None:
         allowed_labels = {"picture"}
         if self.config.include_tables:
             allowed_labels.add("table")
         if self.config.include_formulas:
             allowed_labels.add("formula")
 
-        for parse_id, self_ref, label, layer, page_no, bbox, text, html, latex, lineage_raw in elements:
+        for parse_id, self_ref, label, layer, page_no, bbox, text, html, latex, lineage_raw in job.elements:
             if layer != "body" or label not in allowed_labels or page_no is None or bbox is None:
                 continue
-            size = sizes.get(int(page_no))
+            size = state.sizes.get(int(page_no))
             if size is None:
                 continue
             box: Box = (float(bbox["l"]), float(bbox["t"]), float(bbox["r"]), float(bbox["b"]))
             neighbors = tuple(
                 other_box
-                for other_ref, other_box in page_elements.get(int(page_no), ())
+                for other_ref, other_box in state.page_elements.get(int(page_no), ())
                 if other_ref != str(self_ref)
             )
             role = _LABEL_ROLES[str(label)]
@@ -339,8 +290,8 @@ class ExtractAssetsStage:
             )
             try:
                 crop, raw_norm, crop_norm = cut_asset(
-                    path,
-                    media,
+                    job.path,
+                    job.media,
                     int(page_no),
                     box,
                     size,
@@ -352,164 +303,124 @@ class ExtractAssetsStage:
                 )
             except ValueError:
                 continue
-            if not self._accepts(crop):
-                continue
-            quality = measure_quality_bytes(crop.png)
-            if quality.aspect_ratio > self.config.max_aspect_ratio or quality.is_low_info:
+            quality = self._accepted_quality(crop)
+            if quality is None:
                 continue
             asset_policy = _asset_policy(crop.png, crop.mime_type)
             caption = str(text or "") if role is AssetRole.FIGURE else ""
-            citing = _matched_citations(caption, role, citations)
             base_lineage = Lineage.model_validate(lineage_raw)
             source = SourceRef(
-                doc_sha256=doc,
+                doc_sha256=job.doc,
                 page=int(page_no),
                 bbox=BBox(l=box[0], t=box[1], r=box[2], b=box[3]),
                 bbox_precision="element",
                 element_ref=str(self_ref),
                 asset_sha256=crop.sha256,
             )
-            row = make_object(
-                AssetRow,
-                producer=key,
-                lineage=base_lineage.extend(stage_step, sources=(*base_lineage.sources, source)),
-                doc_sha256=doc,
-                parse_id=str(parse_id),
-                anchor=str(self_ref),
-                role=role,
-                asset_sha256=crop.sha256,
-                parent_page_sha256=page_digests.get(int(page_no)),
-                mime_type=crop.mime_type,
-                width=crop.width,
-                height=crop.height,
-                byte_size=len(crop.png),
-                page_no=int(page_no),
-                raw_bbox=raw_norm,
-                crop_bbox=crop_norm,
-                page_width_pt=size[0],
-                page_height_pt=size[1],
-                render_dpi=dpi,
-                caption_text=caption,
-                citing_element_refs=citing,
-                structured_html=None if html is None else str(html),
-                structured_latex=None if latex is None else str(latex),
-                structured_table_md=str(text) if role is AssetRole.TABLE and text else None,
-                svg_source=None,
-                phash64=phash64_bytes(crop.png),
-                entropy=quality.entropy,
-                blur_variance=quality.blur_variance,
-                aspect_ratio=quality.aspect_ratio,
-                c2pa_mining_policy=asset_policy,
-                effective_rights=strictest_policy(doc_policy, asset_policy),
-            )
-            record(row, crop.png)
-
-        if media is MediaType.PDF and self.config.detect_vectors:
-            for page_no, parse_id in sorted(page_parses.items()):
-                size = sizes.get(page_no)
-                if size is None:
-                    continue
-                excluded = tuple(other_box for _, other_box in page_elements.get(page_no, ()))
-                detected = vector_regions(path, page_no, excluded=excluded)
-                for idx, box in enumerate(detected):
-                    neighbors = (
-                        *excluded,
-                        *(other for other_idx, other in enumerate(detected) if other_idx != idx),
-                    )
-                    try:
-                        crop, raw_norm, crop_norm = cut_asset(
-                            path,
-                            media,
-                            page_no,
-                            box,
-                            size,
-                            dpi=self.config.chart_dpi,
-                            max_side=self.config.max_side,
-                            pad_ratio=self.config.pad_ratio,
-                            fmt=self.config.format,
-                            neighbors=neighbors,
-                        )
-                    except ValueError:
-                        continue
-                    if not self._accepts(crop):
-                        continue
-                    quality = measure_quality_bytes(crop.png)
-                    if quality.aspect_ratio > self.config.max_aspect_ratio or quality.is_low_info:
-                        continue
-                    asset_policy = _asset_policy(crop.png, crop.mime_type)
-                    anchor = f"vector:{page_no}:{idx}"
-                    upstream = page_lineage(ctx, doc, page_no)
-                    source = SourceRef(
-                        doc_sha256=doc,
-                        page=page_no,
-                        bbox=BBox(l=box[0], t=box[1], r=box[2], b=box[3]),
-                        bbox_precision="element",
-                        element_ref=anchor,
-                        asset_sha256=crop.sha256,
-                    )
-                    row = make_object(
-                        AssetRow,
-                        producer=key,
-                        lineage=upstream.extend(stage_step, sources=(*upstream.sources, source)),
-                        doc_sha256=doc,
-                        parse_id=parse_id,
-                        anchor=anchor,
-                        role=AssetRole.DIAGRAM,
-                        asset_sha256=crop.sha256,
-                        parent_page_sha256=page_digests.get(page_no),
-                        mime_type=crop.mime_type,
-                        width=crop.width,
-                        height=crop.height,
-                        byte_size=len(crop.png),
-                        page_no=page_no,
+            job.record(
+                _asset_row(
+                    job,
+                    crop,
+                    _AssetSpec(
+                        quality=quality,
+                        asset_policy=asset_policy,
+                        lineage=base_lineage.extend(job.stage_step, sources=(*base_lineage.sources, source)),
+                        parse_id=str(parse_id),
+                        anchor=str(self_ref),
+                        role=role,
+                        parent_page_sha256=state.page_digests.get(int(page_no)),
+                        page_no=int(page_no),
                         raw_bbox=raw_norm,
                         crop_bbox=crop_norm,
-                        page_width_pt=size[0],
-                        page_height_pt=size[1],
-                        render_dpi=self.config.chart_dpi,
-                        caption_text="",
-                        citing_element_refs=(),
-                        structured_html=None,
-                        structured_latex=None,
-                        structured_table_md=None,
-                        svg_source=None,
-                        phash64=phash64_bytes(crop.png),
-                        entropy=quality.entropy,
-                        blur_variance=quality.blur_variance,
-                        aspect_ratio=quality.aspect_ratio,
-                        c2pa_mining_policy=asset_policy,
-                        effective_rights=strictest_policy(doc_policy, asset_policy),
-                    )
-                    record(row, crop.png)
+                        size=size,
+                        render_dpi=dpi,
+                        caption_text=caption,
+                        citing_element_refs=_matched_citations(caption, role, job.citations),
+                        structured_html=None if html is None else str(html),
+                        structured_latex=None if latex is None else str(latex),
+                        structured_table_md=str(text) if role is AssetRole.TABLE and text else None,
+                    ),
+                ),
+                crop.png,
+            )
 
-    def _extract_epub(  # noqa: PLR0913
-        self,
-        ctx: StageContext,
-        *,
-        doc: str,
-        path: Path,
-        key: Digest,
-        doc_policy: MiningPolicy,
-        elements: Sequence[tuple[Any, ...]],
-        citations: Mapping[tuple[str, str], tuple[str, ...]],
-        stage_step: Step,
-        record: _Recorder,
-    ) -> None:
-        images = epub_images(path)
-        pictures = [row for row in elements if row[2] == "picture" and row[3] == "body"]
-        upstream = document_lineage(ctx, doc)
+    def _extract_vector_regions(self, job: "_DocExtraction", state: "_PageState") -> None:
+        for page_no, parse_id in sorted(state.page_parses.items()):
+            size = state.sizes.get(page_no)
+            if size is None:
+                continue
+            excluded = tuple(other_box for _, other_box in state.page_elements.get(page_no, ()))
+            detected = vector_regions(job.path, page_no, excluded=excluded)
+            for idx, box in enumerate(detected):
+                neighbors = (
+                    *excluded,
+                    *(other for other_idx, other in enumerate(detected) if other_idx != idx),
+                )
+                try:
+                    crop, raw_norm, crop_norm = cut_asset(
+                        job.path,
+                        job.media,
+                        page_no,
+                        box,
+                        size,
+                        dpi=self.config.chart_dpi,
+                        max_side=self.config.max_side,
+                        pad_ratio=self.config.pad_ratio,
+                        fmt=self.config.format,
+                        neighbors=neighbors,
+                    )
+                except ValueError:
+                    continue
+                quality = self._accepted_quality(crop)
+                if quality is None:
+                    continue
+                asset_policy = _asset_policy(crop.png, crop.mime_type)
+                anchor = f"vector:{page_no}:{idx}"
+                upstream = page_lineage(job.ctx, job.doc, page_no)
+                source = SourceRef(
+                    doc_sha256=job.doc,
+                    page=page_no,
+                    bbox=BBox(l=box[0], t=box[1], r=box[2], b=box[3]),
+                    bbox_precision="element",
+                    element_ref=anchor,
+                    asset_sha256=crop.sha256,
+                )
+                job.record(
+                    _asset_row(
+                        job,
+                        crop,
+                        _AssetSpec(
+                            quality=quality,
+                            asset_policy=asset_policy,
+                            lineage=upstream.extend(job.stage_step, sources=(*upstream.sources, source)),
+                            parse_id=parse_id,
+                            anchor=anchor,
+                            role=AssetRole.DIAGRAM,
+                            parent_page_sha256=state.page_digests.get(page_no),
+                            page_no=page_no,
+                            raw_bbox=raw_norm,
+                            crop_bbox=crop_norm,
+                            size=size,
+                            render_dpi=self.config.chart_dpi,
+                        ),
+                    ),
+                    crop.png,
+                )
+
+    def _extract_epub(self, job: "_DocExtraction") -> None:
+        images = epub_images(job.path)
+        pictures = [row for row in job.elements if row[2] == "picture" and row[3] == "body"]
+        upstream = document_lineage(job.ctx, job.doc)
         for index, image in enumerate(images):
             try:
                 extracted = epub_extract(
-                    path, image.member, max_side=self.config.max_side, fmt=self.config.format
+                    job.path, image.member, max_side=self.config.max_side, fmt=self.config.format
                 )
             except InvalidOutputError:
                 continue
             crop = extracted.crop
-            if not self._accepts(crop):
-                continue
-            quality = measure_quality_bytes(crop.png)
-            if quality.aspect_ratio > self.config.max_aspect_ratio or quality.is_low_info:
+            quality = self._accepted_quality(crop)
+            if quality is None:
                 continue
             asset_policy = _asset_policy(extracted.raw_bytes, extracted.raw_mime)
             matched = pictures[index] if index < len(pictures) else None
@@ -517,63 +428,34 @@ class ExtractAssetsStage:
             parse_id = str(matched[0]) if matched is not None else None
             caption = image.caption or image.alt or (str(matched[6]) if matched is not None else "")
             source = SourceRef(
-                doc_sha256=doc,
+                doc_sha256=job.doc,
                 element_ref=anchor,
                 asset_sha256=crop.sha256,
                 member_path=image.member,
             )
-            row = make_object(
-                AssetRow,
-                producer=key,
-                lineage=upstream.extend(stage_step, sources=(*upstream.sources, source)),
-                doc_sha256=doc,
-                parse_id=parse_id,
-                anchor=anchor,
-                role=AssetRole.FIGURE,
-                asset_sha256=crop.sha256,
-                parent_page_sha256=None,
-                mime_type=crop.mime_type,
-                width=crop.width,
-                height=crop.height,
-                byte_size=len(crop.png),
-                page_no=None,
-                raw_bbox=None,
-                crop_bbox=None,
-                page_width_pt=None,
-                page_height_pt=None,
-                render_dpi=None,
-                caption_text=caption,
-                citing_element_refs=_matched_citations(caption, AssetRole.FIGURE, citations),
-                structured_html=None,
-                structured_latex=None,
-                structured_table_md=None,
-                svg_source=None,
-                phash64=phash64_bytes(crop.png),
-                entropy=quality.entropy,
-                blur_variance=quality.blur_variance,
-                aspect_ratio=quality.aspect_ratio,
-                c2pa_mining_policy=asset_policy,
-                effective_rights=strictest_policy(doc_policy, asset_policy),
+            job.record(
+                _asset_row(
+                    job,
+                    crop,
+                    _AssetSpec(
+                        quality=quality,
+                        asset_policy=asset_policy,
+                        lineage=upstream.extend(job.stage_step, sources=(*upstream.sources, source)),
+                        parse_id=parse_id,
+                        anchor=anchor,
+                        role=AssetRole.FIGURE,
+                        caption_text=caption,
+                        citing_element_refs=_matched_citations(caption, AssetRole.FIGURE, job.citations),
+                    ),
+                ),
+                crop.png,
             )
-            record(row, crop.png)
 
-    def _extract_office(  # noqa: PLR0913
-        self,
-        ctx: StageContext,
-        connection: duckdb.DuckDBPyConnection,
-        *,
-        doc: str,
-        path: Path,
-        key: Digest,
-        doc_policy: MiningPolicy,
-        citations: Mapping[tuple[str, str], tuple[str, ...]],
-        stage_step: Step,
-        record: _Recorder,
-    ) -> None:
-        upstream = document_lineage(ctx, doc)
-        archive_media = office_media(path)
+    def _extract_office(self, job: "_DocExtraction", connection: duckdb.DuckDBPyConnection) -> None:
+        upstream = document_lineage(job.ctx, job.doc)
+        archive_media = office_media(job.path)
         used_media: set[str] = set()
-        for parse_id, _route, document_json in connection.execute(_PARSES, [doc]).fetchall():
+        for parse_id, _route, document_json in connection.execute(_PARSES, [job.doc]).fetchall():
             for embedded in extract_embedded_pictures(str(document_json)):
                 if embedded.image_bytes is None:
                     continue
@@ -583,10 +465,8 @@ class ExtractAssetsStage:
                     )
                 except (OSError, ValueError):
                     continue
-                if not self._accepts(crop):
-                    continue
-                quality = measure_quality_bytes(crop.png)
-                if quality.aspect_ratio > self.config.max_aspect_ratio or quality.is_low_info:
+                quality = self._accepted_quality(crop)
+                if quality is None:
                     continue
                 crop_phash = phash64_bytes(crop.png)
                 matched_media = match_office_media(
@@ -602,62 +482,35 @@ class ExtractAssetsStage:
                     )
                 role = AssetRole.CHART if embedded.tabular_chart_md else AssetRole.FIGURE
                 source = SourceRef(
-                    doc_sha256=doc,
+                    doc_sha256=job.doc,
                     element_ref=embedded.self_ref,
                     asset_sha256=crop.sha256,
                     member_path=member_path,
                 )
-                row = make_object(
-                    AssetRow,
-                    producer=key,
-                    lineage=upstream.extend(stage_step, sources=(*upstream.sources, source)),
-                    doc_sha256=doc,
-                    parse_id=str(parse_id),
-                    anchor=embedded.self_ref,
-                    role=role,
-                    asset_sha256=crop.sha256,
-                    parent_page_sha256=None,
-                    mime_type=crop.mime_type,
-                    width=crop.width,
-                    height=crop.height,
-                    byte_size=len(crop.png),
-                    page_no=None,
-                    raw_bbox=None,
-                    crop_bbox=None,
-                    page_width_pt=None,
-                    page_height_pt=None,
-                    render_dpi=None,
-                    caption_text=embedded.caption,
-                    citing_element_refs=_matched_citations(embedded.caption, role, citations),
-                    structured_html=None,
-                    structured_latex=None,
-                    structured_table_md=embedded.tabular_chart_md,
-                    svg_source=None,
-                    phash64=crop_phash,
-                    entropy=quality.entropy,
-                    blur_variance=quality.blur_variance,
-                    aspect_ratio=quality.aspect_ratio,
-                    c2pa_mining_policy=raw_policy,
-                    effective_rights=strictest_policy(doc_policy, raw_policy),
+                job.record(
+                    _asset_row(
+                        job,
+                        crop,
+                        _AssetSpec(
+                            quality=quality,
+                            asset_policy=raw_policy,
+                            lineage=upstream.extend(job.stage_step, sources=(*upstream.sources, source)),
+                            parse_id=str(parse_id),
+                            anchor=embedded.self_ref,
+                            role=role,
+                            caption_text=embedded.caption,
+                            citing_element_refs=_matched_citations(embedded.caption, role, job.citations),
+                            structured_table_md=embedded.tabular_chart_md,
+                            phash64=crop_phash,
+                        ),
+                    ),
+                    crop.png,
                 )
-                record(row, crop.png)
 
-    def _extract_markup(  # noqa: PLR0913
-        self,
-        ctx: StageContext,
-        *,
-        doc: str,
-        path: Path,
-        key: Digest,
-        doc_policy: MiningPolicy,
-        elements: Sequence[tuple[Any, ...]],
-        citations: Mapping[tuple[str, str], tuple[str, ...]],
-        stage_step: Step,
-        record: _Recorder,
-    ) -> None:
-        raw = path.read_text(encoding="utf-8", errors="replace")
-        pictures = [row for row in elements if row[2] == "picture" and row[3] == "body"]
-        upstream = document_lineage(ctx, doc)
+    def _extract_markup(self, job: "_DocExtraction") -> None:
+        raw = job.path.read_text(encoding="utf-8", errors="replace")
+        pictures = [row for row in job.elements if row[2] == "picture" and row[3] == "body"]
+        upstream = document_lineage(job.ctx, job.doc)
         for index, match in enumerate(_DATA_IMG.finditer(raw)):
             mime, encoded = match.group(1).lower(), match.group(2)
             try:
@@ -665,10 +518,8 @@ class ExtractAssetsStage:
                 crop = crop_bytes(data, max_side=self.config.max_side, fmt=self.config.format)
             except (ValueError, OSError):
                 continue
-            if not self._accepts(crop):
-                continue
-            quality = measure_quality_bytes(crop.png)
-            if quality.aspect_ratio > self.config.max_aspect_ratio or quality.is_low_info:
+            quality = self._accepted_quality(crop)
+            if quality is None:
                 continue
             asset_policy = _asset_policy(data, mime)
             matched = pictures[index] if index < len(pictures) else None
@@ -676,47 +527,118 @@ class ExtractAssetsStage:
             parse_id = str(matched[0]) if matched is not None else None
             caption = str(matched[6] or "") if matched is not None else ""
             base_lineage = Lineage.model_validate(matched[9]) if matched is not None else upstream
-            source = SourceRef(doc_sha256=doc, element_ref=anchor, asset_sha256=crop.sha256)
-            row = make_object(
-                AssetRow,
-                producer=key,
-                lineage=base_lineage.extend(stage_step, sources=(*base_lineage.sources, source)),
-                doc_sha256=doc,
-                parse_id=parse_id,
-                anchor=anchor,
-                role=AssetRole.FIGURE,
-                asset_sha256=crop.sha256,
-                parent_page_sha256=None,
-                mime_type=crop.mime_type,
-                width=crop.width,
-                height=crop.height,
-                byte_size=len(crop.png),
-                page_no=None,
-                raw_bbox=None,
-                crop_bbox=None,
-                page_width_pt=None,
-                page_height_pt=None,
-                render_dpi=None,
-                caption_text=caption,
-                citing_element_refs=_matched_citations(caption, AssetRole.FIGURE, citations),
-                structured_html=None,
-                structured_latex=None,
-                structured_table_md=None,
-                svg_source=None,
-                phash64=phash64_bytes(crop.png),
-                entropy=quality.entropy,
-                blur_variance=quality.blur_variance,
-                aspect_ratio=quality.aspect_ratio,
-                c2pa_mining_policy=asset_policy,
-                effective_rights=strictest_policy(doc_policy, asset_policy),
+            source = SourceRef(doc_sha256=job.doc, element_ref=anchor, asset_sha256=crop.sha256)
+            job.record(
+                _asset_row(
+                    job,
+                    crop,
+                    _AssetSpec(
+                        quality=quality,
+                        asset_policy=asset_policy,
+                        lineage=base_lineage.extend(job.stage_step, sources=(*base_lineage.sources, source)),
+                        parse_id=parse_id,
+                        anchor=anchor,
+                        role=AssetRole.FIGURE,
+                        caption_text=caption,
+                        citing_element_refs=_matched_citations(caption, AssetRole.FIGURE, job.citations),
+                    ),
+                ),
+                crop.png,
             )
-            record(row, crop.png)
+
+    def _accepted_quality(self, crop: Crop) -> ImageQuality | None:
+        if not self._accepts(crop):
+            return None
+        quality = measure_quality_bytes(crop.png)
+        if quality.aspect_ratio > self.config.max_aspect_ratio or quality.is_low_info:
+            return None
+        return quality
 
     def _accepts(self, crop: Crop) -> bool:
         return (
             crop.width * crop.height >= self.config.min_pixels
             and min(crop.width, crop.height) >= self.config.min_side
         )
+
+
+@dataclass(frozen=True, slots=True)
+class _DocExtraction:
+    ctx: StageContext
+    doc: str
+    media: MediaType
+    path: Path
+    key: Digest
+    doc_policy: MiningPolicy
+    elements: Sequence[tuple[Any, ...]]
+    citations: Mapping[tuple[str, str], tuple[str, ...]]
+    stage_step: Step
+    record: _Recorder
+
+
+@dataclass(slots=True)
+class _PageState:
+    sizes: Mapping[int, tuple[float, float]]
+    page_parses: Mapping[int, str]
+    page_elements: Mapping[int, Sequence[tuple[str, Box]]]
+    page_digests: dict[int, str]
+
+
+@dataclass(frozen=True, slots=True)
+class _AssetSpec:
+    quality: ImageQuality
+    asset_policy: MiningPolicy
+    lineage: Lineage
+    parse_id: str | None
+    anchor: str
+    role: AssetRole
+    parent_page_sha256: str | None = None
+    page_no: int | None = None
+    raw_bbox: NormBBox | None = None
+    crop_bbox: NormBBox | None = None
+    size: tuple[float, float] | None = None
+    render_dpi: int | None = None
+    caption_text: str = ""
+    citing_element_refs: tuple[str, ...] = ()
+    structured_html: str | None = None
+    structured_latex: str | None = None
+    structured_table_md: str | None = None
+    phash64: str | None = None
+
+
+def _asset_row(job: _DocExtraction, crop: Crop, spec: _AssetSpec) -> AssetRow:
+    return make_object(
+        AssetRow,
+        producer=job.key,
+        lineage=spec.lineage,
+        doc_sha256=job.doc,
+        parse_id=spec.parse_id,
+        anchor=spec.anchor,
+        role=spec.role,
+        asset_sha256=crop.sha256,
+        parent_page_sha256=spec.parent_page_sha256,
+        mime_type=crop.mime_type,
+        width=crop.width,
+        height=crop.height,
+        byte_size=len(crop.png),
+        page_no=spec.page_no,
+        raw_bbox=spec.raw_bbox,
+        crop_bbox=spec.crop_bbox,
+        page_width_pt=None if spec.size is None else spec.size[0],
+        page_height_pt=None if spec.size is None else spec.size[1],
+        render_dpi=spec.render_dpi,
+        caption_text=spec.caption_text,
+        citing_element_refs=spec.citing_element_refs,
+        structured_html=spec.structured_html,
+        structured_latex=spec.structured_latex,
+        structured_table_md=spec.structured_table_md,
+        svg_source=None,
+        phash64=phash64_bytes(crop.png) if spec.phash64 is None else spec.phash64,
+        entropy=spec.quality.entropy,
+        blur_variance=spec.quality.blur_variance,
+        aspect_ratio=spec.quality.aspect_ratio,
+        c2pa_mining_policy=spec.asset_policy,
+        effective_rights=strictest_policy(job.doc_policy, spec.asset_policy),
+    )
 
 
 def _asset_policy(data: bytes, mime: str) -> MiningPolicy:

@@ -1,26 +1,19 @@
-# pyright: reportUnknownMemberType=false, reportPrivateImportUsage=false, reportUnknownVariableType=false, reportUnknownArgumentType=false, reportUnknownLambdaType=false
-
 import base64
 import hashlib
 import io
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import patch
 
-import lance
 import pyarrow as pa
 import pypdfium2 as pdfium
 import pytest
-from docling_core.types.doc import (
-    BoundingBox,
-    CoordOrigin,
-    DocItemLabel,
-    DoclingDocument,
-    ImageRef,
-    ProvenanceItem,
-    Size,
-)
+from docling_core.types.doc.base import BoundingBox, CoordOrigin, Size
+from docling_core.types.doc.common.reference import ImageRef, ProvenanceItem
+from docling_core.types.doc.document import DoclingDocument
+from docling_core.types.doc.labels import DocItemLabel
 from PIL import Image, ImageDraw
 from pydantic import AnyUrl
 
@@ -29,6 +22,7 @@ from chaos_to_model.adapters.pdfium import render_page, vector_regions
 from chaos_to_model.adapters.sniff import MediaType
 from chaos_to_model.config import AssetsConfig, ComposeConfig, RunnerConfig
 from chaos_to_model.core.curation import FigureKind
+from chaos_to_model.core.digest import Digest
 from chaos_to_model.core.errors import WorkspaceError
 from chaos_to_model.core.lineage import BBox, Lineage, SourceRef
 from chaos_to_model.core.model import Frozen
@@ -64,6 +58,7 @@ from chaos_to_model.store.tables import TableStore
 from chaos_to_model.workspace import Workspace
 from tests import corpus, factories, figures
 from tests.pipeline.helpers import inline
+from tests.typed import schema_fields, struct_fields, write_lance
 
 
 def _rich_image(width: int = 256, height: int = 256) -> Image.Image:
@@ -76,16 +71,18 @@ def _rich_image(width: int = 256, height: int = 256) -> Image.Image:
 
 
 def _strip_source_ref_tail(schema: pa.Schema) -> pa.Schema:
-    fields: list[pa.Field[Any]] = []
-    for field in schema:
+    fields: list[pa.Field[pa.DataType]] = []
+    for field in schema_fields(schema):
         if field.name == "lineage" and pa.types.is_struct(field.type):
-            lineage_children: list[pa.Field[Any]] = []
-            for sub in field.type:
+            lineage_children: list[pa.Field[pa.DataType]] = []
+            for sub in struct_fields(field.type):
                 if sub.name == "sources" and pa.types.is_list(sub.type):
                     item_struct = sub.type.value_type
                     assert pa.types.is_struct(item_struct)
                     trimmed = [
-                        child for child in item_struct if child.name not in {"asset_sha256", "member_path"}
+                        child
+                        for child in struct_fields(item_struct)
+                        if child.name not in {"asset_sha256", "member_path"}
                     ]
                     lineage_children.append(
                         pa.field(
@@ -113,30 +110,28 @@ def _strip_source_keys(record: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-# --- A1: Nested SourceRef schema drift migration ---
-
-
 def test_a1_nested_source_ref_migration_preserves_rows_and_indexes(tmp_path: Path) -> None:
     ws = Workspace.init(tmp_path / "ws", sandbox=False)
     tables = TableStore(ws.root)
 
-    # Rewrite files (nested-only drift) and blocks (nested + top-level trailing nullable columns)
     old_file_schema = _strip_source_ref_tail(arrow_schema(FileRow))
     old_file_row = _strip_source_keys(factories.SAMPLES["files"]().model_dump())
-    lance.write_dataset(
+    write_lance(
         pa.Table.from_pylist([old_file_row], schema=old_file_schema),
-        str(tables.path("files")),
+        tables.path("files"),
         mode="overwrite",
     )
 
     old_block_schema = _strip_source_ref_tail(arrow_schema(BlockRow))
-    old_block_schema = pa.schema([f for f in old_block_schema if f.name not in {"segments", "asset_ids"}])
+    old_block_schema = pa.schema(
+        [f for f in schema_fields(old_block_schema) if f.name not in {"segments", "asset_ids"}]
+    )
     old_block_row = _strip_source_keys(factories.SAMPLES["blocks"]().model_dump())
     old_block_row.pop("segments", None)
     old_block_row.pop("asset_ids", None)
-    lance.write_dataset(
+    write_lance(
         pa.Table.from_pylist([old_block_row], schema=old_block_schema),
-        str(tables.path("blocks")),
+        tables.path("blocks"),
         mode="overwrite",
     )
 
@@ -144,7 +139,6 @@ def test_a1_nested_source_ref_migration_preserves_rows_and_indexes(tmp_path: Pat
     assert reopened.root == ws.root
     tables.verify_schemas()
 
-    # Existing rows preserved with new nullable fields padded as None
     [migrated_file] = tables.rows("files", FileRow)
     assert migrated_file.lineage.sources[0].asset_sha256 is None
     assert migrated_file.lineage.sources[0].member_path is None
@@ -153,11 +147,9 @@ def test_a1_nested_source_ref_migration_preserves_rows_and_indexes(tmp_path: Pat
     assert migrated_block.asset_ids is None
     assert migrated_block.lineage.sources[0].asset_sha256 is None
 
-    # Scalar BTREE index restored after overwrite
     block_indexes = [list(idx.field_names) for idx in tables.dataset("blocks").describe_indices()]
     assert block_indexes == [["doc_sha256"]]
 
-    # New inserts with populated SourceRef fields succeed
     new_row = make_object(
         FileRow,
         producer="p2",
@@ -177,40 +169,37 @@ def test_a1_incompatible_and_missing_required_nested_schema_still_rejected(tmp_p
     tables = TableStore(tmp_path / "ws")
     tables.create_all()
 
-    # Incompatible nested type change (doc_sha256 changed from string to int64)
     expected = arrow_schema(FileRow)
-    bad_fields = [pa.field("size", pa.string(), nullable=False) if f.name == "size" else f for f in expected]
-    lance.write_dataset(
+    bad_fields = [
+        pa.field("size", pa.string(), nullable=False) if f.name == "size" else f
+        for f in schema_fields(expected)
+    ]
+    write_lance(
         pa.Table.from_pylist([], schema=pa.schema(bad_fields)),
-        str(tables.path("files")),
+        tables.path("files"),
         mode="overwrite",
     )
     tables.create_all()
     with pytest.raises(WorkspaceError, match="files"):
         tables.verify_schemas()
 
-    # Missing non-nullable nested field (drop bbox_precision which is non-nullable in SourceRef)
     tables_req = TableStore(tmp_path / "ws_req")
     tables_req.create_all()
     page_schema = arrow_schema(PageRow)
-    trimmed_fields: list[pa.Field[Any]] = []
-    for f in page_schema:
+    trimmed_fields: list[pa.Field[pa.DataType]] = []
+    for f in schema_fields(page_schema):
         if f.name == "features" and pa.types.is_struct(f.type):
-            # Drop trailing non-nullable field tiny_font_chars
-            inner = [sub for sub in f.type if sub.name != "tiny_font_chars"]
+            inner = [sub for sub in struct_fields(f.type) if sub.name != "tiny_font_chars"]
             trimmed_fields.append(pa.field("features", pa.struct(inner), nullable=f.nullable))
         else:
             trimmed_fields.append(f)
-    lance.write_dataset(
+    write_lance(
         pa.Table.from_pylist([], schema=pa.schema(trimmed_fields)),
-        str(tables_req.path("pages")),
+        tables_req.path("pages"),
         mode="overwrite",
     )
     with pytest.raises(WorkspaceError, match=r"pages.*tiny_font_chars"):
         tables_req.create_all()
-
-
-# --- A2: ExtractAssetsStage.pending() cache invalidation ---
 
 
 def test_a2_assets_cache_invalidates_after_escalation_and_review(tmp_path: Path) -> None:
@@ -342,7 +331,6 @@ def test_a2_assets_cache_invalidates_after_escalation_and_review(tmp_path: Path)
         ("compose", 1, 0),
     ]
 
-    # Idempotent repeat run must be cached
     rep_cached = runner.run()
     assert [(s.name, s.executed, s.cached) for s in rep_cached.stages] == [
         ("flatten", 0, 1),
@@ -350,7 +338,6 @@ def test_a2_assets_cache_invalidates_after_escalation_and_review(tmp_path: Path)
         ("compose", 0, 1),
     ]
 
-    # Escalate page 1 to a VLM parse that detects #/pictures/0
     parse_vlm = make_object(
         ParseRow,
         producer="p_parse_vlm",
@@ -395,9 +382,6 @@ def test_a2_assets_cache_invalidates_after_escalation_and_review(tmp_path: Path)
     ]
     con = StageContext(ws, "chk", fp).sql()
     assert con.execute("select anchor, role from current_assets").fetchall() == [("#/pictures/0", "figure")]
-
-
-# --- A3: vector_regions() rotations, CropBox, Form XObject CTM, background rect ---
 
 
 def _write_raw_pdf(
@@ -500,7 +484,6 @@ def test_a3_vector_regions_form_xobject_ctm_and_slide_background_filter(tmp_path
     with Image.open(io.BytesIO(crop.png)) as cropped:
         assert _red_pixel_count(cropped) == total_red
 
-    # Slide background fill + 7 bullet squares must NOT fuse into a full-page vector region
     slide_cmds = ["0.95 0.95 0.95 rg 0 0 720 540 re f", "0 0 0 rg"] + [
         f"60 {440 - i * 40} 6 6 re f" for i in range(7)
     ]
@@ -508,17 +491,17 @@ def test_a3_vector_regions_form_xobject_ctm_and_slide_background_filter(tmp_path
     assert vector_regions(pdf_slide, 1) == ()
 
 
-# --- A4: C2PA opt-out preservation in EPUB and Office + EPUB WebP format ---
-
-
 def test_a4_c2pa_preserved_for_epub_and_office_and_epub_honors_webp(tmp_path: Path) -> None:
     rich = _rich_image(256, 256)
     signed_jpg = tmp_path / "signed.jpg"
-    with patch("PIL.Image.new", side_effect=lambda *_a, **_kw: rich.copy()):
+
+    def _copy_rich(*_args: object, **_kwargs: object) -> Image.Image:
+        return rich.copy()
+
+    with patch("PIL.Image.new", side_effect=_copy_rich):
         corpus.c2pa_signed_jpeg(signed_jpg, {"cawg.ai_training": "notAllowed"})
     jpg_bytes = signed_jpg.read_bytes()
 
-    # Unsigned distinct image for multi-image DOCX verification
     plain_im = Image.new("RGB", (200, 160), (20, 40, 200))
     pdraw = ImageDraw.Draw(plain_im)
     for x in range(0, 200, 10):
@@ -527,20 +510,17 @@ def test_a4_c2pa_preserved_for_epub_and_office_and_epub_honors_webp(tmp_path: Pa
     plain_im.save(plain_buf, format="PNG")
     plain_png = plain_buf.getvalue()
 
-    # Build EPUB containing C2PA-signed JPEG
     epub = figures.epub(
         tmp_path / "book.epub",
         ['<figure><img src="../fig1.jpg" alt="Photo"/><figcaption>Figure 1</figcaption></figure>'],
         {"fig1.jpg": jpg_bytes},
     )
 
-    # Build DOCX archive with both signed JPEG and unsigned PNG in word/media/
     docx = tmp_path / "doc.docx"
     with zipfile.ZipFile(docx, "w") as zf:
         zf.writestr("word/media/image1.jpeg", jpg_bytes)
         zf.writestr("word/media/image2.png", plain_png)
 
-    # Simulate Docling re-encoding word/media/image1.jpeg to PNG inside docling_json
     reencoded_buf = io.BytesIO()
     with Image.open(io.BytesIO(jpg_bytes)) as opened:
         opened.save(reencoded_buf, format="PNG")
@@ -644,13 +624,9 @@ def test_a4_c2pa_preserved_for_epub_and_office_and_epub_honors_webp(tmp_path: Pa
     ]
 
 
-# --- A5: Visual boilerplate filter respects work grouping and identical visual sets ---
-
-
 def test_a5_boilerplate_filter_preserves_multi_copy_works_and_filters_logos() -> None:
     shared = [("a" * 64, "1234567890abcdef"), ("b" * 64, "fedcba0987654321"), ("c" * 64, "0f0f0f0f0f0f0f0f")]
 
-    # 3 identical image-only copies stay in 1 work
     g3, l3 = cluster_documents(
         {"copy1": (EMPTY,) * 8, "copy2": (EMPTY,) * 8, "copy3": (EMPTY,) * 8},
         {"copy1": "1" * 64, "copy2": "2" * 64, "copy3": "3" * 64},
@@ -663,7 +639,6 @@ def test_a5_boilerplate_filter_preserves_multi_copy_works_and_filters_logos() ->
     assert g3.groups() == [["copy1", "copy2", "copy3"]]
     assert all(link.reason == "visual_exact" for link in l3)
 
-    # 3 text duplicates + 1 translated copy collapse to 1 work (even with 1 shared figure)
     single = [("a" * 64, "1234567890abcdef")]
     g4, _ = cluster_documents(
         {
@@ -681,7 +656,6 @@ def test_a5_boilerplate_filter_preserves_multi_copy_works_and_filters_logos() ->
     )
     assert g4.groups() == [["copy1", "copy2", "copy3", "copy4_tr"]]
 
-    # 3 unrelated books sharing ONLY a publisher logo remain 3 separate works
     logo = ("9" * 64, "0000000000000000")
     g_logo, l_logo = cluster_documents(
         {"b1": (1, 1, 1, 1, 1, 1, 1, 1), "b2": (2, 2, 2, 2, 2, 2, 2, 2), "b3": (3, 3, 3, 3, 3, 3, 3, 3)},
@@ -694,9 +668,6 @@ def test_a5_boilerplate_filter_preserves_multi_copy_works_and_filters_logos() ->
     )
     assert g_logo.groups() == [["b1"], ["b2"], ["b3"]]
     assert l_logo == []
-
-
-# --- A6: Symmetric one-to-one visual_near matching ---
 
 
 def test_a6_visual_near_is_symmetric_and_one_to_one() -> None:
@@ -717,7 +688,6 @@ def test_a6_visual_near_is_symmetric_and_one_to_one() -> None:
     assert visual_document_links({"doc_1": assets_x, "doc_2": assets_y}, boilerplate_works=3) == []
     assert visual_document_links({"doc_1": assets_y, "doc_2": assets_x}, boilerplate_works=3) == []
 
-    # Genuine one-to-one near match works identically in both directions
     pair_a = [("1" * 64, "0000000000000000"), ("2" * 64, "ffffffffffffffff")]
     pair_b = [("3" * 64, "0000000000000001"), ("4" * 64, "fffffffffffffffe")]
     fwd = visual_document_links({"doc_1": pair_a, "doc_2": pair_b}, boilerplate_works=3)
@@ -725,9 +695,6 @@ def test_a6_visual_near_is_symmetric_and_one_to_one() -> None:
     assert len(fwd) == 1
     assert len(rev) == 1
     assert fwd[0][2:] == rev[0][2:]
-
-
-# --- A7: ComposeStage._in_reading_order() scoped by parse_id and page_no ---
 
 
 def test_a7_compose_no_cross_parse_collision_and_preserves_multipage_assets() -> None:
@@ -800,7 +767,6 @@ def test_a7_compose_no_cross_parse_collision_and_preserves_multipage_assets() ->
             effective_rights="unspecified",
         )
 
-    # Scenario A: two parses share #/pictures/0; parse_p1 has FigureRow only, parse_p2 has AssetRow
     els_a = [
         mk_el("parse_p1", 1, 0, "#/texts/0", "text", "Page 1 intro."),
         mk_el("parse_p1", 1, 1, "#/pictures/0", "picture", "Tiny logo"),
@@ -839,7 +805,6 @@ def test_a7_compose_no_cross_parse_collision_and_preserves_multipage_assets() ->
     assert blocks_a[1].element_ids == (els_a[1].id,)
     assert blocks_a[3].element_ids == (els_a[3].id,)
 
-    # Scenario B: multi-provenance #/pictures/0 across pages 1 and 2
     els_b = [
         mk_el("p1", 1, 0, "#/texts/0", "text", "Page 1 text."),
         mk_el("p1", 1, 1, "#/pictures/0", "picture", ""),
@@ -855,9 +820,6 @@ def test_a7_compose_no_cross_parse_collision_and_preserves_multipage_assets() ->
         ("text", (2,), ()),
         ("figure", (2,), ("2" * 64,)),
     ]
-
-
-# --- A8: ExtractAssetsStage._extract_markup() anchors images in reading order ---
 
 
 def test_a8_markup_assets_anchor_to_parsed_pictures_in_reading_order(tmp_path: Path) -> None:
@@ -963,9 +925,6 @@ def test_a8_markup_assets_anchor_to_parsed_pictures_in_reading_order(tmp_path: P
     assert fig_block[0] == "Introduction"
     assert fig_block[1] == "body"
     assert fig_block[4] == 1
-
-
-# --- A9: DecompressionBombError skipped cleanly in markup & office extraction ---
 
 
 def _bomb_png_bytes() -> bytes:
@@ -1087,9 +1046,6 @@ def test_a9_decompression_bomb_skipped_without_failing_markup_or_office_unit(tmp
     assert counts == {"html": 1, "docx": 1}
 
 
-# --- A10: crop_bytes() honors EXIF Orientation ---
-
-
 def test_a10_crop_bytes_applies_exif_transpose() -> None:
     upright = Image.new("RGB", (200, 400), (0, 0, 255))
     ImageDraw.Draw(upright).rectangle([0, 0, 199, 199], fill=(255, 0, 0))
@@ -1111,9 +1067,6 @@ def test_a10_crop_bytes_applies_exif_transpose() -> None:
         assert bot_px[2] > 240
         assert bot_px[0] < 20
         assert dict(out.getexif()) == {}
-
-
-# --- A11: build_chunks() keeps captions bound to figures ---
 
 
 def test_a11_build_chunks_keeps_caption_bound_with_intervening_ocr_or_above_figure() -> None:
@@ -1176,7 +1129,6 @@ def test_a11_build_chunks_keeps_caption_bound_with_intervening_ocr_or_above_figu
             picture_ref=pic_ref,
         )
 
-    # Case A: figure -> OCR chart text -> caption
     els_a = [
         mk_el(0, "#/texts/0", "text", "Intro prose paragraph before the chart."),
         mk_el(1, "#/pictures/0", "picture", "Figure 1: Sales."),
@@ -1189,7 +1141,6 @@ def test_a11_build_chunks_keeps_caption_bound_with_intervening_ocr_or_above_figu
     assert fig_chunk_a.first_block <= 2 <= fig_chunk_a.last_block
     assert fig_chunk_a.first_block <= 3 <= fig_chunk_a.last_block
 
-    # Case B: caption above figure
     els_b = [
         mk_el(0, "#/texts/0", "text", "A" * 500),
         mk_el(1, "#/texts/1", "caption", "Figure 1: Sales above figure."),
@@ -1199,9 +1150,6 @@ def test_a11_build_chunks_keeps_caption_bound_with_intervening_ocr_or_above_figu
     chunks_b = build_chunks(blocks_b, build_sections(blocks_b), target=650)
     fig_chunk_b = next(c for c in chunks_b if c.first_block <= 2 <= c.last_block)
     assert fig_chunk_b.first_block <= 1 <= fig_chunk_b.last_block
-
-
-# --- A12: Runner._stored() validates all digests before writing to CAS ---
 
 
 def test_a12_runner_stored_does_not_leak_cas_blobs_on_digest_failure(tmp_path: Path) -> None:
@@ -1219,20 +1167,20 @@ def test_a12_runner_stored_does_not_leak_cas_blobs_on_digest_failure(tmp_path: P
         pass
 
     class _BadStage:
-        name = "assets"
-        version = 1
-        fingerprint_keys = ()
-        owns = ("asset",)
+        name: ClassVar[str] = "assets"
+        version: ClassVar[int] = 1
+        fingerprint_keys: ClassVar[tuple[str, ...]] = ()
+        owns: ClassVar[tuple[str, ...]] = ("asset",)
 
         def __init__(self) -> None:
             self.config = _Cfg()
             self.executor = ExecutorSpec(kind="inline")
 
-        def pending(self, ctx: StageContext) -> list[Unit]:
+        def pending(self, ctx: StageContext) -> Iterator[Unit]:
             del ctx
-            return [Unit(key="a" * 64, inputs={"doc_sha256": "a" * 64})]
+            yield Unit(key="a" * 64, inputs={"doc_sha256": "a" * 64})
 
-        def run(self, unit: Unit, key: str, ctx: StageContext) -> Output:
+        def run(self, unit: Unit, key: Digest, ctx: StageContext) -> Output:
             del ctx
             return Output(
                 rows={},
@@ -1240,7 +1188,7 @@ def test_a12_runner_stored_does_not_leak_cas_blobs_on_digest_failure(tmp_path: P
                 objects={preexisting_sha: preexisting_blob, good_sha: good_blob, "f" * 64: bad_blob},
             )
 
-    rep = Runner(ws, [_BadStage()], RunnerConfig(), {}).run()  # pyright: ignore[reportArgumentType]
+    rep = Runner(ws, [_BadStage()], RunnerConfig(), {}).run()
     assert [(s.name, s.executed, s.failed) for s in rep.stages] == [("assets", 1, 1)]
     assert not objects.exists(good_sha)
     assert objects.exists(preexisting_sha)

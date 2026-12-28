@@ -1,14 +1,3 @@
-"""Natural Harmonic-Field 22-band RTA FFT engine, OLED palettes, and smooth VU physics.
-
-Ports the accepted `v4_r3` Signal Deck harmonic-field RTA synthesizer:
-- 2-octave C2 quintic 1D value noise + 3 Gaussian register fBm swells + 3 standing cosine modes
-- 0.62 spectral tilt damping + single-pass mean-preserving filter-bank coupling
-- One-time startup 2-pass post-IIR per-band EQ calibration
-- Smooth `tanh` attack slew limiter + causal asymmetric RTA IIR ballistics
-- Zero-v0 kinematic peak-hold gravity + exact 30 Hz lattice with symmetric interpolation
-- Smooth causal mode/palette crossfades and zero stage-index discontinuities
-"""
-
 from __future__ import annotations
 
 import math
@@ -139,8 +128,6 @@ def _noise_series(k_start: int, n_ticks: int, step: float, phase: float, sp2: in
 
 @dataclass(frozen=True, slots=True)
 class FftSnapshot:
-    """Immutable 22-band RTA FFT snapshot for one frame."""
-
     levels: tuple[float, ...]
     peaks: tuple[float, ...]
     energy: float
@@ -1166,8 +1153,6 @@ def _build_snapshot(
 
 
 class RtaFftState:
-    """Stateful causal real-time 22-band RTA FFT engine for live deck sessions."""
-
     def __init__(self, *, initial_mode: FftMode = "standby") -> None:
         self._mode: FftMode = initial_mode
         self._palette_from: FftMode = initial_mode
@@ -1187,7 +1172,6 @@ class RtaFftState:
         self._cache_pk: list[float] = [0.0] * FFT_BANDS
 
     def reset(self, *, initial_mode: FftMode = "standby") -> None:
-        """Reset all RTA IIR envelopes, peaks, and crossfade state."""
         self._mode = initial_mode
         self._palette_from = initial_mode
         self._mode_changed_at = -10.0
@@ -1248,7 +1232,6 @@ class RtaFftState:
         return self._cache_env, self._cache_pk
 
     def step(self, t: float, *, mode: FftMode, activity: float = _ACT_NOMINAL) -> FftSnapshot:
-        """Advance causal RTA state to timestamp `t` and return an interpolated `FftSnapshot`."""
         t_safe = max(0.0, t) if math.isfinite(t) else (self._last_t if self._initialized else 0.0)
         act = _clamp(activity)
 
@@ -1306,7 +1289,6 @@ def eval_fft_at(
     mode_age: float = 1.0,
     prev_mode: FftMode | None = None,
 ) -> FftSnapshot:
-    """Pure deterministic stateless evaluator of the 22-band RTA FFT at timestamp `t`."""
     t_safe = max(0.0, t) if math.isfinite(t) else 0.0
     act = _clamp(activity)
     age = 1.0 if not math.isfinite(mode_age) else max(0.0, mode_age)
@@ -1361,7 +1343,6 @@ def eval_fft_at(
 
 
 def resample_fft_area(levels: Sequence[float], target_n: int) -> tuple[float, ...]:
-    """Area-average resample `levels` to `target_n` bands."""
     n = len(levels)
     if target_n <= 0 or n == 0:
         return ()
@@ -1385,7 +1366,6 @@ def resample_fft_area(levels: Sequence[float], target_n: int) -> tuple[float, ..
 
 
 def resample_fft_max(peaks: Sequence[float], target_n: int) -> tuple[float, ...]:
-    """Max-preserving resample `peaks` to `target_n` bands for oblique foreshortening."""
     n = len(peaks)
     if target_n <= 0 or n == 0:
         return ()
@@ -1429,7 +1409,6 @@ def fft_bar_color(  # noqa: PLR0913
     palette_mix: float = 1.0,
     flip_u: float = 0.0,
 ) -> int:
-    """Return the 24-bit OLED vertical + horizontal gradient color for one FFT bar cell."""
     col_to = _eval_mode_color(mode, col_u, y_u, flip_u)
     if palette_from is None or palette_from == mode:
         return col_to
@@ -1443,7 +1422,6 @@ def fft_bar_color(  # noqa: PLR0913
 
 
 def fft_cavity_bg(row_idx: int, total_rows: int) -> int:
-    """Return the recessed OLED vertical cavity background color from `0x131622` to `pal.CAS_VOID`."""
     if total_rows <= 1:
         return _CAVITY_TOP
     t = _clamp(row_idx / (total_rows - 1))
@@ -1458,7 +1436,6 @@ def fft_bezel_led(
     palette_from: FftMode | None = None,
     palette_mix: float = 1.0,
 ) -> int:
-    """Return the reactive bottom bezel LED color blending `pal.RIM` toward the column bar glow."""
     lvl = _clamp(level)
     glow = fft_bar_color(
         col_u,
@@ -1474,7 +1451,6 @@ def fft_bezel_led(
 
 
 def vu_raw(t: float, *, mode: FftMode, activity: float = _ACT_NOMINAL, channel: int = 0) -> float:
-    """Smooth 2-octave quintic analog VU reading in `[0.0, 1.0]` with zero phase jumps."""
     ts = (t if math.isfinite(t) else 0.0) - 0.10
     side = 0 if channel == 0 else 1
     osc = 0.5 + 0.5 * math.sin(ts * 2.9 + side * 1.1) * math.sin(ts * 1.37 + side * 2.3)
@@ -1513,7 +1489,6 @@ def vu_raw(t: float, *, mode: FftMode, activity: float = _ACT_NOMINAL, channel: 
 
 
 def vu_peak(t: float, *, mode: FftMode, activity: float = _ACT_NOMINAL, channel: int = 0) -> float:
-    """Continuous 6-tap decayed VU peak hold (`>= vu_raw`) with zero sawtooth teleports."""
     t_safe = t if math.isfinite(t) else 0.0
     cur = vu_raw(t_safe, mode=mode, activity=activity, channel=channel)
     if mode in ("standby", "done"):
@@ -1526,7 +1501,6 @@ def vu_peak(t: float, *, mode: FftMode, activity: float = _ACT_NOMINAL, channel:
 
 
 def fft_stereo_vu(snapshot: FftSnapshot) -> tuple[float, float, float]:
-    """Derive `(left_vu, right_vu, peak_db)` live from an `FftSnapshot`."""
     levels = snapshot.levels
     peaks = snapshot.peaks
     n = len(levels)

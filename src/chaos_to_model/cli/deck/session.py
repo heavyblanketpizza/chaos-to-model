@@ -1,5 +1,3 @@
-"""Four-Act Signal Deck fullscreen session orchestrator (Opening -> Transition -> Cassette -> Show)."""
-
 from __future__ import annotations
 
 import logging
@@ -131,8 +129,6 @@ _SECONDS_PER_MINUTE = 60
 
 
 class _AltStderrCapture:
-    """Thread-safe bounded stderr buffer active while the alternate screen is open."""
-
     closed: bool = False
 
     def __init__(self, raw: IO[str], *, max_lines: int = _STDERR_CAPTURE_MAX_LINES) -> None:
@@ -304,8 +300,6 @@ def _render_mini_fallback(state: LiveDeckState, cols: int, rows: int) -> cv.Deck
 
 @dataclass(frozen=True, slots=True)
 class BrowseRequest:
-    """Lazy per-page browser specification for Act 4 handoff after a settled Cassette run."""
-
     load_ids: Callable[[str], Sequence[str]]
     load_snapshot: Callable[[str], DeckSnapshot]
     render_page: Callable[[DeckSnapshot, int, int], bytes | None] | None = None
@@ -318,8 +312,6 @@ class BrowseRequest:
 
 @dataclass(frozen=True, slots=True)
 class SessionConfig:
-    """Configuration governing one Four-Act `CassetteSession` lifecycle."""
-
     command: str = "c2m pipeline"
     workspace_root: Path | None = None
     input_paths: Sequence[Path] = ()
@@ -336,7 +328,6 @@ def can_cassette_deck(
     *,
     env: Mapping[str, str] | None = None,
 ) -> bool:
-    """Return whether `render.progress()` should launch the fullscreen Four-Act Cassette Deck."""
     source = os.environ if env is None else env
     mode = deck_mode(source)
     if mode in ("off", "plain", "static", "compact"):
@@ -458,10 +449,7 @@ def _write_stream_safe(stream: IO[str], payload: str, *, prefer_fd: bool = False
 
 
 class CassetteSession:
-    """Context manager driving Acts 1-4 inside one alternate screen without mutating stdin during runs."""
-
     def __init__(self, console: Console, config: SessionConfig | None = None) -> None:
-        """Initialize the fullscreen Cassette Deck session on `console`."""
         cfg = config or SessionConfig()
         self._console = console
         self._raw_stream: IO[str] = console.file
@@ -498,11 +486,9 @@ class CassetteSession:
 
     @property
     def tracker(self) -> CassetteTracker:
-        """Return the active dual-protocol `CassetteTracker` (`ProgressCallback` + `StageEventSink`)."""
         return self._tracker
 
     def __enter__(self) -> CassetteTracker:
-        """Enter alternate screen, play Acts 1-2, and start the Act 3 live 20fps render loop."""
         self._enter_alt_screen()
         try:
             self._install_signals()
@@ -521,7 +507,6 @@ class CassetteSession:
         exc_val: BaseException | None,
         _exc_tb: TracebackType | None,
     ) -> Literal[False]:
-        """Settle Act 3, optionally hand off to Act 4 in the same alt screen, and restore the terminal."""
         try:
             self._stop_render_thread()
             if exc_type is not None:
@@ -535,7 +520,6 @@ class CassetteSession:
         return False
 
     def close(self) -> None:
-        """Stop background threads, clear Kitty images, exit alternate screen, and restore the TTY."""
         self._stop_evt.set()
         try:
             try:
@@ -1182,7 +1166,6 @@ def cassette_progress(  # noqa: PLR0913
     skip_opening: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> Generator[CassetteTracker]:
-    """Run the fullscreen Four-Act Cassette Signal Deck session around a pipeline command."""
     config = SessionConfig(
         command=command,
         workspace_root=workspace_root,

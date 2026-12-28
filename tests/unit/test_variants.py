@@ -81,10 +81,15 @@ def test_the_closed_form_names_the_work_and_shows_no_passage() -> None:
     assert closed["abstain"] is False
 
 
+def _user_prompt(row: dict[str, object]) -> str:
+    prompt = cast("list[dict[str, str]]", row["prompt"])
+    return prompt[1]["content"]
+
+
 def test_the_distractor_prefers_another_passage_of_the_same_work_and_abstains() -> None:
     sets = built([facts(1), facts(2, SAME_WORK, short=None), facts(3, OTHER, work="w2", short=None)], NEVER)
     distractor = variant(sets, Variant.DISTRACTOR)
-    user = distractor["prompt"][1]["content"]  # type: ignore[index]
+    user = _user_prompt(distractor)
     assert SAME_WORK in user
     assert distractor["answer"] == "The passage does not say."
     assert distractor["abstain"] is True
@@ -95,7 +100,7 @@ def test_the_distractor_prefers_another_passage_of_the_same_work_and_abstains() 
 def test_the_distractor_falls_back_to_another_work_in_any_split() -> None:
     sets = built([facts(1), facts(5, OTHER, work="w5", split="test", short=None)], NEVER)
     distractor = variant(sets, Variant.DISTRACTOR)
-    assert OTHER in distractor["prompt"][1]["content"]  # type: ignore[index]
+    assert OTHER in _user_prompt(distractor)
     [row] = [row for row in sets.variants if row.meta.variant == "distractor"]
     assert row.meta.work_ids == ("w1", "w5")
     assert row.split == "train", "a variant keeps its own task's split"
@@ -104,11 +109,11 @@ def test_the_distractor_falls_back_to_another_work_in_any_split() -> None:
 def test_twins_keep_the_question_answerable_from_the_twin_passage() -> None:
     sets = built([facts(1), facts(2, SAME_WORK, short=None)], NEVER)
     number = variant(sets, Variant.TWIN_NUMBER)
-    user = number["prompt"][1]["content"]  # type: ignore[index]
+    user = _user_prompt(number)
     assert str(number["answer"]) in user
     assert "36 pamphlets" not in user
     inserted = variant(sets, Variant.TWIN_INSERT)
-    user = inserted["prompt"][1]["content"]  # type: ignore[index]
+    user = _user_prompt(inserted)
     assert inserted["answer"] == "36 pamphlets"
     assert "36 pamphlets" in user
     assert sentences(SAME_WORK)[0] in user

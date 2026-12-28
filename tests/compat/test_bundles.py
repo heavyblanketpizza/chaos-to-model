@@ -1,9 +1,6 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 from pathlib import Path
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 from pydantic import BaseModel
 
@@ -14,6 +11,7 @@ from chaos_to_model.export.records import ExportRecord
 from chaos_to_model.export.sets import SetRecord
 from chaos_to_model.export.shards import portable_schema
 from chaos_to_model.proxy import Proxy
+from tests.typed import parquet_schema, struct_fields
 
 BUNDLES = Path(__file__).parent / "bundles" / "5ad36c7"
 PROFILES = ("research", "mlx")
@@ -39,7 +37,7 @@ def test_its_manifest_parses_as_todays(profile: str) -> None:
 
 @pytest.mark.parametrize("profile", PROFILES)
 def test_the_proxy_reads_its_training_rows_and_questions(profile: str, tmp_path: Path) -> None:
-    export = Proxy(tmp_path, _config())._export(BUNDLES / profile)  # pyright: ignore[reportPrivateUsage]
+    export = Proxy(tmp_path, _config()).load_export(BUNDLES / profile)
     assert export.profile == profile
     assert export.train
     assert export.questions
@@ -67,8 +65,8 @@ def _fields_within(stored: list[_Field], current: list[_Field], at: str) -> None
 def _type_within(stored: pa.DataType, current: pa.DataType, name: str) -> None:
     if pa.types.is_struct(stored) and pa.types.is_struct(current):
         _fields_within(
-            [stored.field(i) for i in range(stored.num_fields)],
-            [current.field(i) for i in range(current.num_fields)],
+            struct_fields(stored),
+            struct_fields(current),
             f"{name}.",
         )
     elif pa.types.is_list(stored) and pa.types.is_list(current):
@@ -82,10 +80,10 @@ def test_its_corpus_rows_read_as_todays_less_what_was_added_since(profile: str) 
     shards = sorted((BUNDLES / profile / "data").glob("*.parquet"))
     assert shards
     for shard in shards:
-        _within_todays(pq.read_schema(shard), ExportRecord)
+        _within_todays(parquet_schema(shard), ExportRecord)
 
 
 @pytest.mark.parametrize("profile", PROFILES)
 @pytest.mark.parametrize("kind", ["sft", "preference", "rl"])
 def test_its_set_sidecars_read_as_todays_less_what_was_added_since(profile: str, kind: str) -> None:
-    _within_todays(pq.read_schema(BUNDLES / profile / kind / "meta.parquet"), SetRecord)
+    _within_todays(parquet_schema(BUNDLES / profile / kind / "meta.parquet"), SetRecord)

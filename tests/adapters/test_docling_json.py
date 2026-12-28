@@ -1,8 +1,7 @@
-# pyright: reportPrivateImportUsage=false
-
 import json
 
-from docling_core.types.doc import DoclingDocument, Size
+from docling_core.types.doc.base import Size
+from docling_core.types.doc.document import DoclingDocument
 
 from chaos_to_model.adapters.docling_json import page_sizes
 

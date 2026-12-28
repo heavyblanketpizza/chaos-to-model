@@ -4,7 +4,7 @@ import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal, TypeIs
 
 import numpy as np
 from numpy.typing import NDArray
@@ -394,15 +394,20 @@ def benchmark_file(path: Path) -> tuple[BenchmarkFile, tuple[tuple[str, str], ..
     return BenchmarkFile(name=path.name, sha256=sha256_file(path), items=len(items)), tuple(items)
 
 
-def _strings(value: Any) -> Iterator[str]:  # noqa: ANN401
-    match value:
-        case str():
-            yield value
-        case list():
-            for item in value:  # pyright: ignore[reportUnknownVariableType]
-                yield from _strings(item)
-        case dict():
-            for item in value.values():  # pyright: ignore[reportUnknownVariableType]
-                yield from _strings(item)
-        case _:
-            pass
+def _is_list(value: object) -> TypeIs[list[object]]:
+    return isinstance(value, list)
+
+
+def _is_dict(value: object) -> TypeIs[dict[object, object]]:
+    return isinstance(value, dict)
+
+
+def _strings(value: object) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif _is_list(value):
+        for item in value:
+            yield from _strings(item)
+    elif _is_dict(value):
+        for item in value.values():
+            yield from _strings(item)

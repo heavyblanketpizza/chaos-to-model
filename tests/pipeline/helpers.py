@@ -31,5 +31,5 @@ def executed(report: RunReport) -> dict[str, int]:
 
 
 def inline[S: Stage](stage: S) -> S:
-    stage.executor = ExecutorSpec()  # pyright: ignore[reportAttributeAccessIssue]
+    stage.executor = ExecutorSpec()
     return stage

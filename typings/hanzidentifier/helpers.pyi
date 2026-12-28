@@ -1,0 +1,2 @@
+TRADITIONAL_CHARACTERS: frozenset[str]
+SIMPLIFIED_CHARACTERS: frozenset[str]

@@ -65,8 +65,6 @@ def _attempt(action: Callable[[], object]) -> str:
         action()
     except OSError as error:
         return errno.errorcode.get(error.errno or 0, type(error).__name__)
-    except Exception as error:  # noqa: BLE001
-        return type(error).__name__
     return "ok"
 
 

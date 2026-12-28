@@ -71,6 +71,10 @@ class Sandbox:
         self._endpoints = tuple(endpoints)
         self._shared: WorkerPool | None = None
 
+    @property
+    def endpoints(self) -> tuple[Endpoint, ...]:
+        return self._endpoints
+
     def __enter__(self) -> Self:
         return self
 
@@ -103,7 +107,7 @@ class Sandbox:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=scratch,
-            env=_environment(scratch, confined=self.config.enabled),
+            env=worker_environment(scratch, confined=self.config.enabled),
             start_new_session=True,
         )
         return Worker(process, scratch)
@@ -348,7 +352,7 @@ def _import_path() -> list[str]:
     return [entry for entry in sys.path if entry and Path(entry).is_absolute() and Path(entry).is_dir()]
 
 
-def _environment(scratch: Path, *, confined: bool | None = None) -> dict[str, str]:
+def worker_environment(scratch: Path, *, confined: bool | None = None) -> dict[str, str]:
     passed = (
         (*_PASSED_THROUGH, *_UNCONFINED_PASSED_THROUGH)
         if sys.platform == "linux" or confined is False

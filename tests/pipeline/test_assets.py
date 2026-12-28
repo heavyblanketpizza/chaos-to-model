@@ -184,7 +184,6 @@ def test_extract_assets_stage_clamps_padding_around_adjacent_captions(tmp_path: 
     assert table.raw_bbox is not None
     assert table.crop_bbox is not None
 
-    # Open sides expand outward; sides facing adjacent captions stop strictly clear of them.
     assert fig.crop_bbox.t < fig.raw_bbox.t
     assert fig.crop_bbox.l < fig.raw_bbox.l
     assert fig.crop_bbox.r > fig.raw_bbox.r
@@ -197,7 +196,6 @@ def test_extract_assets_stage_clamps_padding_around_adjacent_captions(tmp_path: 
     assert table.crop_bbox.t < table.raw_bbox.t
     assert table.crop_bbox.t * page_h >= table_caption_bottom + 0.5
 
-    # Verify on the actual rendered PNG pixels that neither black caption bar bled into the edges.
     cas = ObjectStore(root)
     with Image.open(io.BytesIO(cas.read_bytes(fig.asset_sha256))) as fig_img:
         bottom_band = fig_img.convert("L").crop((0, fig_img.height - 3, fig_img.width, fig_img.height))

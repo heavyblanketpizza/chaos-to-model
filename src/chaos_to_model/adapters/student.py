@@ -1,15 +1,12 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-# pyright: reportMissingTypeStubs=false, reportUnknownParameterType=false, reportMissingParameterType=false
-
 import gc
 import importlib
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 import numpy as np
 
@@ -68,11 +65,32 @@ def _import_runtime() -> _MlxLmRuntime:
     )
 
 
+type _StudentModel = Callable[..., Any]
+
+
+class _StudentTokenizer(Protocol):
+    @property
+    def eos_token_ids(self) -> Iterable[int]: ...
+
+    @property
+    def eos_token_id(self) -> int | None: ...
+
+    def apply_chat_template(
+        self,
+        conversation: Sequence[Mapping[str, Any]],
+        *,
+        add_generation_prompt: bool = ...,
+        enable_thinking: bool = ...,
+    ) -> Sequence[int]: ...
+
+    def encode(self, text: str) -> Sequence[int]: ...
+
+
 class Scorer:
     def __init__(
         self,
-        model: Any,  # noqa: ANN401
-        tokenizer: Any,  # noqa: ANN401
+        model: _StudentModel,
+        tokenizer: _StudentTokenizer,
         *,
         runtime: _MlxLmRuntime | None = None,
     ) -> None:
@@ -163,7 +181,7 @@ class MlxStudent:
             }
         )
         progress = _Progress(on_step)
-        layer = type(model.layers[0])
+        layer = cast("type[Any]", type(model.layers[0]))
         call = layer.__call__
         np.random.seed(config.seed)  # noqa: NPY002
         try:
@@ -183,7 +201,7 @@ class MlxStudent:
             runtime.mx.clear_cache()
 
 
-def render(tokenizer: Any, messages: Sequence[Message], *, prompt: bool) -> list[int]:  # noqa: ANN401
+def render(tokenizer: _StudentTokenizer, messages: Sequence[Message], *, prompt: bool) -> list[int]:
     return list(
         tokenizer.apply_chat_template(
             [dict(message) for message in messages], add_generation_prompt=prompt, enable_thinking=False
@@ -191,7 +209,7 @@ def render(tokenizer: Any, messages: Sequence[Message], *, prompt: bool) -> list
     )
 
 
-def _example(tokenizer: Any, row: Row) -> tuple[list[int], int]:  # noqa: ANN401
+def _example(tokenizer: _StudentTokenizer, row: Row) -> tuple[list[int], int]:
     if isinstance(row, str):
         tokens = list(tokenizer.encode(row))
         if tokenizer.eos_token_id is not None and (not tokens or tokens[-1] != tokenizer.eos_token_id):

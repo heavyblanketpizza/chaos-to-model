@@ -1,5 +1,3 @@
-"""Behavioral tests for Act 6 Verify & Audit: audit, scene, transition, CLI, and interactive keys."""
-
 from __future__ import annotations
 
 import io
@@ -218,7 +216,6 @@ def test_exporter_audit_and_workspace_audit_export_signed_unsigned_and_tampered(
     ws, key_path = curated_ws
     expected_fp = key_fingerprint(public_key_path(key_path))
 
-    # Signed export
     signed_res = ws.export("public")
     assert signed_res.signed is True
     audit = Exporter(ws.root, ws.config).audit(signed_res.path)
@@ -243,7 +240,6 @@ def test_exporter_audit_and_workspace_audit_export_signed_unsigned_and_tampered(
     assert set(audit.languages) >= {"en", "ko"}
     assert isinstance(audit.models, tuple)
 
-    # Unsigned export (sign = false)
     unsigned_cfg = ws.config.model_copy(
         update={"exports": {**ws.config.exports, "unsigned_tmp": ExportProfile(sign=False)}}
     )
@@ -256,7 +252,6 @@ def test_exporter_audit_and_workspace_audit_export_signed_unsigned_and_tampered(
     manifest_len = len((unsigned_res.path / MANIFEST).read_bytes())
     assert unsigned_audit.total_bytes == sum(e.size_bytes for e in unsigned_audit.entries) + manifest_len
 
-    # Tampered export raises IntegrityError in both Exporter.audit and Workspace.audit_export
     readme = signed_res.path / "README.md"
     readme.write_text("tampered content", encoding="utf-8")
     with pytest.raises(IntegrityError):
@@ -269,7 +264,6 @@ def test_exporter_audit_minimal_manifest_and_rich_summary_branches(tmp_path: Pat
     ws = Workspace.init(tmp_path / "audit_branches", sandbox=False)
     exporter = Exporter(ws.root, ws.config)
 
-    # Minimal manifest: only format, files, signed_by (no summary) -> zero defaults
     minimal_dir = tmp_path / "minimal_export"
     _write_manifest_export(
         minimal_dir,
@@ -293,7 +287,6 @@ def test_exporter_audit_minimal_manifest_and_rich_summary_branches(tmp_path: Pat
     assert minimal_audit.models == ()
     assert len(minimal_audit.entries) == 1
 
-    # Rich summary manifest exercising sets, synthesis, metadata models, judge agreements, and null shard rows
     rich_dir = tmp_path / "rich_export"
     _write_manifest_export(
         rich_dir,
@@ -342,7 +335,6 @@ def test_workspace_latest_export_path_empty_staging_recorded_and_scan_fallback(
     curated_ws: tuple[Workspace, Path],
     tmp_path: Path,
 ) -> None:
-    # 1. Empty workspace returns None, and ignores .tmp-* staging directories
     empty_ws = Workspace.init(tmp_path / "empty_ws", sandbox=False)
     assert empty_ws.latest_export_path() is None
 
@@ -351,7 +343,6 @@ def test_workspace_latest_export_path_empty_staging_recorded_and_scan_fallback(
     (staging_dir / MANIFEST).write_text("{}", encoding="utf-8")
     assert empty_ws.latest_export_path() is None
 
-    # 2. Fallback scan of exports/ when t_exports has no rows
     older = empty_ws.root / "exports" / "public" / "exp-older"
     newer = empty_ws.root / "exports" / "public" / "exp-newer"
     older.mkdir(parents=True)
@@ -363,12 +354,10 @@ def test_workspace_latest_export_path_empty_staging_recorded_and_scan_fallback(
     os.utime(staging_dir / MANIFEST, (1_700_001_000, 1_700_001_000))
     assert empty_ws.latest_export_path() == newer
 
-    # 3. Recorded t_exports row takes precedence on a real export
     ws, _ = curated_ws
     result = ws.export("public")
     assert ws.latest_export_path() == result.path
 
-    # 4. If recorded t_exports target directory is removed, falls back to scanning exports/
     fallback = ws.root / "exports" / "manual" / "surviving"
     fallback.mkdir(parents=True)
     (fallback / MANIFEST).write_text("{}", encoding="utf-8")
@@ -395,7 +384,6 @@ def test_verify_scene_full_compact_narrow_signed_unsigned_overflow_and_reveal(
     assert signed_state.stages
     assert unsigned_state.stages == ()
 
-    # Full, compact, and narrow layouts render cleanly for both signed and unsigned states
     for width, height, signed_badge, unsigned_badge in (
         (VERIFY_FULL_W, VERIFY_FULL_H, "ECDSA VERIFIED", "SHA-256 VERIFIED"),
         (100, 28, "ECDSA VERIFIED", "SHA-256 VERIFIED"),
@@ -417,7 +405,6 @@ def test_verify_scene_full_compact_narrow_signed_unsigned_overflow_and_reveal(
         assert unsigned_badge in unsigned_txt
         assert "SHA-256 INTEGRITY" in unsigned_txt
 
-    # 40-file overflow renders "+... more files" cleanly in both full and compact viewports
     many_files = tuple(
         VerifyFileItem(path=f"data/shard-{idx:03d}.parquet", size_bytes=1024 * (idx + 1), kind="file")
         for idx in range(42)
@@ -435,7 +422,6 @@ def test_verify_scene_full_compact_narrow_signed_unsigned_overflow_and_reveal(
         overflow_txt = render_verify(overflow_state, width=width, height=height).text()
         assert re.search(r"\+\d+ more files", overflow_txt) is not None
 
-    # Progressive reveal_u gates proof, corpus, crest, and models monotonically
     r0 = render_verify(replace(signed_state, reveal_u=0.0), width=VERIFY_FULL_W, height=VERIFY_FULL_H).text()
     r5 = render_verify(replace(signed_state, reveal_u=0.5), width=VERIFY_FULL_W, height=VERIFY_FULL_H).text()
     r1 = render_verify(replace(signed_state, reveal_u=1.0), width=VERIFY_FULL_W, height=VERIFY_FULL_H).text()
@@ -516,7 +502,6 @@ def test_provenance_seal_cascade_plan_endpoints_and_midflight(width: int, height
     assert at_end.bg == verify_canvas.bg
     assert at_end.bold == verify_canvas.bold
 
-    # Mid-flight frames draw bulkhead seam + diamond nodes and seal crest without corrupting CJK
     mid_frames = {p: run_transition(show_canvas, verify_canvas, p, plan) for p in (0.35, 0.55, 0.72)}
     for p, frame in mid_frames.items():
         assert (frame.width, frame.height) == (width, height)
@@ -537,26 +522,22 @@ def test_cli_verify_plain_deck_still_signed_unsigned_and_tampered(
     signed_res = ws.export("public")
     unsigned_res = ws.export("unsigned")
 
-    # Non-TTY default uses classic plain text
     default_res = _CLI.invoke(app, ["-w", str(ws.root), "verify", str(signed_res.path)])
     assert default_res.exit_code == 0, default_res.output
     plain_default = unstyle(default_res.output)
     assert "verified" in plain_default
     assert "VERIFY & AUDIT" not in plain_default
 
-    # Explicit --plain flag
     plain_res = _CLI.invoke(app, ["-w", str(ws.root), "verify", str(signed_res.path), "--plain"])
     assert plain_res.exit_code == 0, plain_res.output
     assert "verified" in unstyle(plain_res.output)
 
-    # --deck --still on signed export
     signed_deck = _CLI.invoke(app, ["-w", str(ws.root), "verify", str(signed_res.path), "--deck", "--still"])
     assert signed_deck.exit_code == 0, signed_deck.output
     signed_out = unstyle(signed_deck.output)
     assert "VERIFY & AUDIT" in signed_out
     assert "ECDSA VERIFIED" in signed_out
 
-    # --deck --still on unsigned export
     unsigned_deck = _CLI.invoke(
         app, ["-w", str(ws.root), "verify", str(unsigned_res.path), "--deck", "--still"]
     )
@@ -565,7 +546,6 @@ def test_cli_verify_plain_deck_still_signed_unsigned_and_tampered(
     assert "VERIFY & AUDIT" in unsigned_out
     assert "SHA-256 VERIFIED" in unsigned_out
 
-    # Tampered export exits 1 under --deck --still
     (signed_res.path / "README.md").write_text("tampered!", encoding="utf-8")
     tampered = _CLI.invoke(app, ["-w", str(ws.root), "verify", str(signed_res.path), "--deck", "--still"])
     assert tampered.exit_code == 1
@@ -694,11 +674,9 @@ def test_browse_verify_key_handling_quit_back_and_show(monkeypatch: pytest.Monke
     assert out_show == "show"
     assert "show" in plain_show
 
-    # Disabled navigation keys are ignored until a valid exit key arrives
     out_ignored, _ = _drive(["b", "i", "q"], allow_back=False, allow_show=False)
     assert out_ignored == "quit"
 
-    # Non-TTY fallback with alt_screen=False renders settled console and exits cleanly
     monkeypatch.setattr(tty_io, "is_foreground_tty", _never_tty)
     buf_fallback = io.StringIO()
     fallback_console = Console(
@@ -723,7 +701,6 @@ def test_provenance_seal_cassette_source_retracts_cassette_bays() -> None:
     assert cas_layout.live_page in retract_rects
     assert retract_rects != {r.rect for r in plan_show.retracts}
 
-    # Narrower than CASSETTE_MIN_W falls back cleanly to Show retracts
     narrow_plan = provenance_seal_cascade_plan(100, 28, source="cassette")
     assert narrow_plan.verify_source == "show"
 

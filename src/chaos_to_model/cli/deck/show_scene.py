@@ -1,5 +1,3 @@
-"""Grand Signal Deck Live scene renderer (`c2m show`) across FULL, COMPACT, and NARROW terminals."""
-
 from __future__ import annotations
 
 import math
@@ -74,8 +72,6 @@ _VERNIER_Y_MAX_STEP = 5
 
 @dataclass(frozen=True, slots=True)
 class RenderOptions:
-    """Presentation flags controlling inline graphics, interactive hints, and viewport size."""
-
     width: int = FULL_MIN_W
     height: int = FULL_MIN_H
     inline_images: bool = False
@@ -93,7 +89,6 @@ def render_show(
     at: float | None = None,
     options: RenderOptions | None = None,
 ) -> cv.DeckCanvas:
-    """Render **Grand Signal Deck Live** for `snapshot` at time `at` (`None` = settled rest frame)."""
     opts = options or RenderOptions()
     settled = at is None or at >= DURATION
     t_eff = DURATION if at is None or at >= DURATION else max(0.0, at)

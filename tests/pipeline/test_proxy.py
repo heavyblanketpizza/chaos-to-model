@@ -1,5 +1,3 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import json
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
@@ -7,7 +5,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import pyarrow.parquet as pq
 import pytest
 from typer.testing import CliRunner
 
@@ -22,6 +19,7 @@ from chaos_to_model.proxy import Proxy, compare
 from chaos_to_model.workspace import Workspace
 from tests.stub_chat import stub_chat
 from tests.synthesis import HELD_OUT_CLUSTER, HELD_OUT_TOML, RECIPES, configure, grounded, synthesis_library
+from tests.typed import parquet_rows
 
 PROFILES = """
 [exports.research]
@@ -53,7 +51,7 @@ class Library:
         return {row["prompt"]: row["answer"] for row in rows}
 
     def held_out_works(self) -> set[str]:
-        meta = pq.read_table(self.mlx / "rl" / "meta.parquet", columns=["work_ids", "split"]).to_pylist()
+        meta = parquet_rows(self.mlx / "rl" / "meta.parquet", columns=["work_ids", "split"])
         return {row["work_ids"][0] for row in meta if row["split"] != "train"}
 
 

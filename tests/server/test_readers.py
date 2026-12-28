@@ -1,10 +1,7 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import os
 from pathlib import Path
 
 import mlcroissant as mlc
-import pyarrow.parquet as pq
 import pytest
 
 from chaos_to_model.adapters.docling import DoclingAdapter, probe_reader, read_document
@@ -19,6 +16,7 @@ from chaos_to_model.store.tables import TableStore
 from tests import corpus, figures
 from tests.curation import Seed, assert_rights, curate, seed_workspace
 from tests.pipeline.helpers import inline, run
+from tests.typed import as_list, parquet_rows
 
 pytestmark = pytest.mark.server
 
@@ -95,7 +93,7 @@ def test_live_reader_preserves_boxes_and_exports_multimodal_parquet(tmp_path: Pa
     exported = Exporter(root, export_cfg).export("public")
     shards = sorted((exported.path / "data").glob("*.parquet"))
     assert shards
-    rows = pq.read_table(shards[0]).to_pylist()
+    rows = parquet_rows(shards[0])
     assert len(rows) == 1
     assert rows[0]["images"]
     assert any(block["type"] == "image" for block in rows[0]["blocks"])
@@ -105,6 +103,5 @@ def test_live_reader_preserves_boxes_and_exports_multimodal_parquet(tmp_path: Pa
     assert dataset.metadata.ctx.issues.warnings == set()
     croissant_rows = list(dataset.records("corpus"))
     assert len(croissant_rows) == 1
-    decoded = croissant_rows[0]["corpus/images"]
-    assert isinstance(decoded, list)
+    decoded = as_list(croissant_rows[0]["corpus/images"])
     assert len(decoded) >= 1

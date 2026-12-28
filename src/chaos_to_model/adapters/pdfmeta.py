@@ -16,6 +16,7 @@ from xml.sax.xmlreader import AttributesNSImpl
 import pypdfium2 as pdfium
 from defusedxml import DefusedXmlException, ElementTree
 from pypdf import PdfReader
+from pypdf.errors import PyPdfError
 from pypdf.generic import (
     ArrayObject,
     DecodedStreamObject,
@@ -111,7 +112,7 @@ def document_xmp(path: Path) -> bytes | NoXmp:
                 return NoXmp.ABSENT
             document = metadata.get_object()
             data = document.get_data() if isinstance(document, StreamObject) else b""
-    except Exception:  # noqa: BLE001
+    except (OSError, PyPdfError, ValueError, KeyError, TypeError, NotImplementedError):
         return NoXmp.UNREADABLE
     return data if xmp_packets(data, 1) else NoXmp.UNREADABLE
 
@@ -363,7 +364,7 @@ def _catalog_xmp(catalog: DictionaryObject) -> bytes | None:
     try:
         stream = _resolved(catalog.get("/Metadata"))
         return stream.get_data() if isinstance(stream, StreamObject) else None
-    except Exception:  # noqa: BLE001
+    except (OSError, PyPdfError, ValueError, KeyError, TypeError, NotImplementedError):
         return None
 
 

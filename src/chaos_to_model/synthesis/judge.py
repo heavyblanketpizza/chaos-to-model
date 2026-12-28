@@ -31,7 +31,7 @@ from chaos_to_model.pipeline.stage import ExecutorSpec, HeadUpdate, Output, Stag
 from chaos_to_model.stages.common import serving, step
 from chaos_to_model.store.arrow import table_to_rows
 from chaos_to_model.store.rows import Check, ContextRow, JudgmentRow, QaPairRow, make_object
-from chaos_to_model.synthesis.memo import Replies
+from chaos_to_model.synthesis.memo import Replies, ReplyStore
 from chaos_to_model.synthesis.prompts import object_schema
 from chaos_to_model.synthesis.recipes import chat_request, parse_reply
 from chaos_to_model.synthesis.synthesize import context_images
@@ -295,7 +295,10 @@ class JudgeStage:
         self.executor = ExecutorSpec(
             kind="threads", workers=judge.concurrency, session=partial(serving, {"judge": judge})
         )
-        self._replies = Replies(judge)
+        self._replies: ReplyStore = Replies(judge)
+
+    def use_replies(self, replies: ReplyStore) -> None:
+        self._replies = replies
 
     @property
     def judge_id(self) -> Digest:
@@ -310,7 +313,7 @@ class JudgeStage:
         pair = ctx.tables.row("qa_pairs", QaPairRow, doc, pair_id)
         lineage = pair.lineage.extend(step(ctx, self, tool="chaos-to-model", model=self.judge.label))
         memo = self._replies.memo(ctx.tables, lineage)
-        images = _pair_images(ctx, pair, max_images=self.judge.max_images)
+        images = pair_images(ctx, pair, max_images=self.judge.max_images)
         if images:
             replies = [
                 memo.reply(request, MULTIMODAL_PROMPT_ID)
@@ -349,7 +352,7 @@ class JudgeStage:
         self._replies.close()
 
 
-def _pair_images(
+def pair_images(
     ctx: StageContext, pair: QaPairRow, *, max_images: int | None = None
 ) -> tuple[ImageAttachment, ...]:
     targets: list[tuple[str, str]] = [(pair.doc_sha256, pair.context_id)]

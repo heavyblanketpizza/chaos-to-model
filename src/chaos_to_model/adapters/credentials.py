@@ -1,11 +1,8 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-# pyright: reportAttributeAccessIssue=false
-
 import io
 import json
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, cast
 
 import c2pa
 
@@ -67,7 +64,7 @@ def _read_stream(stream: BinaryIO, mime: str) -> tuple[tuple[Signal, ...], tuple
         return (), (f"c2pa: {type(error).__name__}: {error}"[:_MAX_ERROR],)
     manifest: dict[str, Any] = store.get("manifests", {}).get(store.get("active_manifest"), {})
     signals = [
-        Signal(kind, str(entry["use"]), "c2pa")
+        Signal(kind, str(cast("dict[str, Any]", entry)["use"]), "c2pa")
         for assertion in manifest.get("assertions", [])
         if str(assertion.get("label", "")).startswith(_ASSERTIONS)
         for name, entry in sorted(assertion.get("data", {}).get("entries", {}).items())

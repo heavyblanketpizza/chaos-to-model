@@ -1,5 +1,3 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import json
 import re
 from collections.abc import Generator
@@ -8,7 +6,6 @@ from pathlib import Path
 from typing import Any
 
 import mlcroissant as mlc
-import pyarrow.parquet as pq
 import pytest
 
 from chaos_to_model import ExportResult, Rights, RightsStatus, RunReport, Workspace
@@ -27,6 +24,7 @@ from tests.stub_chat import ChatStub, stub_chat
 from tests.stub_pages import PagesStub
 from tests.stub_vlm import StubServer
 from tests.synthesis import grounded
+from tests.typed import parquet_rows
 
 pytestmark = pytest.mark.docling
 
@@ -104,7 +102,7 @@ def gate(
 
 
 def current[R: QaPairRow | ContextRow](root: Path, view: str, model: type[R]) -> list[R]:
-    rows = connect(TableStore(root)).execute(f"select * from {view} order by id")  # noqa: S608
+    rows = connect(TableStore(root)).table(view).order("id")
     return table_to_rows(rows.to_arrow_table(), model)
 
 
@@ -113,11 +111,7 @@ def lines(path: Path) -> list[dict[str, Any]]:
 
 
 def corpus_rows(result: ExportResult) -> list[dict[str, Any]]:
-    return [
-        row
-        for path in sorted((result.path / "data").glob("*.parquet"))
-        for row in pq.read_table(path).to_pylist()
-    ]
+    return [row for path in sorted((result.path / "data").glob("*.parquet")) for row in parquet_rows(path)]
 
 
 def test_gate_1_passages_come_only_from_admitted_documents_and_never_hold_a_redacted_value(
@@ -183,7 +177,7 @@ def test_gate_5_research_exports_capped_synthetic_rows_and_every_set(gate: Gate)
     assert all(
         list(row) == ["id", "prompt", "completion"] for row in lines(result.path / "sft" / "train.jsonl")
     )
-    meta = pq.read_table(result.path / "sft" / "meta.parquet").to_pylist()
+    meta = parquet_rows(result.path / "sft" / "meta.parquet")
     contexts = {context.id: context for context in current(gate.root, "current_contexts", ContextRow)}
     pairs = {pair.id: pair for pair in current(gate.root, "current_qa_pairs", QaPairRow)}
     abstaining = [row for row in meta if row["variant"] == "abstain"]
@@ -206,7 +200,7 @@ def test_gate_6_a_document_the_profile_stops_admitting_takes_every_derived_row_w
         after = workspace.export("research")
         assert not any(row["doc_sha256"] == essay for row in corpus_rows(after))
         for kind in after.sets:
-            meta = pq.read_table(after.path / kind / "meta.parquet").to_pylist()
+            meta = parquet_rows(after.path / kind / "meta.parquet")
             assert not any(essay in row["doc_sha256s"] for row in meta)
     finally:
         workspace.set_sensitivity(

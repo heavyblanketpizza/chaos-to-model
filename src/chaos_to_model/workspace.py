@@ -2,14 +2,13 @@ from __future__ import annotations
 
 import getpass
 import importlib.util
-import platform
+import platform as platform_mod
 import re
 import shlex
 import sys
 import threading
 from contextlib import closing, suppress
 from dataclasses import dataclass, field, replace
-from datetime import date
 from functools import partial
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
@@ -180,7 +179,11 @@ def _macos_checks() -> list[Check]:
     from chaos_to_model.adapters.docling import mps_available  # noqa: PLC0415
     from chaos_to_model.adapters.ocr import supported_languages  # noqa: PLC0415
 
-    checks = [Check("macos", platform.system() == "Darwin", f"{platform.system()} {platform.mac_ver()[0]}")]
+    checks = [
+        Check(
+            "macos", platform_mod.system() == "Darwin", f"{platform_mod.system()} {platform_mod.mac_ver()[0]}"
+        )
+    ]
     checks.append(Check("mps", mps_available(), "Docling's models run on the Apple GPU when available"))
     try:
         languages = supported_languages()
@@ -197,8 +200,10 @@ def _linux_checks() -> list[Check]:
     from chaos_to_model.adapters.ocr import ensure_models as ensure_ocr_models  # noqa: PLC0415
     from chaos_to_model.adapters.ocr import supported_languages  # noqa: PLC0415
 
-    libc, version = platform.libc_ver()
-    checks = [Check("linux", ok=True, detail=f"{platform.system()} {platform.release()}, {libc} {version}")]
+    libc, version = platform_mod.libc_ver()
+    checks = [
+        Check("linux", ok=True, detail=f"{platform_mod.system()} {platform_mod.release()}, {libc} {version}")
+    ]
     gpu = cuda_device()
     detail = gpu or "no NVIDIA GPU: Docling, RapidOCR and MLX run on the CPU"
     checks.append(Check("cuda", gpu is not None, detail, optional=True))
@@ -499,7 +504,7 @@ class Workspace:
         def ready() -> None:
             for table, generator in synthesize.used().items():
                 who = "the generator" if table == "generator" else f"the {table.split('.')[1]} generator"
-                self._ready(generator, who, f"[{table}]")
+                self.check_model_ready(generator, who, f"[{table}]")
 
         return self._after_contexts(
             (contexts, synthesize), ready, argv, on_progress, retry_failed=retry_failed, limit=limit
@@ -523,7 +528,7 @@ class Workspace:
 
         def ready() -> None:
             for table, writer in questions.used().items():
-                self._ready(writer, f"the question writer of [{table}]", "it")
+                self.check_model_ready(writer, f"the question writer of [{table}]", "it")
 
         return self._after_contexts(
             (contexts, questions), ready, argv, on_progress, retry_failed=retry_failed, limit=limit
@@ -541,7 +546,7 @@ class Workspace:
     ) -> RunReport:
         def models(_: Stage) -> None:
             if self.config.spans.enabled:
-                self._ready(self.config.spans, "the span checker", "[spans]")
+                self.check_model_ready(self.config.spans, "the span checker", "[spans]")
             ready()
 
         with closing(stages[1]) as stage:
@@ -567,7 +572,7 @@ class Workspace:
             return self._runner([stage], argv, on_progress).run(
                 retry_failed=retry_failed,
                 limit=limit,
-                ready=lambda _: self._ready(self.config.judge, "the judge", "[judge]"),
+                ready=lambda _: self.check_model_ready(self.config.judge, "the judge", "[judge]"),
             )
 
     def vet(
@@ -586,7 +591,7 @@ class Workspace:
             def ready(_: Stage) -> None:
                 for table, model in stage.used().items():
                     who = "the generator" if table == "generator" else f"the {table.split('.')[1]} generator"
-                    self._ready(model, who, f"[{table}]")
+                    self.check_model_ready(model, who, f"[{table}]")
 
             return self._runner([stage], argv, on_progress).run(
                 retry_failed=retry_failed,
@@ -614,7 +619,7 @@ class Workspace:
             return self._runner([stage], argv, on_progress).run(
                 retry_failed=retry_failed,
                 limit=limit,
-                ready=lambda _: self._ready(generator, "the generator", "[generator]"),
+                ready=lambda _: self.check_model_ready(generator, "the generator", "[generator]"),
             )
 
     def quality_labels(self) -> LabelReport:
@@ -680,7 +685,7 @@ class Workspace:
             web_factory=partial(search, settings),
             client_factory=partial(chat_client, settings.base_url, timeout_s=settings.timeout_s),
             phone_regions=self.config.pii.phone_regions,
-            today=date.today(),  # noqa: DTZ011
+            today=utcnow().date(),
         )
         with closing(stage):
             run = self._runner([stage], argv, on_progress).run(retry_failed=retry_failed, limit=limit)
@@ -699,7 +704,7 @@ class Workspace:
             on_progress("write", len(described), len(described))
         return DescribeReport(run, results)
 
-    def sql(self, query: str, params: Sequence[object] = ()) -> duckdb.DuckDBPyRelation:
+    def sql(self, query: str, params: Sequence[object] = ()) -> duckdb.DuckDBPyRelation | None:
         return connect(self._tables).sql(query, params=list(params) if params else None)
 
     def maintain(self) -> None:
@@ -934,7 +939,6 @@ class Workspace:
         table_hint: str | None = None,
         con: duckdb.DuckDBPyConnection | None = None,
     ) -> DeckSnapshot:
-        """Build a full Grand Signal Deck Live snapshot for any workspace row or document prefix."""
         from chaos_to_model.adapters.signing import key_fingerprint, public_key_path  # noqa: PLC0415
         from chaos_to_model.inspection.deck import build_deck_snapshot  # noqa: PLC0415
 
@@ -959,7 +963,6 @@ class Workspace:
             return build_deck_snapshot(active_con, self._objects, shown, signer_fingerprint=signer_fp)
 
     def deck_row_ids(self, table: str = "qa_pairs", *, limit: int = 200) -> tuple[str, ...]:
-        """Return ordered row IDs for interactive Signal Deck browsing."""
         query = _BROWSE_QUERIES.get(table)
         if query is None:
             return ()
@@ -969,7 +972,6 @@ class Workspace:
         return tuple(str(row[0]) for row in rows)
 
     def first_browse_row_id(self) -> str | None:
-        """Return the first available browsable row ID in priority order, or None if empty."""
         with self._deck_lock:
             con = self._deck_connection_locked()
             for table in _FIRST_BROWSE_TABLES:
@@ -1010,7 +1012,6 @@ class Workspace:
         max_width: int = 560,
         max_height: int = 700,
     ) -> bytes | None:
-        """Render an annotated page PNG (or framed EPUB plate) for inline terminal graphics."""
         from chaos_to_model.adapters.deck_media import (  # noqa: PLC0415
             DeckBox,
             annotate_page_png,
@@ -1025,10 +1026,10 @@ class Workspace:
                     DeckBox(
                         ref=el.ref,
                         label=el.label,
-                        left=el.left,
-                        top=el.top,
-                        right=el.right,
-                        bottom=el.bottom,
+                        left=el.left_pt,
+                        top=el.top_pt,
+                        right=el.right_pt,
+                        bottom=el.bottom_pt,
                         active=el.active,
                         tag=el.tag,
                     )
@@ -1051,7 +1052,6 @@ class Workspace:
         max_width: int = 320,
         max_height: int = 200,
     ) -> bytes | None:
-        """Render the framed visual proof figure crop PNG for inline terminal graphics."""
         from chaos_to_model.adapters.deck_media import frame_asset_png  # noqa: PLC0415
 
         proof = snapshot.visual_proof
@@ -1240,12 +1240,13 @@ class Workspace:
 
         return read
 
-    def doctor(self) -> list[Check]:
+    def doctor(self, *, platform: str | None = None) -> list[Check]:
         from chaos_to_model.metadata_ops import describe_checks  # noqa: PLC0415
         from chaos_to_model.pipeline.protocol import WorkerError  # noqa: PLC0415
         from chaos_to_model.probe import sandbox_check  # noqa: PLC0415
 
-        checks = _macos_checks() if sys.platform == "darwin" else _linux_checks()
+        target_platform = sys.platform if platform is None else platform
+        checks = _macos_checks() if target_platform == "darwin" else _linux_checks()
         try:
             with self._sandbox(()) as sandbox:
                 ok, detail = sandbox_check(sandbox)
@@ -1253,7 +1254,7 @@ class Workspace:
             ok, detail = False, f"the probe failed: {error}"
         except ConfigError as error:
             ok, detail = False, str(error)
-        sandbox_optional = sys.platform != "darwin" and not self.config.sandbox.enabled
+        sandbox_optional = target_platform != "darwin" and not self.config.sandbox.enabled
         checks.append(Check("sandbox", ok, detail, optional=sandbox_optional))
         try:
             self._tables.verify_schemas()
@@ -1355,7 +1356,7 @@ class Workspace:
             checks.append(Check("decontamination embedding", ok, detail))
         return checks
 
-    def _ready(self, model: ChatModelConfig, who: str, fix: str) -> None:
+    def check_model_ready(self, model: ChatModelConfig, who: str, fix: str) -> None:
         from chaos_to_model.adapters.generator import probe_model  # noqa: PLC0415
 
         startable = isinstance(model, ServedConfig)
@@ -1568,7 +1569,7 @@ class Workspace:
             note=note,
             decided_by=by,
             regions=self.config.pii.phone_regions,
-            today=date.today(),  # noqa: DTZ011
+            today=utcnow().date(),
         )
 
         def decide(sandbox: Sandbox) -> tuple[WriteResult, ...]:
@@ -1638,6 +1639,9 @@ class Workspace:
         roots = [self.inbox] if self.inbox.is_dir() else []
         return build_stages(self.config, self._ingest(roots, None, sandbox))
 
+    def sandbox_endpoints(self, roots: Sequence[Path] = ()) -> tuple[object, ...]:
+        return self._sandbox(roots).endpoints
+
     def _sandbox(self, roots: Sequence[Path]) -> Sandbox:
         from chaos_to_model.adapters.docling import model_cache_dirs  # noqa: PLC0415
         from chaos_to_model.pipeline.sandbox import Sandbox  # noqa: PLC0415
@@ -1690,6 +1694,7 @@ class Workspace:
         on_progress: ProgressCallback | None,
         sandbox: Sandbox | None = None,
     ) -> Runner:
+        from chaos_to_model.pipeline.events import StageEventSink  # noqa: PLC0415
         from chaos_to_model.pipeline.fingerprint import collect_fingerprint  # noqa: PLC0415
         from chaos_to_model.pipeline.runner import Runner  # noqa: PLC0415
 
@@ -1701,6 +1706,7 @@ class Workspace:
             config_json=self.config.model_dump_json(),
             argv=argv,
             on_progress=on_progress,
+            event_sink=on_progress if isinstance(on_progress, StageEventSink) else None,
             sandbox=sandbox,
         )
 

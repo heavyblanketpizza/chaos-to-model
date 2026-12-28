@@ -6,7 +6,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import ClassVar
@@ -23,8 +23,8 @@ from chaos_to_model.pipeline.keys import computation_key
 from chaos_to_model.pipeline.lock import workspace_lock
 from chaos_to_model.pipeline.runner import Runner
 from chaos_to_model.pipeline.stage import ExecutorSpec, Output, Stage, StageContext, Unit
-from chaos_to_model.store.rows import HeadRow, LedgerRow, PageRow, RunRow
-from chaos_to_model.store.tables import TableStore
+from chaos_to_model.store.rows import EventRow, HeadRow, LedgerRow, ObjectRow, PageRow, RunRow
+from chaos_to_model.store.tables import TableName, TableStore
 from tests.pipeline.fakes import (
     AbortedWhileBusyStage,
     CountingStage,
@@ -159,10 +159,10 @@ def test_crash_between_data_and_ledger_recovers_without_duplicates(
 ) -> None:
     real = TableStore.insert_if_absent
 
-    def crash_on_ledger(self: TableStore, name: str, rows: list[LedgerRow]) -> int:
+    def crash_on_ledger(self: TableStore, name: TableName, rows: Sequence[ObjectRow | EventRow]) -> int:
         if name == "ledger" and rows:
             raise OSError("disk vanished")
-        return real(self, name, rows)  # pyright: ignore[reportArgumentType]
+        return real(self, name, rows)
 
     monkeypatch.setattr(TableStore, "insert_if_absent", crash_on_ledger)
     with pytest.raises(OSError, match="disk vanished"):
@@ -605,7 +605,7 @@ class _RecordingSink:
     def on_stage_event(self, event: StageEvent) -> None:
         self.events.append(event)
 
-    def on_interrupt(self) -> bool:
+    def claim_interrupt_notice(self) -> bool:
         self.interrupt_calls += 1
         return self._handle_interrupt
 
@@ -616,7 +616,7 @@ def test_stage_event_sink_receives_lifecycle_events_including_cached_and_failed(
     sink = _RecordingSink()
     assert isinstance(sink, StageEventSink)
     stage = FlakyStage(3, log, {1}, "permanent")
-    Runner(root, (stage,), RunnerConfig(), FINGERPRINT, on_progress=sink).run()
+    Runner(root, (stage,), RunnerConfig(), FINGERPRINT, on_progress=sink, event_sink=sink).run()
 
     assert [event.kind for event in sink.events] == [
         "stage_start",
@@ -640,7 +640,7 @@ def test_stage_event_sink_receives_lifecycle_events_including_cached_and_failed(
 
     sink.events.clear()
     sink.progress.clear()
-    Runner(root, (stage,), RunnerConfig(), FINGERPRINT, on_progress=sink).run()
+    Runner(root, (stage,), RunnerConfig(), FINGERPRINT, on_progress=sink, event_sink=sink).run()
     assert sink.progress == []
     assert [event.kind for event in sink.events] == ["stage_done"]
     [cached_done] = sink.events
@@ -653,7 +653,12 @@ def test_stage_event_sink_interrupt_suppresses_or_delegates_stderr_notice(
 ) -> None:
     handled = _RecordingSink(handle_interrupt=True)
     report = Runner(
-        root, (InterruptingStage(4, log, at=0),), RunnerConfig(), FINGERPRINT, on_progress=handled
+        root,
+        (InterruptingStage(4, log, at=0),),
+        RunnerConfig(),
+        FINGERPRINT,
+        on_progress=handled,
+        event_sink=handled,
     ).run()
     assert report.interrupted
     assert handled.interrupt_calls == 1
@@ -668,6 +673,7 @@ def test_stage_event_sink_interrupt_suppresses_or_delegates_stderr_notice(
         RunnerConfig(),
         FINGERPRINT,
         on_progress=unhandled,
+        event_sink=unhandled,
     ).run()
     assert report2.interrupted
     assert unhandled.interrupt_calls == 1

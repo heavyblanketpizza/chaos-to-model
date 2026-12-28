@@ -19,12 +19,12 @@ from chaos_to_model.store.rows import Evidence
 from chaos_to_model.synthesis.vet import (
     PROMPT_IDS,
     VetStage,
-    _prompt_id,  # pyright: ignore[reportPrivateUsage]
-    _skip_check,  # pyright: ignore[reportPrivateUsage]
     closed_request,
     difficulty_band_requests,
     prose_necessary_request,
     remainder_request,
+    skip_check,
+    vet_prompt_id,
     visual_necessary_request,
     without_answer,
 )
@@ -182,35 +182,35 @@ def test_multimodal_vet_requests_use_multimodal_prompts_and_distinct_prompt_ids(
     assert text_bridge[0].messages[0] == ("system", SYSTEM)
     assert text_bridge[0].messages[1][1].endswith(RL_INSTRUCTION)
 
-    assert _prompt_id("difficulty_band", multimodal=False) == PROMPT_IDS["difficulty_band"]
-    mm_band_id = _prompt_id("difficulty_band", multimodal=True)
-    bbox_band_id = _prompt_id("difficulty_band", "bbox_iou", multimodal=True)
+    assert vet_prompt_id("difficulty_band", multimodal=False) == PROMPT_IDS["difficulty_band"]
+    mm_band_id = vet_prompt_id("difficulty_band", multimodal=True)
+    bbox_band_id = vet_prompt_id("difficulty_band", "bbox_iou", multimodal=True)
     assert len({PROMPT_IDS["difficulty_band"], mm_band_id, bbox_band_id}) == 3
-    assert _prompt_id("visual_necessary") == PROMPT_IDS["visual_necessary"]
-    assert _prompt_id("visual_necessary", "bbox_iou") != PROMPT_IDS["visual_necessary"]
-    assert _prompt_id("prose_necessary") == PROMPT_IDS["prose_necessary"]
-    assert _prompt_id("prose_necessary", "bbox_iou") != PROMPT_IDS["prose_necessary"]
-    assert _prompt_id("necessary") == PROMPT_IDS["necessary"]
-    assert _prompt_id("answerable_without") == PROMPT_IDS["answerable_without"]
+    assert vet_prompt_id("visual_necessary") == PROMPT_IDS["visual_necessary"]
+    assert vet_prompt_id("visual_necessary", "bbox_iou") != PROMPT_IDS["visual_necessary"]
+    assert vet_prompt_id("prose_necessary") == PROMPT_IDS["prose_necessary"]
+    assert vet_prompt_id("prose_necessary", "bbox_iou") != PROMPT_IDS["prose_necessary"]
+    assert vet_prompt_id("necessary") == PROMPT_IDS["necessary"]
+    assert vet_prompt_id("answerable_without") == PROMPT_IDS["answerable_without"]
 
 
 def test_skip_check_skips_necessary_when_evidence_is_empty() -> None:
-    assert _skip_check("necessary", title="T", bridge=False, has_assets=True, has_evidence=False)
-    assert not _skip_check("necessary", title="T", bridge=False, has_assets=True, has_evidence=True)
-    assert _skip_check("necessary", title="T", bridge=True, has_assets=False, has_evidence=True)
-    assert not _skip_check("necessary", title="T", bridge=False, has_assets=False)
+    assert skip_check("necessary", title="T", bridge=False, has_assets=True, has_evidence=False)
+    assert not skip_check("necessary", title="T", bridge=False, has_assets=True, has_evidence=True)
+    assert skip_check("necessary", title="T", bridge=True, has_assets=False, has_evidence=True)
+    assert not skip_check("necessary", title="T", bridge=False, has_assets=False)
 
 
 def test_skip_check_scopes_visual_and_prose_necessary_by_recipe_modality() -> None:
     for text_recipe in ("qa", "bridge", "solve"):
-        assert _skip_check(
+        assert skip_check(
             "visual_necessary", title="T", bridge=text_recipe == "bridge", has_assets=True, recipe=text_recipe
         )
-        assert _skip_check(
+        assert skip_check(
             "prose_necessary", title="T", bridge=text_recipe == "bridge", has_assets=True, recipe=text_recipe
         )
     for visual_recipe in ("interleaved_qa", "visual_solve", "visual_ground", "contrastive_abstain"):
-        assert not _skip_check(
+        assert not skip_check(
             "visual_necessary",
             title="T",
             bridge=False,
@@ -218,7 +218,7 @@ def test_skip_check_scopes_visual_and_prose_necessary_by_recipe_modality() -> No
             recipe=visual_recipe,
             multimodal_kind=visual_recipe,
         )
-        assert _skip_check(
+        assert skip_check(
             "visual_necessary",
             title="T",
             bridge=False,
@@ -226,7 +226,7 @@ def test_skip_check_scopes_visual_and_prose_necessary_by_recipe_modality() -> No
             recipe=visual_recipe,
             multimodal_kind=visual_recipe,
         )
-        assert _skip_check(
+        assert skip_check(
             "prose_necessary",
             title="T",
             bridge=False,
@@ -234,7 +234,7 @@ def test_skip_check_scopes_visual_and_prose_necessary_by_recipe_modality() -> No
             recipe=visual_recipe,
             multimodal_kind=visual_recipe,
         )
-    assert not _skip_check(
+    assert not skip_check(
         "visual_necessary",
         title="T",
         bridge=False,
@@ -242,7 +242,7 @@ def test_skip_check_scopes_visual_and_prose_necessary_by_recipe_modality() -> No
         recipe="custom_bridge",
         multimodal_kind="cross_modal_bridge",
     )
-    assert not _skip_check(
+    assert not skip_check(
         "prose_necessary",
         title="T",
         bridge=False,
@@ -250,7 +250,7 @@ def test_skip_check_scopes_visual_and_prose_necessary_by_recipe_modality() -> No
         recipe="custom_bridge",
         multimodal_kind="cross_modal_bridge",
     )
-    assert not _skip_check(
+    assert not skip_check(
         "prose_necessary",
         title="T",
         bridge=False,
@@ -263,13 +263,11 @@ def test_vet_stage_routes_image_checks_to_deep_role_and_tracks_used_models() -> 
     bulk = GeneratorConfig(model="stub/bulk", base_url="http://127.0.0.1:8080/v1")
     deep = GeneratorConfig(model="stub/deep-vlm", base_url="http://127.0.0.1:8081/v1")
 
-    # Backward-compatible default (roles=None) keeps {"generator": bulk}
     legacy = VetStage(bulk, VetConfig(checks=("answerable_without", "visual_necessary")))
     assert legacy.used() == {"generator": bulk}
     assert legacy.model_for_check("visual_necessary", has_images=True) == bulk
     legacy.close()
 
-    # Text-only checks with roles configured do not require deep
     text_only = VetStage(
         bulk, VetConfig(checks=("answerable_without", "necessary")), roles={"bulk": bulk, "deep": deep}
     )
@@ -278,7 +276,6 @@ def test_vet_stage_routes_image_checks_to_deep_role_and_tracks_used_models() -> 
     assert text_only.model_for_check("necessary", has_images=True) == bulk
     text_only.close()
 
-    # Mixed checks route vision checks and image-bearing difficulty_band to deep, text checks to bulk
     mixed = VetStage(
         bulk,
         VetConfig(checks=("answerable_without", "visual_necessary", "prose_necessary", "difficulty_band")),
@@ -292,7 +289,6 @@ def test_vet_stage_routes_image_checks_to_deep_role_and_tracks_used_models() -> 
     assert mixed.model_for_check("difficulty_band", has_images=False) == bulk
     mixed.close()
 
-    # Vision-only checks with deep configured only require deep
     vision_only = VetStage(
         bulk,
         VetConfig(checks=("visual_necessary", "prose_necessary")),

@@ -4,7 +4,7 @@ import sys
 import types
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import pytest
 from PIL import Image
@@ -22,8 +22,7 @@ class Backend(Protocol):
 
 @pytest.fixture(params=[pytest.param("vision", marks=pytest.mark.darwin), "rapid"], scope="module")
 def backend(request: pytest.FixtureRequest) -> Backend:
-    module: Backend = importlib.import_module(f"chaos_to_model.adapters.{request.param}")  # pyright: ignore[reportAssignmentType]
-    return module
+    return cast("Backend", importlib.import_module(f"chaos_to_model.adapters.{request.param}"))
 
 
 def test_recognizes_rendered_text(backend: Backend) -> None:

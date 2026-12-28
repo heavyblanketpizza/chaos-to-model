@@ -5,7 +5,7 @@ import ssl
 import threading
 import time
 import zlib
-from collections.abc import Callable, Generator, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator, MutableMapping
 from concurrent.futures import Future
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from importlib.metadata import version
 from ipaddress import IPv4Address, IPv6Address, IPv6Network, ip_address
+from typing import Any, cast
 from urllib.parse import quote, urlsplit
 
 import httpcore
@@ -289,7 +290,7 @@ def _resolve(host: str, port: int, timeout: float | None) -> list[IPv4Address | 
             answer.set_result(
                 [str(info[4][0]) for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
             )
-        except Exception as error:  # noqa: BLE001
+        except (OSError, UnicodeError, ValueError) as error:
             answer.set_exception(error)
 
     threading.Thread(target=resolve, name="c2m-resolve", daemon=True).start()
@@ -319,7 +320,7 @@ class _GuardedTransport(httpx.BaseTransport):
             url=httpcore.URL(scheme=url.raw_scheme, host=url.raw_host, port=url.port, target=url.raw_path),
             headers=request.headers.raw,
             content=request.stream,
-            extensions=request.extensions,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+            extensions=cast("MutableMapping[str, Any]", getattr(request, "extensions", {})),
         )
         with _httpx_errors():
             response = self._pool.handle_request(core)
@@ -329,7 +330,7 @@ class _GuardedTransport(httpx.BaseTransport):
             response.status,
             headers=response.headers,
             stream=_ResponseStream(response.stream),
-            extensions=response.extensions,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+            extensions=cast("MutableMapping[str, Any]", getattr(response, "extensions", {})),
         )
 
     def close(self) -> None:

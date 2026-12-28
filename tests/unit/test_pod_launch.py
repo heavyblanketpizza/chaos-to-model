@@ -270,7 +270,7 @@ def test_a_pod_that_cannot_be_started_is_deleted_and_its_jobs_are_left(tmp_path:
     assert sorted(launched.missing) == ["job0", "job1", "job2"]
 
 
-def test_pods_are_deleted_when_the_run_itself_fails(tmp_path: Path) -> None:
+def test_pods_are_deleted_when_the_run_itself_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     clock = FakeClock()
     runpod = FakeRunpod(clock)
     remote = FakeRemote(clock, finish_after=60)
@@ -278,7 +278,7 @@ def test_pods_are_deleted_when_the_run_itself_fails(tmp_path: Path) -> None:
     def broken(*_: object) -> None:
         raise KeyboardInterrupt
 
-    remote.pull = broken  # type: ignore[method-assign]
+    monkeypatch.setattr(remote, "pull", broken)
     with pytest.raises(KeyboardInterrupt):
         _launch(tmp_path, clock, runpod, remote, [10, 10, 10])
 

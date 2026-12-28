@@ -9,8 +9,15 @@ import duckdb
 
 from chaos_to_model.adapters.figure_images import neutral_grey_image
 from chaos_to_model.adapters.generator import ChatRequest, ImageAttachment
-from chaos_to_model.config import CompletionIdentity, GeneratorConfig, GeneratorRole, VetCheck, VetConfig
+from chaos_to_model.config import (
+    CompletionIdentity,
+    GeneratorConfig,
+    GeneratorRole,
+    VetCheck,
+    VetConfig,
+)
 from chaos_to_model.core.digest import Digest, digest_of
+from chaos_to_model.core.errors import IntegrityError
 from chaos_to_model.core.model import Frozen
 from chaos_to_model.core.synthesis import RecipeKind
 from chaos_to_model.export import verifier
@@ -25,7 +32,7 @@ from chaos_to_model.export.sets import (
 from chaos_to_model.pipeline.stage import ExecutorSpec, HeadUpdate, Output, StageContext, Unit
 from chaos_to_model.stages.common import serving, step
 from chaos_to_model.store.rows import Check, ContextRow, QaPairRow, VettingRow, make_object
-from chaos_to_model.synthesis.memo import Memo, Replies
+from chaos_to_model.synthesis.memo import Memo, Replies, ReplyStore
 from chaos_to_model.synthesis.recipes import chat_request
 from chaos_to_model.synthesis.synthesize import context_images, served
 
@@ -147,7 +154,6 @@ def visual_necessary_request(
     grey_image: ImageAttachment | None = None,
     verifier_type: str | None = None,
 ) -> ChatRequest:
-    """Ask the question with prose + neutral-grey placeholder image to catch blind-text shortcuts."""
     if grey_image is None:
         raw = neutral_grey_image()
         grey_image = ImageAttachment(sha256=hashlib.sha256(raw).hexdigest(), data=raw, mime_type="image/png")
@@ -165,7 +171,6 @@ def prose_necessary_request(
     *,
     verifier_type: str | None = None,
 ) -> ChatRequest | None:
-    """Ask the question with the figure(s) alone (no prose) to verify prose is required for bridge QA."""
     if not images:
         return None
     return chat_request(
@@ -227,16 +232,12 @@ def difficulty_band_check(
     min_rate: float = 0.1,
     max_rate: float = 0.9,
 ) -> Check:
-    """Filter RLVR items to intermediate difficulty, dropping 0/k noise and k/k zero-advantage tasks."""
     if not replies:
         return Check(name="difficulty_band", passed=False, detail="0 rollouts")
     solved = sum(verifier.score_by(reply, short_answer, verifier_type) >= 0.5 for reply in replies)  # noqa: PLR2004
     rate = solved / len(replies)
     passed = min_rate <= rate <= max_rate
     return Check(name="difficulty_band", passed=passed, detail=f"{solved}/{len(replies)} ({rate:.2f})")
-
-
-_context_images = context_images
 
 
 def _pair_context_images(
@@ -252,7 +253,7 @@ def _pair_context_images(
         remaining = None if max_images is None else max_images - len(found)
         if remaining is not None and remaining <= 0:
             break
-        for image in _context_images(ctx, source):
+        for image in context_images(ctx, source):
             if image.sha256 not in seen:
                 seen.add(image.sha256)
                 found.append(image)
@@ -284,7 +285,10 @@ class VetStage:
             workers=max(model.concurrency for model in models),
             session=partial(serving, self.used()),
         )
-        self._replies = {served(model): Replies(model) for model in models}
+        self._replies: dict[str, ReplyStore] = {served(model): Replies(model) for model in models}
+
+    def use_replies(self, replies: Mapping[str, ReplyStore]) -> None:
+        self._replies = dict(replies)
 
     def model_for_check(self, check: VetCheck, *, has_images: bool) -> GeneratorConfig:
         if check in _VISION_ONLY_CHECKS or (check == "difficulty_band" and has_images):
@@ -325,7 +329,7 @@ class VetStage:
             recipe_name = str(recipe)
             is_multimodal = _multimodal_kind(recipe_name, multimodal_facet) is not None
             for check in self.vet.checks:
-                if _skip_check(
+                if skip_check(
                     check,
                     title=title,
                     bridge=bool(bridge),
@@ -344,7 +348,7 @@ class VetStage:
                     "check": check,
                     "pair_id": pair_id,
                     "doc_sha256": doc,
-                    "prompt_id": _prompt_id(check, verifier_type, multimodal=has_images),
+                    "prompt_id": vet_prompt_id(check, verifier_type, multimodal=has_images),
                 }
                 if check == "answerable_without":
                     inputs["title"] = title
@@ -356,7 +360,9 @@ class VetStage:
         check = _VET_CHECKS[str(unit.inputs["check"])]
         pair_id, doc = str(unit.inputs["pair_id"]), str(unit.inputs["doc_sha256"])
         pair = ctx.tables.row("qa_pairs", QaPairRow, doc, pair_id)
-        assert pair.short_answer is not None  # noqa: S101
+        if pair.short_answer is None:
+            raise IntegrityError(f"qa pair {pair.id!r} scheduled for {check} has no short_answer")
+        short_answer = pair.short_answer
         verifier_type = next((facet.value for facet in pair.facets if facet.name == "verifier_type"), None)
         if check == "difficulty_band":
             context = ctx.tables.row("contexts", ContextRow, pair.doc_sha256, pair.context_id)
@@ -368,7 +374,7 @@ class VetStage:
             expects_images = _pair_is_multimodal(pair) and (
                 bool(context.asset_ids) or (partner is not None and bool(partner.asset_ids))
             )
-            prompt_id = _prompt_id(check, verifier_type, multimodal=expects_images)
+            prompt_id = vet_prompt_id(check, verifier_type, multimodal=expects_images)
             model = self.model_for_check(check, has_images=expects_images)
             lineage = pair.lineage.extend(step(ctx, self, tool="chaos-to-model", model=model.label))
             memo = self._replies[served(model)].memo(ctx.tables, lineage)
@@ -378,6 +384,7 @@ class VetStage:
                 partner,
                 ctx,
                 memo,
+                short_answer=short_answer,
                 verifier_type=verifier_type,
                 prompt_id=prompt_id,
                 max_images=model.max_images,
@@ -385,7 +392,7 @@ class VetStage:
             )
         else:
             is_vision = check in _VISION_ONLY_CHECKS
-            prompt_id = _prompt_id(check, verifier_type, multimodal=is_vision)
+            prompt_id = vet_prompt_id(check, verifier_type, multimodal=is_vision)
             model = self.model_for_check(check, has_images=is_vision)
             lineage = pair.lineage.extend(step(ctx, self, tool="chaos-to-model", model=model.label))
             memo = self._replies[served(model)].memo(ctx.tables, lineage)
@@ -435,12 +442,12 @@ class VetStage:
         ctx: StageContext,
         memo: Memo,
         *,
+        short_answer: str,
         verifier_type: str | None,
         prompt_id: str,
         max_images: int | None,
         expects_images: bool,
     ) -> tuple[Check, str | None]:
-        assert pair.short_answer is not None  # noqa: S101
         images = _pair_context_images(ctx, context, partner, max_images=max_images) if expects_images else ()
         if expects_images and not images:
             return (
@@ -458,7 +465,7 @@ class VetStage:
         replies = [memo.reply(req, prompt_id) for req in requests]
         verdict = difficulty_band_check(
             [reply.content for reply in replies],
-            pair.short_answer,
+            short_answer,
             verifier_type=verifier_type or "exact",
         )
         return verdict, (replies[0].id if replies else None)
@@ -468,7 +475,7 @@ class VetStage:
             replies.close()
 
 
-def _prompt_id(check: VetCheck, verifier_type: str | None = None, *, multimodal: bool = False) -> str:
+def vet_prompt_id(check: VetCheck, verifier_type: str | None = None, *, multimodal: bool = False) -> str:
     if check in {"answerable_without", "necessary"}:
         return PROMPT_IDS[check]
     effective_multimodal = multimodal or check in _VISION_ONLY_CHECKS
@@ -498,7 +505,7 @@ def _pair_is_multimodal(pair: QaPairRow) -> bool:
     return _multimodal_kind(pair.recipe, facet) is not None
 
 
-def _skip_check(  # noqa: PLR0913
+def skip_check(  # noqa: PLR0913
     check: VetCheck,
     *,
     title: object,
@@ -539,7 +546,7 @@ def _vet_request(  # noqa: PLR0913
     if check == "visual_necessary":
         return visual_necessary_request(pair, context.text, max_tokens, verifier_type=verifier_type)
     if check == "prose_necessary":
-        images = _context_images(ctx, context)
+        images = context_images(ctx, context)
         if max_images is not None:
             images = images[:max_images]
         return prose_necessary_request(pair, images, max_tokens, verifier_type=verifier_type)

@@ -954,6 +954,7 @@ def test_calibrate_open_displays_and_launches_pair_assets(
         "where key = ? and entity in ('composition', 'language', 'pii', 'quality')",
         [doc],
     )
+    assert con is not None
     heads = dict(con.fetchall())
     ctx_producer = digest_of({"seed": "calibrate-ctx", "doc": doc})
     context_row = make_object(

@@ -35,7 +35,6 @@ class OfficeMedia:
 
 
 def office_media(path: Path) -> tuple[OfficeMedia, ...]:
-    """Read raw embedded media members from an OOXML or ODF archive before any re-encoding."""
     try:
         with zipfile.ZipFile(path) as archive:
             found: list[OfficeMedia] = []
@@ -71,7 +70,6 @@ def match_office_media(
     pool: Sequence[OfficeMedia],
     used: set[str],
 ) -> OfficeMedia | None:
-    """Match a Docling-extracted Office picture back to its raw archive media member."""
     exact = [item for item in pool if item.raw_bytes == embedded_bytes]
     if exact:
         return min(exact, key=lambda item: item.member in used)

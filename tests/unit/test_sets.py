@@ -15,13 +15,13 @@ from chaos_to_model.export.decontamination import Screening, Targets
 from chaos_to_model.export.sets import (
     SYSTEM,
     PairFacts,
+    SetBuilder,
     SetRow,
     Sets,
-    _Builder,  # pyright: ignore[reportPrivateUsage]
     build_sets,
     split_file,
 )
-from chaos_to_model.proxy import _conversation, _question, _said  # pyright: ignore[reportPrivateUsage]
+from chaos_to_model.proxy import conversation, question_from_row, said_texts
 from chaos_to_model.store.rows import Evidence
 from tests import factories
 
@@ -376,15 +376,14 @@ def test_mixed_text_and_multimodal_sets_are_arrow_safe_and_preserve_deterministi
         assert variant.row["id"] == digest_of({"set": SetKind.RL.value, "variant": content})
         assert variant.meta.id == variant.row["id"]
 
-    # proxy.py and rl/verifier.py read the normalized rows cleanly
     trl = trainer == "trl"
     for row in first.rows[SetKind.SFT]:
-        conv = _conversation(row.row, trl=trl)
-        assert _said(conv[-1])
-        expected = _said(conv[-1])[0]
+        conv = conversation(row.row, trl=trl)
+        assert said_texts(conv[-1])
+        expected = said_texts(conv[-1])[0]
         assert verifier.reward([conv[-1:]], [expected]) == [1.0]
     for row in first.rows[SetKind.RL]:
-        question = _question(
+        question = question_from_row(
             row.row,
             {"qa_ids": list(row.meta.qa_ids), "work_ids": list(row.meta.work_ids), "split": row.split},
             trl=trl,
@@ -398,9 +397,9 @@ def test_mixed_text_and_multimodal_sets_are_arrow_safe_and_preserve_deterministi
 
 def test_preference_images_rejected_and_text_only_variants_of_normalized_rl_stay_consistent() -> None:
     profile = ExportProfile(trainer="trl", sets=(SetKind.PREFERENCE,), abstain_share=0.0)
-    builder = _Builder(profile, factories.step("export"))
+    builder = SetBuilder(profile, factories.step("export"))
     one, two = facts(1, PASSAGE, work="w1"), facts(2, OTHER, work="w2")
-    builder._preference(  # pyright: ignore[reportPrivateUsage]
+    builder.add_preference(
         one,
         "prefer_answer",
         one.prompt(),
@@ -410,7 +409,7 @@ def test_preference_images_rejected_and_text_only_variants_of_normalized_rl_stay
         images=("assets/a.png",),
         images_rejected=("assets/b.png",),
     )
-    builder._preference(  # pyright: ignore[reportPrivateUsage]
+    builder.add_preference(
         two,
         "prefer_answer",
         two.prompt(),
@@ -427,7 +426,6 @@ def test_preference_images_rejected_and_text_only_variants_of_normalized_rl_stay
     assert by_qa[two.pair.id]["images"] == []
     assert by_qa[two.pair.id]["images_rejected"] == []
 
-    # RL set normalized while variants have zero images: variant `of` still points to normalized RL id
     no_num = facts(1, OTHER, work="w1", short="Busan")
     no_num = replace(
         no_num,

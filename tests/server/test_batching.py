@@ -1,7 +1,6 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Any, cast
 
 import pytest
 
@@ -21,22 +20,26 @@ TOKENS = 48
 
 
 def test_a_request_is_answered_the_same_whoever_shares_its_batch() -> None:
-    from mlx_lm import batch_generate, load  # noqa: PLC0415
+    import mlx_lm  # noqa: PLC0415
 
-    loaded = load(os.environ.get("C2M_TEST_STUDENT_MODEL", ProxyConfig().model))
-    model, tokenizer = loaded[0], loaded[1]
+    load = cast("Callable[[str], tuple[Any, Any]]", mlx_lm.load)
+    model, tokenizer = load(os.environ.get("C2M_TEST_STUDENT_MODEL", ProxyConfig().model))
+    generate = cast("Callable[..., Any]", mlx_lm.batch_generate)
 
     def prompt(question: str) -> list[int]:
-        return tokenizer.apply_chat_template(
-            [{"role": "user", "content": question}], add_generation_prompt=True, enable_thinking=False
+        return cast(
+            "list[int]",
+            tokenizer.apply_chat_template(
+                [{"role": "user", "content": question}], add_generation_prompt=True, enable_thinking=False
+            ),
         )
 
     def run(questions: Sequence[str]) -> list[list[int]]:
-        ids = batch_generate(
+        ids = generate(
             model, tokenizer, [prompt(q) for q in questions], max_tokens=TOKENS, return_token_ids=True
         ).token_ids
         assert ids is not None
-        return ids
+        return cast("list[list[int]]", ids)
 
     first, other = (run((ASKED, LONGEST, *neighbours)) for neighbours in NEIGHBOURS)
     assert first[:2] == other[:2], "a neighbour changed another request's reply"

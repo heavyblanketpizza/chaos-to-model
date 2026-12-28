@@ -1321,7 +1321,7 @@ def _plain(text: str) -> None:
     out.print(text, markup=False, highlight=False)
 
 
-def rows(columns: Sequence[str], records: Sequence[Sequence[Any]], more: bool) -> None:  # noqa: FBT001
+def rows(columns: Sequence[str], records: Sequence[Sequence[Any]], *, more: bool) -> None:
     table = Table()
     for column in columns:
         table.add_column(escape(column))

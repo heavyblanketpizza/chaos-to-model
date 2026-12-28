@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 from chaos_to_model.core.errors import ConfigError
-from chaos_to_model.pipeline.sandbox import _environment  # pyright: ignore[reportPrivateUsage]
+from chaos_to_model.pipeline import worker as worker_module
+from chaos_to_model.pipeline.sandbox import worker_environment
 from chaos_to_model.pipeline.seatbelt import (
     SYSTEM_READABLE,
     Confinement,
@@ -143,20 +144,20 @@ def test_sandbox_environment_passes_xdg_cache_and_linux_gpu_vars(
     monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", "all")
 
     monkeypatch.setattr(sys, "platform", "darwin")
-    confined_env = _environment(tmp_path / "scratch", confined=True)
+    confined_env = worker_environment(tmp_path / "scratch", confined=True)
     assert confined_env["XDG_CACHE_HOME"] == str(cache_dir)
     assert "LD_LIBRARY_PATH" not in confined_env
     assert "CUDA_VISIBLE_DEVICES" not in confined_env
     assert "NVIDIA_VISIBLE_DEVICES" not in confined_env
 
-    unconfined_env = _environment(tmp_path / "scratch", confined=False)
+    unconfined_env = worker_environment(tmp_path / "scratch", confined=False)
     assert unconfined_env["XDG_CACHE_HOME"] == str(cache_dir)
     assert unconfined_env["LD_LIBRARY_PATH"] == "/usr/local/cuda/lib64:/opt/cudnn/lib"
     assert unconfined_env["CUDA_VISIBLE_DEVICES"] == "1"
     assert unconfined_env["NVIDIA_VISIBLE_DEVICES"] == "all"
 
     monkeypatch.setattr(sys, "platform", "linux")
-    linux_env = _environment(tmp_path / "scratch")
+    linux_env = worker_environment(tmp_path / "scratch")
     assert linux_env["XDG_CACHE_HOME"] == str(cache_dir)
     assert linux_env["LD_LIBRARY_PATH"] == "/usr/local/cuda/lib64:/opt/cudnn/lib"
     assert linux_env["CUDA_VISIBLE_DEVICES"] == "1"
@@ -177,3 +178,55 @@ def test_sandbox_environment_passes_xdg_cache_and_linux_gpu_vars(
         check=True,
     ).stdout.strip()
     assert worker_hf == parent_hf == str(cache_dir / "huggingface")
+
+
+def test_worker_exit_when_orphaned_polls_until_parent_changes() -> None:
+    ppids = iter((100, 100, 1))
+    sleeps: list[float] = []
+    exits: list[int] = []
+    worker_module.exit_when_orphaned(
+        100,
+        getppid=lambda: next(ppids),
+        sleep=sleeps.append,
+        exit_fn=exits.append,
+    )
+    assert sleeps == [1.0, 1.0]
+    assert exits == [1]
+
+
+def test_worker_main_wires_sys_path_and_pipe_connections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    req_r, req_w = os.pipe()
+    rep_r, rep_w = os.pipe()
+    dup2_calls: list[tuple[int, int]] = []
+    served_flags: list[tuple[bool, bool]] = []
+    extra_dir = str(tmp_path / "extra-site")
+    monkeypatch.setattr(sys, "path", list(sys.path))
+
+    def fake_dup(fd: int) -> int:
+        return req_r if fd == 0 else rep_w
+
+    def fake_dup2(src: int, dst: int) -> int:
+        dup2_calls.append((src, dst))
+        return dst
+
+    def fake_serve(requests: object, replies: object) -> None:
+        served_flags.append(
+            (bool(getattr(requests, "readable", False)), bool(getattr(replies, "writable", False)))
+        )
+
+    try:
+        worker_module.main(
+            [extra_dir],
+            spawn_watchdog=False,
+            serve_fn=fake_serve,
+            dup=fake_dup,
+            dup2=fake_dup2,
+        )
+        assert sys.path[0] == extra_dir
+        assert dup2_calls == [(2, 1)]
+        assert served_flags == [(True, True)]
+    finally:
+        for fd in (req_w, rep_r):
+            os.close(fd)

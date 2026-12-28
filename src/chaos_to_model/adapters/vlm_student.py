@@ -1,5 +1,3 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import gc
 import importlib
 import shutil
@@ -10,7 +8,7 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 import numpy as np
 
@@ -55,22 +53,46 @@ class _LoraBundle:
     adam: Callable[..., Any]
 
 
+class _VlmArray(Protocol):
+    @property
+    def ndim(self) -> int: ...
+
+    @property
+    def shape(self) -> tuple[int, ...]: ...
+
+    def __getitem__(self, key: object) -> "_VlmArray": ...
+    def reshape(self, *shape: int) -> "_VlmArray": ...
+
+
+type _VlmModel = Callable[..., Any]
+
+
+class _MxRuntime(Protocol):
+    @property
+    def float32(self) -> object: ...
+
+    array: Callable[..., Any]
+    logsumexp: Callable[..., Any]
+    take_along_axis: Callable[..., Any]
+    pad: Callable[..., Any]
+
+
 class VlmScorer:
     def __init__(  # noqa: PLR0913
         self,
-        model: Any,  # noqa: ANN401
-        processor: Any,  # noqa: ANN401
+        model: _VlmModel,
+        processor: object,
         *,
-        vlm: Any | None = None,  # noqa: ANN401
-        mx: Any | None = None,  # noqa: ANN401
-        prompt_utils: Any | None = None,  # noqa: ANN401
+        vlm: object | None = None,
+        mx: _MxRuntime | None = None,
+        prompt_utils: object | None = None,
         config: Mapping[str, Any] | None = None,
     ) -> None:
-        self._model = model
-        self._processor = processor
-        self._vlm = vlm
-        self._mx = mx
-        self._prompt_utils = prompt_utils
+        self._model: Any = model
+        self._processor: Any = processor
+        self._vlm: Any = vlm
+        self._mx: Any = mx
+        self._prompt_utils: Any = prompt_utils
         self._config = dict(config) if config is not None else _model_config(model)
         self._stops = _stop_token_ids(processor, model)
 
@@ -267,11 +289,11 @@ def _load_lora_bundle() -> _LoraBundle | None:
 
 
 def _maybe_train(  # noqa: PLR0913
-    model: Any,  # noqa: ANN401
-    processor: Any,  # noqa: ANN401
+    model: object,
+    processor: object,
     rows: Sequence[Row],
     *,
-    mx: Any,  # noqa: ANN401
+    mx: _MxRuntime,
     adapters: Path,
     config: ProxyConfig,
     log: Path,
@@ -350,10 +372,11 @@ def _maybe_train(  # noqa: PLR0913
                 layer_cls.__call__ = original_call
     loss, tokens = progress.loss, progress.tokens
     if isinstance(outcome, Mapping):
-        if loss is None and outcome.get("train_loss") is not None:
-            loss = float(outcome["train_loss"])
-        if tokens == 0 and outcome.get("trained_tokens") is not None:
-            tokens = int(outcome["trained_tokens"])
+        metrics = cast("Mapping[str, Any]", outcome)
+        if loss is None and metrics.get("train_loss") is not None:
+            loss = float(metrics["train_loss"])
+        if tokens == 0 and metrics.get("trained_tokens") is not None:
+            tokens = int(metrics["trained_tokens"])
     return model, VlmTraining(loss=loss, tokens=tokens)
 
 
@@ -393,7 +416,7 @@ def _materialize_rows(rows: Sequence[Row]) -> Generator[list[dict[str, Any]]]:
                         if tmpdir is None:
                             tmpdir = Path(tempfile.mkdtemp(prefix="c2m-vlm-train-"))
                         target = tmpdir / f"train_{image_counter:05d}.png"
-                        target.write_bytes(bytes(item))
+                        target.write_bytes(bytes(cast("bytes | bytearray | memoryview[Any]", item)))
                         image_paths.append(str(target))
                         image_counter += 1
                     elif isinstance(item, str | Path):
@@ -413,7 +436,7 @@ def _materialize_rows(rows: Sequence[Row]) -> Generator[list[dict[str, Any]]]:
 def _model_config(model: object) -> dict[str, Any]:
     config = getattr(model, "config", None)
     if isinstance(config, Mapping):
-        return dict(config)
+        return dict(cast("Mapping[str, Any]", config))
     if config is not None and hasattr(config, "__dict__"):
         return dict(config.__dict__)
     return {"model_type": "text"}
@@ -429,7 +452,7 @@ def _stop_token_ids(processor: object, model: object) -> set[int]:
         if isinstance(candidate, int):
             return {candidate}
         if isinstance(candidate, Iterable) and not isinstance(candidate, str | bytes):
-            return {int(token) for token in candidate}
+            return {int(token) for token in cast("Iterable[Any]", candidate)}
     return set()
 
 
@@ -439,13 +462,21 @@ def _prepare_messages(messages: Sequence[Message], *, num_images: int) -> list[d
         item = dict(message)
         content = item.get("content")
         if num_images == 0 and isinstance(content, list):
-            kept = [
+            kept: list[Any] = [
                 part
-                for part in content
-                if not (isinstance(part, Mapping) and part.get("type") in _IMAGE_PART_TYPES)
+                for part in cast("list[Any]", content)
+                if not (
+                    isinstance(part, Mapping)
+                    and cast("Mapping[str, Any]", part).get("type") in _IMAGE_PART_TYPES
+                )
             ]
-            if all(isinstance(part, Mapping) and part.get("type") == "text" for part in kept):
-                item["content"] = "\n".join(str(part.get("text", "")) for part in kept)
+            if all(
+                isinstance(part, Mapping) and cast("Mapping[str, Any]", part).get("type") == "text"
+                for part in kept
+            ):
+                item["content"] = "\n".join(
+                    str(cast("Mapping[str, Any]", part).get("text", "")) for part in kept
+                )
             else:
                 item["content"] = kept
         prepared.append(item)
@@ -453,8 +484,8 @@ def _prepare_messages(messages: Sequence[Message], *, num_images: int) -> list[d
 
 
 def _prepare_model_inputs(
-    vlm: Any,  # noqa: ANN401
-    processor: Any,  # noqa: ANN401
+    vlm: object,
+    processor: object,
     config: Mapping[str, Any],
     prompt: str,
     image_paths: Sequence[str],
@@ -479,23 +510,25 @@ def _generated_text(result: object) -> str:
         return result
     if (text := getattr(result, "text", None)) is not None:
         return str(text)
-    if isinstance(result, tuple) and result:
-        return str(result[0])
+    if isinstance(result, tuple):
+        items = cast("tuple[Any, ...]", result)
+        return str(items[0]) if items else str(items)
     return str(result)
 
 
-def _flat_ids(array: Any) -> list[int]:  # noqa: ANN401
-    raw = array.tolist() if hasattr(array, "tolist") else list(array)
+def _flat_ids(array: object) -> list[int]:
+    tolist = getattr(array, "tolist", None)
+    raw: Any = tolist() if callable(tolist) else list(cast("Iterable[Any]", array))
     if raw and isinstance(raw[0], list):
         return [int(token) for token in raw[0]]
     return [int(token) for token in raw]
 
 
-def _ensure_2d(array: Any) -> Any:  # noqa: ANN401
+def _ensure_2d(array: _VlmArray) -> _VlmArray:
     return array[None] if getattr(array, "ndim", 2) == 1 else array
 
 
-def _normalize_gemma4_pixels(pixel_values: Any) -> Any:  # noqa: ANN401
+def _normalize_gemma4_pixels(pixel_values: _VlmArray | list[_VlmArray]) -> _VlmArray | list[_VlmArray]:
     if isinstance(pixel_values, list):
         return [
             pv.reshape(-1, *pv.shape[-3:]) if getattr(pv, "ndim", 0) == 5 else pv  # noqa: PLR2004
@@ -508,11 +541,10 @@ def _normalize_gemma4_pixels(pixel_values: Any) -> Any:  # noqa: ANN401
 
 def _wrap_gemma4_loss(
     base_loss: Callable[..., Any],
-    mx: Any,  # noqa: ANN401
+    mx: _MxRuntime,
 ) -> Callable[..., Any]:
-    """Normalize 5D pixel tensors and align mm_token_type_ids before mlx-vlm's SFT loss."""
 
-    def _loss(model: Any, batch: Mapping[str, Any], *extra: Any) -> Any:  # noqa: ANN401
+    def _loss(model: object, batch: Mapping[str, Any], *extra: object) -> object:
         prepared = dict(batch)
         if "pixel_values" in prepared:
             prepared["pixel_values"] = _normalize_gemma4_pixels(prepared["pixel_values"])
@@ -544,13 +576,13 @@ def _snapshot_layer_calls(model: object) -> list[tuple[type[Any], Any]]:
         if callable(children):
             mapping = children()
             if isinstance(mapping, Mapping):
-                modules.extend(mapping.values())
+                modules.extend(cast("Mapping[str, Any]", mapping).values())
     for module in modules:
         for attr in ("layers", "blocks"):
             layers = getattr(module, attr, None)
             if isinstance(layers, list | tuple) and layers:
-                for layer in layers:
-                    layer_cls = type(layer)
+                for layer in cast("Sequence[Any]", layers):
+                    layer_cls = cast("type[Any]", type(layer))
                     saved.setdefault(layer_cls, layer_cls.__call__)
     return list(saved.items())
 
@@ -568,7 +600,6 @@ def _prepare_rng_and_memory(mx: object, seed: int) -> None:
 
 @contextmanager
 def _patch_list_collation() -> Generator[None]:
-    """Allow mlx-vlm's _collate_feature to flatten multi-image pixel_values lists."""
     try:
         module = importlib.import_module("mlx_vlm.trainer.vlm.cross_entropy.runtime")
     except ImportError:
@@ -579,13 +610,13 @@ def _patch_list_collation() -> Generator[None]:
         yield
         return
 
-    def _safe_collate(values: Sequence[Any], name: str) -> Any:  # noqa: ANN401
+    def _safe_collate(values: Sequence[object], name: str) -> object:
         if any(isinstance(item, list) for item in values):
             return [
                 elem
                 for item in values
                 if item is not None
-                for elem in (item if isinstance(item, list) else [item])
+                for elem in (cast("list[Any]", item) if isinstance(item, list) else [item])
             ]
         return original(values, name)
 

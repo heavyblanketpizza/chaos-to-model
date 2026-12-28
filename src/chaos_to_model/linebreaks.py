@@ -7,7 +7,9 @@ from chaos_to_model.scripts import script_of
 
 CONTEXT = 4
 MIN_SPACED = 0.1
-_AS_PARSED = str.maketrans({"⁄": "/", "’": "'", "‘": "'", "“": '"', "”": '"', "•": "·"})  # noqa: RUF001
+_AS_PARSED = str.maketrans(
+    {"\u2044": "/", "\u2019": "'", "\u2018": "'", "\u201c": '"', "\u201d": '"', "\u2022": "\u00b7"}
+)
 _VISIBLE = re.compile(r"(\S)")
 
 type Context = tuple[str, str]

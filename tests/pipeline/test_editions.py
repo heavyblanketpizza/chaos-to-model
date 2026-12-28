@@ -241,14 +241,14 @@ def test_owner_change_skipped(library: Library) -> None:
 def test_change_during_write_skipped(library: Library, monkeypatch: pytest.MonkeyPatch) -> None:
     path, original = library.path("book.pdf"), library.original("book.pdf")
     decide(library.root, library.docs["book.pdf"], title="홍계월전")
-    place = editions._place  # pyright: ignore[reportPrivateUsage]
+    place = editions.place_staged
 
     def save_in_preview_then_place(staged: Path, target: Path, seen: tuple[int, int, int, int]) -> None:
         with target.open("ab") as stream:
             stream.write(b"\n")
         place(staged, target, seen)
 
-    monkeypatch.setattr(editions, "_place", save_in_preview_then_place)
+    monkeypatch.setattr(editions, "place_staged", save_in_preview_then_place)
     result = write(library, "book.pdf")["book.pdf"]
     assert outcome(result) == ("skipped", "changed during the write")
     assert path.read_bytes() == original + b"\n"

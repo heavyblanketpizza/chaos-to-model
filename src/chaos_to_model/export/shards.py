@@ -1,8 +1,8 @@
-# pyright: reportUnknownMemberType=false, reportUnknownArgumentType=false
-
 import json
-from collections.abc import Sequence
+import operator
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pyarrow as pa
@@ -21,13 +21,23 @@ ID_DTYPE = "<u4"
 ROW_GROUP_BYTES = 64 << 20
 
 
+def _field_at(container: object, index: int) -> "_Field":
+    return cast("_Field", operator.methodcaller("field", index)(container))
+
+
+def _with_metadata(schema: pa.Schema, metadata: dict[bytes, bytes]) -> pa.Schema:
+    return cast("pa.Schema", operator.methodcaller("with_metadata", metadata)(schema))
+
+
 def portable(data_type: pa.DataType) -> pa.DataType:
     if isinstance(data_type, pa.FixedSizeListType):
-        return pa.list_(portable(data_type.value_type))
+        return pa.list_(portable(cast("pa.DataType", data_type.value_type)))
     if isinstance(data_type, pa.ListType):
-        return pa.list_(_portable_field(data_type.value_field))
+        return pa.list_(_portable_field(cast("_Field", data_type.value_field)))
     if isinstance(data_type, pa.StructType):
-        return pa.struct([_portable_field(data_type.field(index)) for index in range(data_type.num_fields)])
+        return pa.struct(
+            [_portable_field(_field_at(data_type, index)) for index in range(data_type.num_fields)]
+        )
     return data_type
 
 
@@ -40,7 +50,7 @@ def _portable_field(field: _Field) -> _Field:
 
 def portable_schema(model: type[BaseModel]) -> pa.Schema:
     schema = arrow_schema(model)
-    return pa.schema([_portable_field(schema.field(index)) for index in range(len(schema))])
+    return pa.schema([_portable_field(_field_at(schema, index)) for index in range(len(schema))])
 
 
 _SCHEMA = portable_schema(ExportRecord)
@@ -60,13 +70,13 @@ _HF_IMAGE_METADATA = json.dumps(
 def _schema_with_images(schema: pa.Schema) -> pa.Schema:
     fields: list[_Field] = [
         pa.field("images", _HF_IMAGE_TYPE, nullable=True)
-        if schema.field(index).name == "images"
-        else schema.field(index)
+        if _field_at(schema, index).name == "images"
+        else _field_at(schema, index)
         for index in range(len(schema))
     ]
     existing = dict(schema.metadata or {})
     existing[b"huggingface"] = _HF_IMAGE_METADATA
-    return pa.schema(fields).with_metadata(existing)
+    return _with_metadata(pa.schema(fields), existing)
 
 
 def _row_bytes(row: ExportRecord) -> int:
@@ -76,7 +86,8 @@ def _row_bytes(row: ExportRecord) -> int:
 
 def write_parquet(path: Path, rows: Sequence[BaseModel], model: type[BaseModel]) -> None:
     table = rows_to_table(rows, model).cast(portable_schema(model))
-    pq.write_table(table, path, compression="zstd", use_dictionary=True, write_statistics=True)
+    write = cast("Callable[..., None]", pq.write_table)
+    write(table, path, compression="zstd", use_dictionary=True, write_statistics=True)
 
 
 def plan_shards(text_bytes: Sequence[int], *, max_rows: int, max_bytes: int) -> list[range]:

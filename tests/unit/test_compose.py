@@ -787,15 +787,12 @@ def test_build_blocks_emits_page_asset_only_when_standalone_image_has_no_figure(
     fig_asset = _asset(role=AssetRole.FIGURE, anchor="#/pictures/0", asset_sha256="b" * 64)
     els = [element("Scanned caption text.", page=1)]
 
-    # PDFs (include_page_assets=False) never emit AssetRole.PAGE
     pdf_blocks = build(els, assets=[page_asset])
     assert all(not block.asset_ids for block in pdf_blocks)
 
-    # Standalone image without FIGURE emits AssetRole.PAGE
     img_blocks = build_blocks(els, max_chars=4000, assets=[page_asset], include_page_assets=True)
     assert [aid for block in img_blocks for aid in block.asset_ids] == ["a" * 64]
 
-    # Standalone image WITH FIGURE emits only FIGURE, not duplicate PAGE
     img_with_fig = build_blocks(els, max_chars=4000, assets=[page_asset, fig_asset], include_page_assets=True)
     assert [aid for block in img_with_fig for aid in block.asset_ids] == ["b" * 64]
 
@@ -838,7 +835,6 @@ def test_compose_stage_attaches_page_asset_for_standalone_raster_images_but_not_
     assert len(by_doc[names["textless.png"]]) == 1
     assert by_doc[names["book.pdf"]] == []
 
-    # Curation + selection keeps textless standalone PNG (asset_count > 0) instead of excluding as empty
     assert curate(root, WorkspaceConfig()).exit_code == 0
     selection = select_documents(
         connect(tables), ExportProfile(rights=WorkspaceConfig().exports["quick"].rights)

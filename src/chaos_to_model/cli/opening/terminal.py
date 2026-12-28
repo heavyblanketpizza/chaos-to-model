@@ -1,11 +1,3 @@
-"""Putting the opening on a terminal: drawn in place, a frame at a time, and never in the way.
-
-The moving picture is drawn in the rows just above the cursor, so nothing is taken from the scrollback
-and nothing has to be put back afterwards. Keys typed while it plays are not read: the first of them
-ends the motion at once, and every one is still there for the shell. A signal waits for the frame in
-hand, and is passed on once the terminal is as it was found.
-"""
-
 import termios
 import time
 from contextlib import suppress
@@ -38,8 +30,6 @@ _DEPTHS = {"standard": ColorSystem.STANDARD, "256": ColorSystem.EIGHT_BIT, "true
 
 
 class Pen:
-    """Says colours and emphasis in the codes of a terminal of one depth, only when they change."""
-
     def __init__(self, depth: ColorSystem | None) -> None:
         self._depth = depth
         self._said: dict[int, str] = {}
@@ -64,7 +54,6 @@ class Pen:
         return f"\x1b[{prefix}{self._code(colour)}m"
 
     def run(self, picture: Frame, first: int, last: int) -> str:
-        """The cells of `picture` from `first` up to `last`, with whatever style changes they need."""
         if self._depth is None:
             return "".join(picture.chars[first:last])
         out: list[str] = []
@@ -79,18 +68,15 @@ class Pen:
         return "".join(out)
 
     def lift(self) -> str:
-        """Go back to the terminal's own colour and weight."""
         self._state = (PLAIN, False)
         return tty_io.PLAIN if self._depth is not None else ""
 
 
 def pen_for(console: Console) -> Pen:
-    """A pen for what `console` can show: no colour at all if it has none, or has been asked for none."""
     return Pen(None if console.no_color else _DEPTHS.get(console.color_system or ""))
 
 
 def _spans(old: Frame | None, new: Frame, base: int) -> list[tuple[int, int]]:
-    """The runs of cells that differ in the row starting at `base`: non-blank prefix if there is no `old`."""
     end = base + new.width
     if old is None:
         while end > base and new.chars[end - 1] == " ":
@@ -120,10 +106,6 @@ def _spans(old: Frame | None, new: Frame, base: int) -> list[tuple[int, int]]:
 
 
 def strokes(old: Frame | None, new: Frame, pen: Pen) -> str:
-    """What to send a terminal showing `old`, its cursor on the line below, so that it shows `new`.
-
-    Only the cells that differ are sent, and the cursor is left where it was.
-    """
     out: list[str] = []
     at = new.height
     for row in range(new.height):
@@ -143,7 +125,6 @@ def _colour(colour: int) -> Color | None:
 
 
 def still(picture: Frame) -> Text:
-    """A frame as text for Rich to print, which fits the colours to whatever its terminal can show."""
     text = Text(no_wrap=True, overflow="ignore")
     styles: dict[tuple[int, bool], Style] = {}
     for base in range(0, len(picture.chars), picture.width):
@@ -206,7 +187,6 @@ def _compact_mark(caption: str, lamp: str, sep: str, *, padded: bool) -> Text:
 
 
 def mark(caption: str, *, ascii_only: bool = False, max_width: int | None = None) -> Text:
-    """The Signal Deck mark in one line: for a small terminal and for the head of subcommand help."""
     clean = caption.encode("ascii", "replace").decode("ascii") if ascii_only else caption
     lamp = "*" if ascii_only else "◉"
     sep = " - " if ascii_only else " · "
@@ -231,12 +211,10 @@ def mark(caption: str, *, ascii_only: bool = False, max_width: int | None = None
 
 
 def show(opening: Scene, console: Console) -> None:
-    """Print `opening` at rest."""
     console.print(still(frame(opening)), soft_wrap=True)
 
 
 def can_play(console: Console, keys: int | None) -> bool:
-    """Whether the opening may move: only on a real terminal, in the foreground, with someone at it."""
     return tty_io.is_foreground_tty(console, keys)
 
 
@@ -280,10 +258,6 @@ def _roll(opening: Scene, out: IO[str], pen: Pen, keys: int, caught: list[int]) 
 
 
 def play(opening: Scene, console: Console, keys: int) -> None:
-    """Play `opening` in the rows below the cursor, and leave it at rest with the cursor under it.
-
-    `keys` is the terminal's input. It is watched, and never read.
-    """
     out = console.file
     if not _room(out, opening):
         _fallback_mark(opening, console)

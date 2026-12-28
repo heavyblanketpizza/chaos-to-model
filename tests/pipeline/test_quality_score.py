@@ -1,5 +1,3 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import json
 import shutil
 from collections.abc import Mapping
@@ -7,7 +5,6 @@ from pathlib import Path
 from typing import Any
 
 import mlcroissant as mlc
-import pyarrow.parquet as pq
 import pytest
 from typer.testing import CliRunner
 
@@ -20,6 +17,7 @@ from tests.curation import curate
 from tests.pipeline.helpers import executed
 from tests.stub_chat import ChatStub, stub_chat
 from tests.synthesis import RECIPES, configure, grounded, synthesis_library
+from tests.typed import parquet_rows, sql_relation
 
 SAMPLE = "[quality.label]\nmin_chars = 1\n"
 
@@ -47,7 +45,7 @@ def with_classifier(root: Path, stub: ChatStub, name: str) -> Workspace:
 
 def labelled(root: Path, stub: ChatStub) -> Workspace:
     workspace = configure(root, stub, recipes=SAMPLE)
-    chunks = workspace.sql("select count(*) from current_chunks").fetchone()
+    chunks = sql_relation(workspace, "select count(*) from current_chunks").fetchone()
     assert executed(workspace.label_quality())["quality_label"] == (chunks or (0,))[0]
     return workspace
 
@@ -99,14 +97,15 @@ def test_the_quality_stage_scores_every_chunk_and_the_export_carries_it(
         labelled(library, stub).train_quality("len-1")
         workspace = with_classifier(library, stub, "len-1")
     before = workspace.export("research")
-    unscored = pq.read_table(before.path / "data").to_pylist()
+    unscored = parquet_rows(before.path / "data")
     assert {row["quality_score"] for row in unscored} == {None}, "chunks scored by no classifier yet"
     scored = json.loads((before.path / "manifest.json").read_text())["summary"]["quality_classifier"]
     assert (scored["name"], scored["scored_rows"]) == ("len-1", 0)
 
     assert curate(library, workspace.config).exit_code == 0
-    found = workspace.sql(
-        "select classifier, count(*), min(score), max(score) from current_quality_scores group by 1"
+    found = sql_relation(
+        workspace,
+        "select classifier, count(*), min(score), max(score) from current_quality_scores group by 1",
     )
     [(classifier, chunks, low, high)] = found.fetchall()
     assert classifier == "len-1"
@@ -114,7 +113,7 @@ def test_the_quality_stage_scores_every_chunk_and_the_export_carries_it(
     assert 0.0 <= low <= high <= 5.0
 
     after = workspace.export("research")
-    rows = pq.read_table(after.path / "data").to_pylist()
+    rows = parquet_rows(after.path / "data")
     assert all(row["quality_score"] is not None for row in rows if row["synthesis"] is None)
     [entry] = rows[0]["quality"]["classifiers"]
     record = workspace.quality_classifiers()[0]
@@ -147,21 +146,21 @@ def test_naming_a_classifier_keeps_every_passage_current(
         assert configure(library, stub).synthesize().exit_code == 0
         labelled(library, stub).train_quality("len-1")
         workspace = configure(library, stub, recipes=f'{RECIPES}\n[quality]\nclassifier = "len-1"\n')
-        heads = workspace.sql(QUALITY_HEADS).fetchall()
-        [(passages,)] = workspace.sql("select count(*) from current_contexts").fetchall()
+        heads = sql_relation(workspace, QUALITY_HEADS).fetchall()
+        [(passages,)] = sql_relation(workspace, "select count(*) from current_contexts").fetchall()
         assert passages > 0
 
         counts = executed(curate(library, workspace.config))
         assert (counts["quality"], counts["quality_score"] > 0) == (0, True), "the signals stay as they were"
-        assert workspace.sql(QUALITY_HEADS).fetchall() == heads
-        assert workspace.sql("select count(*) from current_contexts").fetchall() == [(passages,)]
+        assert sql_relation(workspace, QUALITY_HEADS).fetchall() == heads
+        assert sql_relation(workspace, "select count(*) from current_contexts").fetchall() == [(passages,)]
         asked = len(stub.requests)
         assert executed(workspace.synthesize()) == {"contexts": 0, "synthesize": 0}
         assert len(stub.requests) == asked, "no passage was cut again, so nothing was asked again"
-    [(scored,)] = workspace.sql(
-        "select count(*) from current_quality_scores where classifier = 'len-1'"
+    [(scored,)] = sql_relation(
+        workspace, "select count(*) from current_quality_scores where classifier = 'len-1'"
     ).fetchall()
-    [(chunks,)] = workspace.sql("select count(*) from current_chunks").fetchall()
+    [(chunks,)] = sql_relation(workspace, "select count(*) from current_chunks").fetchall()
     assert scored == chunks
 
 

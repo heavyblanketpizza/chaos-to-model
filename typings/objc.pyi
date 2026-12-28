@@ -1,0 +1,3 @@
+from contextlib import AbstractContextManager
+
+def autorelease_pool() -> AbstractContextManager[None]: ...

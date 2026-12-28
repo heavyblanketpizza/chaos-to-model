@@ -1,12 +1,9 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import json
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import mlcroissant as mlc
-import pyarrow.parquet as pq
 import pytest
 from typer.testing import CliRunner
 
@@ -27,6 +24,7 @@ from chaos_to_model.workspace import Workspace
 from tests.pipeline.helpers import executed
 from tests.stub_chat import ChatStub, stub_chat
 from tests.synthesis import HELD_OUT_CLUSTER, HELD_OUT_TOML, RECIPES, configure, grounded, synthesis_library
+from tests.typed import parquet_rows, sql_relation
 
 GENERATOR, CHECKER, JUDGE = "stub/model", "stub/spans", "stub/judge"
 MODELS = (GENERATOR, CHECKER, JUDGE)
@@ -87,10 +85,12 @@ def checked(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, ExportResul
         made = (
             "select question, short_answer from current_qa_pairs where accepted and short_answer is not null"
         )
-        script.answers.update(workspace.sql(made).fetchall())
+        script.answers.update(sql_relation(workspace, made).fetchall())
         assert executed(workspace.vet())["vet"] > 0
         assert executed(workspace.judge())["judge"] > 0
-        passed = dict(workspace.sql("select pair_id, verdict.passed from current_judgments").fetchall())
+        passed = dict(
+            sql_relation(workspace, "select pair_id, verdict.passed from current_judgments").fetchall()
+        )
         english = [pair for pair in workspace.calibration_queue() if pair.language == "en"]
         chosen = [pair for pair in english if passed[pair.id]][:2] + [
             pair for pair in english if not passed[pair.id]
@@ -103,7 +103,9 @@ def checked(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, ExportResul
 
 
 def pairs(workspace: Workspace) -> dict[str, dict[str, Any]]:
-    found = workspace.sql("select id, language, accepted, checks from current_qa_pairs").to_arrow_table()
+    found = sql_relation(
+        workspace, "select id, language, accepted, checks from current_qa_pairs"
+    ).to_arrow_table()
     return {row["id"]: row for row in found.to_pylist()}
 
 
@@ -112,7 +114,7 @@ def spans_passed(pair: Mapping[str, Any]) -> bool | None:
 
 
 def meta(result: ExportResult, name: str) -> list[dict[str, Any]]:
-    return pq.read_table(result.path / name / "meta.parquet").to_pylist()
+    return parquet_rows(result.path / name / "meta.parquet")
 
 
 def test_a_pair_the_checker_fails_is_never_vetted_judged_or_exported(
@@ -126,8 +128,10 @@ def test_a_pair_the_checker_fails_is_never_vetted_judged_or_exported(
     assert failed, "the scripted checker flags some answers"
     assert accepted, "and passes others"
     assert not failed & accepted
-    judged = {pair for (pair,) in workspace.sql("select pair_id from current_judgments").fetchall()}
-    vetted = {pair for (pair,) in workspace.sql("select candidate_id from current_vettings").fetchall()}
+    judged = {pair for (pair,) in sql_relation(workspace, "select pair_id from current_judgments").fetchall()}
+    vetted = {
+        pair for (pair,) in sql_relation(workspace, "select candidate_id from current_vettings").fetchall()
+    }
     assert judged == accepted
     assert vetted <= accepted
     exported = {pair for name in result.sets for row in meta(result, name) for pair in row["qa_ids"]}
@@ -145,7 +149,7 @@ def test_the_judge_filters_english_only_and_vetting_filters_only_rl_training(
     root, result, _ = checked
     workspace = Workspace.open(root)
     found = pairs(workspace)
-    passed = dict(workspace.sql("select pair_id, verdict.passed from current_judgments").fetchall())
+    passed = dict(sql_relation(workspace, "select pair_id, verdict.passed from current_judgments").fetchall())
     assert result.judge is not None
     assert result.judge.trusted
     assert set(result.judge.ungated) == {"ko"}
@@ -232,7 +236,7 @@ def test_a_checker_is_named_from_the_run_that_checked_its_pairs_or_said_to_be_un
     checked: tuple[Path, ExportResult, Scripted],
 ) -> None:
     root, _, _ = checked
-    spans_of = bundle._spans  # pyright: ignore[reportPrivateUsage]
+    spans_of = bundle.spans_summary
     connection = connect(TableStore(root))
     accepted = connection.execute("select * from current_qa_pairs where accepted order by id")
     found = table_to_rows(accepted.to_arrow_table(), QaPairRow)

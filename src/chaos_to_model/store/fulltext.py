@@ -118,12 +118,12 @@ def chunk_index(
     if path is not None and not path.is_dir():
         if building is not None:
             building(len(ids))
-        path = _build(folder, connection.execute(_CURRENT).fetchall())
+        path = build_index(folder, connection.execute(_CURRENT).fetchall())
     _prune(folder, keep=path)
     return None if path is None else ChunkIndex(path)
 
 
-def _build(folder: Path, chunks: Sequence[tuple[Any, ...]]) -> Path:
+def build_index(folder: Path, chunks: Sequence[tuple[Any, ...]]) -> Path:
     rows = [
         {
             "chunk_id": chunk_id,

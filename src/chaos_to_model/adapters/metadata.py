@@ -1,5 +1,3 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import mmap
 import re
 import zipfile
@@ -9,11 +7,12 @@ from dataclasses import dataclass, field, fields
 from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
-from xml.etree.ElementTree import Element
+from typing import Any, cast
+from xml.etree.ElementTree import Element, ParseError
 
 import pypdfium2 as pdfium
-from defusedxml import ElementTree
+from defusedxml import DefusedXmlException, ElementTree
+from PIL import Image, UnidentifiedImageError
 
 from chaos_to_model.adapters.images import open_image
 from chaos_to_model.adapters.pdfmeta import NoXmp, document_xmp, xmp_packets
@@ -120,7 +119,8 @@ class _Found:
     def freeze(self) -> EmbeddedMetadata:
         values = {item.name: getattr(self, item.name) for item in fields(self)}
         frozen: dict[str, Any] = {
-            name: tuple(value) if isinstance(value, list) else value for name, value in values.items()
+            name: tuple(cast("list[Any]", value)) if isinstance(value, list) else value
+            for name, value in values.items()
         }
         frozen["subject"] = self.subject[:_MAX_SUBJECT].rstrip() if self.subject else None
         return EmbeddedMetadata(**frozen)
@@ -134,7 +134,7 @@ def _pdf(path: Path, found: _Found) -> None:
     try:
         for packet in _catalog_packets(path):
             _xmp(ElementTree.fromstring(packet), found)
-    except Exception as error:  # noqa: BLE001
+    except (OSError, ValueError, ParseError, DefusedXmlException) as error:
         found.failed("pdf-xmp", error)
     try:
         document = pdfium.PdfDocument(str(path))
@@ -142,7 +142,7 @@ def _pdf(path: Path, found: _Found) -> None:
             info = document.get_metadata_dict()
         finally:
             document.close()
-    except Exception as error:  # noqa: BLE001
+    except (pdfium.PdfiumError, OSError) as error:
         found.failed("pdf-info", error)
         return
     found.fill("title", info.get("Title"))
@@ -229,7 +229,7 @@ def _epub(path: Path, found: _Found) -> None:
     try:
         with zipfile.ZipFile(path) as archive:
             package = _package_document(archive)
-    except Exception as error:  # noqa: BLE001
+    except (zipfile.BadZipFile, OSError, KeyError, ValueError, ParseError, DefusedXmlException) as error:
         found.failed("epub-opf", error)
         return
     metadata = package.find(f"{{{_OPF}}}metadata")
@@ -286,10 +286,10 @@ def _core_properties(member: str, source: str, path: Path, found: _Found) -> Non
             root = ElementTree.fromstring(_part(archive, member))
     except KeyError:
         return
-    except Exception as error:  # noqa: BLE001
+    except (zipfile.BadZipFile, OSError, ValueError, ParseError, DefusedXmlException) as error:
         found.failed(source, error)
         return
-    first = {}
+    first: dict[str, str | None] = {}
     for element in root.iter():
         first.setdefault(element.tag, element.text)
     found.fill("title", first.get(f"{{{_DC}}}title"))
@@ -340,7 +340,7 @@ def _html(path: Path, found: _Found) -> None:
         with path.open("rb") as stream:
             parser.feed(stream.read(_HTML_HEAD_BYTES).decode("utf-8", errors="replace"))
         parser.close()
-    except Exception as error:  # noqa: BLE001
+    except (OSError, AssertionError) as error:
         found.failed("html-meta", error)
         return
     found.fill("title", "".join(parser.title))
@@ -368,7 +368,7 @@ def _exif(path: Path, found: _Found) -> None:
     try:
         with open_image(path) as image:
             exif = image.getexif()
-    except Exception as error:  # noqa: BLE001
+    except (OSError, UnidentifiedImageError, Image.DecompressionBombError, SyntaxError, ValueError) as error:
         found.failed("exif", error)
         return
     if artist := exif.get(_EXIF_ARTIST):

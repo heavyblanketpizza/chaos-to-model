@@ -47,7 +47,9 @@ _CANDIDATES = f"""
     join current_compositions c on c.doc_sha256 = k.doc_sha256
     join current_documents doc on doc.doc_sha256 = k.doc_sha256 and doc.triage.verdict = 'accepted'
     left join decided d on d.doc_sha256 = k.doc_sha256
+    order by k.doc_sha256
 """  # noqa: S608
+_CANDIDATE_COLUMNS = tuple(KNOWN_IN_FILE)
 _TEXTS = """
     select c.doc_sha256, c.text_sha256 from current_compositions c
     join current_catalog k using (doc_sha256) where list_contains(?, c.doc_sha256)
@@ -68,16 +70,14 @@ class DescribePlan(Frozen):
 def documents_to_describe(
     connection: duckdb.DuckDBPyConnection, config: DescribeConfig, *, docs: Sequence[str], every: bool
 ) -> list[str]:
+    rows = connection.execute(_CANDIDATES).fetchall()
     if docs:
-        where, parameters = "list_contains(?, doc_sha256)", [list(docs)]
-    else:
-        incomplete = " or ".join(f"not {field}" for field in dict.fromkeys(config.require)) or "false"
-        where, parameters = ("true" if every else incomplete), []
-    found = connection.execute(
-        f"select doc_sha256 from ({_CANDIDATES}) where {where} order by doc_sha256",  # noqa: S608
-        parameters,
-    )
-    return [str(doc) for (doc,) in found.fetchall()]
+        wanted = set(docs)
+        return [str(row[0]) for row in rows if str(row[0]) in wanted]
+    if every:
+        return [str(row[0]) for row in rows]
+    required = [index + 1 for index, field in enumerate(_CANDIDATE_COLUMNS) if field in config.require]
+    return [str(row[0]) for row in rows if any(not row[index] for index in required)]
 
 
 class DescribeStage:

@@ -1,5 +1,3 @@
-# pyright: reportPrivateUsage=false, reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import ast
 import hashlib
 import io
@@ -10,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 import pyarrow.json as paj
-import pyarrow.parquet as pq
 import pytest
 from PIL import Image
 
@@ -24,6 +21,7 @@ from chaos_to_model.config import (
     LanguageConfig,
     PiiConfig,
     QaRecipe,
+    Trainer,
     VetConfig,
     VisualGroundRecipe,
     VisualSolveRecipe,
@@ -51,6 +49,7 @@ from chaos_to_model.store.rows import (
     Facet,
     HeadRow,
     QaPairRow,
+    VettingRow,
     make_object,
     utcnow,
 )
@@ -58,15 +57,16 @@ from chaos_to_model.store.tables import TableStore
 from chaos_to_model.synthesis.checks import Verifier
 from chaos_to_model.synthesis.judge import (
     JudgeStage,
-    _pair_images,
     multimodal_judge_requests,
+    pair_images,
 )
 from chaos_to_model.synthesis.memo import Memo, generation_key
 from chaos_to_model.synthesis.recipes import QaCandidate, produce
-from chaos_to_model.synthesis.synthesize import SynthesizeStage, context_images
-from chaos_to_model.synthesis.vet import VetStage, _context_images, without_answer
+from chaos_to_model.synthesis.synthesize import SynthesizeStage, context_images, served
+from chaos_to_model.synthesis.vet import VetStage, without_answer
 from tests import factories
 from tests.curation import Seed, assert_rights, curate, native, seed_workspace
+from tests.typed import maybe_dict, maybe_list, parquet_rows
 from tests.unit.test_recipes import Scripted, passage
 from tests.unit.test_sets import DRAW_ALL, NEVER, OTHER, PASSAGE, built, facts
 
@@ -239,9 +239,6 @@ def _insert_pairs(root: Path, pairs: list[QaPairRow]) -> None:
     )
 
 
-# ---------------------------------------------------------------- B1: PII redaction in Parquet blocks
-
-
 def test_b1_pii_redaction_redacts_multimodal_segments_and_parquet_blocks(tmp_path: Path) -> None:
     email = "alice@example.org"
     phone = "010-1234-5678"
@@ -286,7 +283,7 @@ def test_b1_pii_redaction_redacts_multimodal_segments_and_parquet_blocks(tmp_pat
         assets={sha: img},
     )
     shards = write_shards(tmp_path, [record], shard_rows=10, shard_bytes=1 << 20)
-    [row] = pq.read_table(tmp_path / shards[0].path).to_pylist()
+    [row] = parquet_rows(tmp_path / shards[0].path)
     assert email not in row["text"]
     assert phone not in row["text"]
     assert "[EMAIL]" in row["text"]
@@ -299,7 +296,6 @@ def test_b1_pii_redaction_redacts_multimodal_segments_and_parquet_blocks(tmp_pat
     ]
     assert all(email not in text and phone not in text for text in block_texts)
 
-    # Selective policy: redact only EMAIL, keep PHONE untouched in both text and blocks
     email_only = keep_blocks(
         doc_facts, ExportProfile(boilerplate_works=0, redact=(PiiKind.EMAIL,)), frozenset(), Tally()
     )
@@ -316,9 +312,6 @@ def test_b1_pii_redaction_redacts_multimodal_segments_and_parquet_blocks(tmp_pat
         "Reach out to [EMAIL] before noon.",
         f"Otherwise call {phone} for details.",
     ]
-
-
-# ---------------------------------------------------------------- B2: OpenAI trainer exports asset files
 
 
 def test_b2_openai_trainer_export_writes_assets_and_passes_verify(tmp_path: Path) -> None:
@@ -394,30 +387,28 @@ def test_b2_openai_trainer_export_writes_assets_and_passes_verify(tmp_path: Path
         found_urls: set[str] = set()
         for jsonl in (result.path / set_name).glob("*.jsonl"):
             for line in jsonl.read_text().splitlines():
-                row = json.loads(line)
-                msgs = row.get("messages") or row.get("input", {}).get("messages") or []
+                row: dict[str, Any] = json.loads(line)
+                msgs: list[dict[str, Any]] = row.get("messages") or row.get("input", {}).get("messages") or []
                 for msg in msgs:
-                    content = msg.get("content")
-                    if isinstance(content, list):
+                    content = maybe_list(msg.get("content"))
+                    if content is not None:
                         for part in content:
-                            if isinstance(part, dict) and part.get("type") == "image_url":
-                                found_urls.add(part["image_url"]["url"])
+                            part_dict = maybe_dict(part)
+                            if part_dict is not None and part_dict.get("type") == "image_url":
+                                found_urls.add(str(part_dict["image_url"]["url"]))
         urls_by_set[set_name] = found_urls
     assert expected_rel in urls_by_set["sft"]
     assert expected_rel in urls_by_set["rl"]
     assert expected_rel in urls_by_set["preference"]
 
 
-# ---------------------------------------------------------------- B3: Exporter preserves verifier_type
-
-
 @pytest.mark.parametrize("trainer", ["trl", "verl", "openai", "mlx-vlm"])
 def test_b3_exporter_preserves_verifier_type_for_visual_solve_and_ground(
-    tmp_path: Path, trainer: str
+    tmp_path: Path, trainer: Trainer
 ) -> None:
     root = tmp_path / f"ws_{trainer}"
     profile = ExportProfile(
-        trainer=trainer,  # type: ignore[arg-type]
+        trainer=trainer,
         sign=False,
         judge=False,
         recipes=("visual_solve", "visual_ground"),
@@ -480,11 +471,8 @@ def test_b3_exporter_preserves_verifier_type_for_visual_solve_and_ground(
         assert by_answer["[0.6000, 0.0500, 0.9500, 0.3000]"]["verifier_type"] == "bbox_iou"
 
 
-# ---------------------------------------------------------------- B4: Preference images & contrastive abstain
-
-
 @pytest.mark.parametrize("trainer", ["trl", "verl", "openai", "mlx", "mlx-vlm"])
-def test_b4_preference_rows_carry_images_and_skip_unanswerable_contrastive(trainer: str) -> None:
+def test_b4_preference_rows_carry_images_and_skip_unanswerable_contrastive(trainer: Trainer) -> None:
     mm_answerable = replace(
         facts(1, PASSAGE, work="w1"),
         images=("assets/fig1.png",),
@@ -510,7 +498,7 @@ def test_b4_preference_rows_carry_images_and_skip_unanswerable_contrastive(train
         images=("assets/fig1.png",),
     )
     profile = ExportProfile(
-        trainer=trainer,  # type: ignore[arg-type]
+        trainer=trainer,
         abstain_share=1.0,
         sft_abstain=True,
     )
@@ -519,13 +507,11 @@ def test_b4_preference_rows_carry_images_and_skip_unanswerable_contrastive(train
     pref_rows = sets.rows[SetKind.PREFERENCE]
     by_qa_variant = {(row.meta.qa_ids[0], row.meta.variant): row.row for row in pref_rows}
 
-    # Unanswerable contrastive pair keeps SFT supervision but NEVER produces preference/abstain pairs
     assert unanswerable.pair.id not in {row.meta.qa_ids[0] for row in pref_rows}
     sft_unanswerable = [row for row in sets.rows[SetKind.SFT] if row.meta.qa_ids == (unanswerable.pair.id,)]
     assert [row.meta.variant for row in sft_unanswerable] == ["answer"]
     assert sets.abstention["already_unanswerable"] == 1
 
-    # Multimodal prefer_answer ALWAYS carries facts.images
     prefer_answer = by_qa_variant[(mm_answerable.pair.id, "prefer_answer")]
     prefer_abstain = by_qa_variant[(mm_answerable.pair.id, "prefer_abstain")]
     if trainer == "openai":
@@ -542,9 +528,6 @@ def test_b4_preference_rows_carry_images_and_skip_unanswerable_contrastive(train
         assert prefer_abstain["images"] == ["assets/fig2.png"]
 
 
-# ---------------------------------------------------------------- B5: mlx-vlm / mlx RL schemas & variants
-
-
 def test_b5_consistent_mlx_vlm_and_mlx_rl_schemas_and_multimodal_variants() -> None:
     text_only = facts(1, PASSAGE, work="w1")
     multimodal = replace(
@@ -554,8 +537,6 @@ def test_b5_consistent_mlx_vlm_and_mlx_rl_schemas_and_multimodal_variants() -> N
     )
     partner = facts(3, OTHER, work="w3", short=None)
 
-    # mlx-vlm ALWAYS emits messages for both text-only and multimodal RL rows,
-    # with Arrow-uniform typed content blocks and images=[] on text-only rows when any row has images
     vlm_sets = build_sets(
         [text_only, multimodal, partner],
         ExportProfile(trainer="mlx-vlm", abstain_share=0.0),
@@ -572,7 +553,6 @@ def test_b5_consistent_mlx_vlm_and_mlx_rl_schemas_and_multimodal_variants() -> N
     vlm_jsonl = "".join(json.dumps(r.row) + "\n" for r in vlm_sets.rows[SetKind.RL]).encode()
     assert paj.read_json(io.BytesIO(vlm_jsonl)).num_rows == 2
 
-    # mlx preserves pure-text shape when no row has images AND keeps uniform images=[] in mixed sets
     mlx_pure = build_sets(
         [text_only, partner],
         ExportProfile(trainer="mlx", abstain_share=0.0),
@@ -592,7 +572,6 @@ def test_b5_consistent_mlx_vlm_and_mlx_rl_schemas_and_multimodal_variants() -> N
     mlx_jsonl = "".join(json.dumps(r.row) + "\n" for r in mlx_sets.rows[SetKind.RL]).encode()
     assert paj.read_json(io.BytesIO(mlx_jsonl)).num_rows == 2
 
-    # twin_number and twin_insert variants preserve images and verifier_type; distractor gets images=[]
     trl_sets = build_sets(
         [multimodal, partner],
         ExportProfile(trainer="trl", abstain_share=0.0),
@@ -607,9 +586,6 @@ def test_b5_consistent_mlx_vlm_and_mlx_rl_schemas_and_multimodal_variants() -> N
     assert "verifier_type" not in by_variant[Variant.DISTRACTOR.value]
     variants_jsonl = "".join(json.dumps(r.row) + "\n" for r in trl_sets.variants).encode()
     assert paj.read_json(io.BytesIO(variants_jsonl)).num_rows == len(trl_sets.variants)
-
-
-# ---------------------------------------------------------------- B6: Dual-blind vetting enforced at export
 
 
 def test_b6_dual_blind_and_difficulty_band_vetting_withheld_at_export() -> None:
@@ -641,7 +617,6 @@ def test_b6_dual_blind_and_difficulty_band_vetting_withheld_at_export() -> None:
     assert sets.vetting["rl_prose_unnecessary"] == 1
     assert sets.vetting["rl_difficulty_band"] == 1
 
-    # Preference rows withhold failed visual/prose vetting while emitting passing pairs.
     pref_sets = built([fail_vis, fail_prose, passing, facts(6, OTHER, work="w6", short="Busan")], DRAW_ALL)
     pref_qa_ids = {row.meta.qa_ids[0] for row in pref_sets.rows[SetKind.PREFERENCE]}
     assert passing.pair.id in pref_qa_ids
@@ -651,13 +626,9 @@ def test_b6_dual_blind_and_difficulty_band_vetting_withheld_at_export() -> None:
     assert pref_sets.vetting["preference_prose_unnecessary"] == 2
 
 
-# --- B7: VetStage missing-image, difficulty_band, shortcuts ---
-
-
 def test_b7_vet_missing_image_fails_prose_necessary_runs_difficulty_band_and_catches_shortcuts(
     tmp_path: Path,
 ) -> None:
-    # 1. without_answer catches numeric & bbox blind shortcuts (with and without explicit verifier_type)
     assert not without_answer(
         "visual_necessary", "[0.1, 0.2, 0.5, 0.6]", "[0.1000, 0.2000, 0.5000, 0.6000]"
     ).passed
@@ -672,7 +643,6 @@ def test_b7_vet_missing_image_fails_prose_necessary_runs_difficulty_band_and_cat
     assert without_answer("visual_necessary", "I cannot read the missing chart.", "50%").passed
     assert without_answer("visual_necessary", "12%", "50%").passed
 
-    # 2. Missing CAS image fails prose_necessary instead of false-passing with text-evidence detail
     root = tmp_path / "vet_ws"
     profile = ExportProfile(sign=False, judge=False)
     names, contexts = _seed_multimodal_workspace(
@@ -710,12 +680,10 @@ def test_b7_vet_missing_image_fails_prose_necessary_runs_difficulty_band_and_cat
     )
     _insert_pairs(root, [pair, bridge_pair])
 
-    from chaos_to_model.synthesis.synthesize import served  # noqa: PLC0415
-
     gen_cfg = GeneratorConfig(model="stub/vlm", base_url="http://127.0.0.1:1/v1")
     stage = VetStage(gen_cfg, VetConfig(checks=("prose_necessary", "difficulty_band")))
     stub_replies = _StubReplies(gen_cfg, lambda req: "0.5" if req.seed in (0, 1) else "10%")
-    stage._replies = {served(gen_cfg): stub_replies}  # type: ignore[assignment]
+    stage.use_replies({served(gen_cfg): stub_replies})
     sctx = StageContext(root, "run-vet", {})
 
     pending_keys = [unit.key for unit in stage.pending(sctx)]
@@ -726,10 +694,10 @@ def test_b7_vet_missing_image_fails_prose_necessary_runs_difficulty_band_and_cat
     prose_unit = next(u for u in stage.pending(sctx) if u.key == f"prose_necessary:{bridge_pair.id}")
     prose_out = stage.run(prose_unit, digest_of({"vet_k": 1}), sctx)
     [prose_vet] = prose_out.rows["vettings"]
-    assert prose_vet.check.passed is False  # type: ignore[union-attr]
-    assert prose_vet.check.detail == "context images unavailable in CAS"  # type: ignore[union-attr]
+    assert isinstance(prose_vet, VettingRow)
+    assert prose_vet.check.passed is False
+    assert prose_vet.check.detail == "context images unavailable in CAS"
 
-    # 3. Now add real CAS image and run difficulty_band (4 sampled rollouts, seeds 0..3, temp 0.7)
     real_asset = _put_asset(root, names["doc1"], _png_bytes((10, 90, 180)))
     ctx_real = ctx_missing.model_copy(
         update={"id": digest_of({"ctx": "real"}), "asset_ids": (real_asset.asset_sha256,)}
@@ -744,19 +712,16 @@ def test_b7_vet_missing_image_fails_prose_necessary_runs_difficulty_band_and_cat
     )
     diff_out = stage.run(diff_unit, digest_of({"vet_k": 2}), sctx)
     [diff_vet] = diff_out.rows["vettings"]
+    assert isinstance(diff_vet, VettingRow)
     assert len(stub_replies.requests) == 4
     assert [req.seed for req in stub_replies.requests] == [0, 1, 2, 3]
     assert all(req.temperature == 0.7 for req in stub_replies.requests)
     assert all(len(req.images) == 1 for req in stub_replies.requests)
-    assert diff_vet.check.passed is True  # type: ignore[union-attr]
-    assert diff_vet.check.detail == "2/4 (0.50)"  # type: ignore[union-attr]
-
-
-# ---------------------------------------------------------------- B8: verifier.py Arrow None & score_numeric
+    assert diff_vet.check.passed is True
+    assert diff_vet.check.detail == "2/4 (0.50)"
 
 
 def test_b8_verifier_handles_arrow_none_leading_decimals_and_numeric_symmetry() -> None:
-    # Arrow-normalized multimodal content parts with text: None
     arrow_reply = [
         {
             "role": "assistant",
@@ -770,12 +735,8 @@ def test_b8_verifier_handles_arrow_none_leading_decimals_and_numeric_symmetry() 
             "content": [{"type": "image", "text": "ignored"}, {"type": "text", "text": "42"}],
         }
     ]
-    assert verifier._reply(arrow_reply) == "42"
-    assert verifier._reply(none_only) == ""
-    assert verifier._reply(image_text) == "42"
-    assert verifier.reward([arrow_reply, none_only], ["42", "None"]) == [1.0, 0.0]
+    assert verifier.reward([arrow_reply, none_only, image_text], ["42", "None", "42"]) == [1.0, 0.0, 1.0]
 
-    # Leading decimals
     assert verifier.score_numeric(".5", "0.5") == 1.0
     assert verifier.score_numeric(".5", "50%") == 1.0
     assert verifier.score_numeric(".5", "5") == 0.0
@@ -783,7 +744,6 @@ def test_b8_verifier_handles_arrow_none_leading_decimals_and_numeric_symmetry() 
     assert verifier.score_numeric("-.5", "5") == 0.0
     assert verifier.score_bbox_iou("[.1, .2, .5, .6]", "[0.1, 0.2, 0.5, 0.6]") == 1.0
 
-    # Percent vs ratio above 100% and zero symmetry
     assert verifier.score_numeric("150%", "1.5") == 1.0
     assert verifier.score_numeric("1.5", "150%") == 1.0
     assert verifier.score_numeric("5%", "0") == 0.0
@@ -792,15 +752,10 @@ def test_b8_verifier_handles_arrow_none_leading_decimals_and_numeric_symmetry() 
     assert verifier.score_numeric("0%", "0") == 1.0
     assert verifier.score_numeric("0", "0%") == 1.0
 
-    # Still Python 3.9+ stdlib-only
     ast.parse(Path(verifier.__file__).read_text(), feature_version=(3, 9))
 
 
-# --- B9: Decontamination question & CJK punctuation/digits ---
-
-
 def test_b9_decontamination_catches_held_out_questions_and_punctuated_cjk() -> None:
-    # 1. Held-out pair.question is screened as a target
     copied_q = "Which port reported the largest annual increase in salt shipments during 1894?"
     train_base = facts(1, PASSAGE, work="w1")
     held_base = facts(2, OTHER, work="w2", split="test")
@@ -811,7 +766,6 @@ def test_b9_decontamination_catches_held_out_questions_and_punctuated_cjk() -> N
     assert {hit.qa_ids[0] for hit in sets.decontamination.hits} == {train.pair.id}
     assert all(row.meta.qa_ids != (train.pair.id,) for rows in sets.rows.values() for row in rows)
 
-    # 2. Punctuated & digit-mixed Chinese and Japanese sentences (45-60 chars)
     zh = "2025年第一季度，该公司营业收入达到12.5亿元，同比增长18.3%，净利润创历史新高。"  # noqa: RUF001
     ja = "2024年の調査では、日本の人口の約29.3%が65歳以上であり、少子高齢化が急速に進んでいます。"
     targets = Targets()
@@ -826,17 +780,12 @@ def test_b9_decontamination_catches_held_out_questions_and_punctuated_cjk() -> N
     assert ja_hit == ("ja-held",)
     assert ja_long is True
 
-    # Different numbers on same template do not false-positive
     zh_diff = "2023年第一季度，该公司营业收入达到99.1亿元，同比增长42.0%，亏损持续扩大。"  # noqa: RUF001
     assert targets.hit((zh_diff,)) == ((), False)
 
-    # Seven shared English words plus one CJK char must not falsely trigger CJK decontamination
     en_held = Targets()
     en_held.add("en-mix", ("In 1894 the harbor master of Mokpo recorded 表 1.",), meaning="m")
     assert en_held.hit(("In 1894 the harbor master of Mokpo wrote another sentence.",)) == ((), False)
-
-
-# --- B10: JudgeStage 3-vote distinctness & partner images ---
 
 
 def test_b10_multimodal_judge_has_three_distinct_votes_and_loads_partner_images(tmp_path: Path) -> None:
@@ -856,12 +805,10 @@ def test_b10_multimodal_judge_has_three_distinct_votes_and_loads_partner_images(
     keys_two = [generation_key(judge_cfg.identity, req) for req in reqs_two]
     assert len(set(keys_two)) == 3
 
-    # Even with 1 image and empty evidence, all 3 votes produce 3 distinct memo keys
     reqs_one = multimodal_judge_requests(pair, (img1,), max_tokens=256)
     keys_one = [generation_key(judge_cfg.identity, req) for req in reqs_one]
     assert len(set(keys_one)) == 3
 
-    # End-to-end JudgeStage.run issues 3 real calls and includes partner context images
     root = tmp_path / "judge_ws"
     profile = ExportProfile(sign=False, judge=False)
     names, contexts = _seed_multimodal_workspace(
@@ -890,7 +837,7 @@ def test_b10_multimodal_judge_has_three_distinct_votes_and_loads_partner_images(
     _insert_pairs(root, [bridge_pair])
 
     sctx = StageContext(root, "run-judge", {})
-    loaded = _pair_images(sctx, bridge_pair)
+    loaded = pair_images(sctx, bridge_pair)
     assert [img.sha256 for img in loaded] == [a1.asset_sha256, a2.asset_sha256]
 
     verdict_json = json.dumps(
@@ -903,7 +850,7 @@ def test_b10_multimodal_judge_has_three_distinct_votes_and_loads_partner_images(
     )
     stage = JudgeStage(judge_cfg)
     stub_replies = _StubReplies(judge_cfg, lambda _: verdict_json)
-    stage._replies = stub_replies  # type: ignore[assignment]
+    stage.use_replies(stub_replies)
     out = stage.run(
         Unit(key=bridge_pair.id, inputs={"pair_id": bridge_pair.id, "doc_sha256": names["doc1"]}),
         digest_of({"judge_k": 1}),
@@ -913,9 +860,6 @@ def test_b10_multimodal_judge_has_three_distinct_votes_and_loads_partner_images(
     assert len(out.rows["generations"]) == 3
     assert [img.sha256 for img in stub_replies.requests[0].images] == [a1.asset_sha256, a2.asset_sha256]
     assert [img.sha256 for img in stub_replies.requests[1].images] == [a2.asset_sha256, a1.asset_sha256]
-
-
-# ---------------------------------------------------------------- B11: Opted-out assets & orphaned visual QA
 
 
 def test_b11_opted_out_assets_excluded_from_synthesis_vet_judge_and_orphans_skipped_at_export(
@@ -951,10 +895,8 @@ def test_b11_opted_out_assets_excluded_from_synthesis_vet_judge_and_orphans_skip
 
     sctx = StageContext(root, "run-optout", {})
     assert context_images(sctx, ctx_blocked) == ()
-    assert _context_images(sctx, ctx_blocked) == ()
     assert [img.sha256 for img in context_images(sctx, ctx_allowed)] == [allowed_asset.asset_sha256]
 
-    # SynthesizeStage sends ZERO VLM calls for opted-out context
     gen_cfg = GeneratorConfig(model="stub/vlm", base_url="http://127.0.0.1:1/v1")
     synth = SynthesizeStage(
         gen_cfg,
@@ -964,8 +906,7 @@ def test_b11_opted_out_assets_excluded_from_synthesis_vet_judge_and_orphans_skip
         pii=PiiConfig(),
     )
     stub = _StubReplies(gen_cfg, lambda _: "{}")
-    for key in list(synth._replies):
-        synth._replies[key] = stub  # type: ignore[assignment]
+    synth.use_replies(stub)
     synth_out = synth.run(
         Unit(
             key=f"visual_solve:{ctx_blocked.id}",
@@ -981,7 +922,6 @@ def test_b11_opted_out_assets_excluded_from_synthesis_vet_judge_and_orphans_skip
     assert stub.requests == []
     assert "qa_pairs" not in synth_out.rows
 
-    # Judge also excludes opted-out assets
     orphan_pair = factories.qa_pair_row(ctx_blocked.id, recipe="visual_solve").model_copy(
         update={
             "id": digest_of({"p": "orphan"}),
@@ -1022,23 +962,19 @@ def test_b11_opted_out_assets_excluded_from_synthesis_vet_judge_and_orphans_skip
         }
     )
     _insert_pairs(root, [orphan_pair, allowed_pair, text_pair])
-    assert _pair_images(sctx, orphan_pair) == ()
+    assert pair_images(sctx, orphan_pair) == ()
 
-    # Defense in depth at export: orphaned visual_solve pair is dropped, allowed visual_solve & text qa remain
     config = WorkspaceConfig(
         exports={"optout": profile},
         recipes={"visual_solve": VisualSolveRecipe(source="optout"), "qa": QaRecipe(source="optout")},
     )
     result = Exporter(root, config).export("optout")
-    exported_qa = {row["qa_ids"][0] for row in pq.read_table(result.path / "rl" / "meta.parquet").to_pylist()}
+    exported_qa = {row["qa_ids"][0] for row in parquet_rows(result.path / "rl" / "meta.parquet")}
     assert orphan_pair.id not in exported_qa
     assert allowed_pair.id in exported_qa
     assert text_pair.id in exported_qa
     manifest = json.loads((result.path / "manifest.json").read_text())
     assert manifest["summary"]["synthetic_excluded"]["pairs_missing_images"] == 1
-
-
-# ---------------------------------------------------------------- B12: _contrastive_abstain sample collision
 
 
 def test_b12_contrastive_abstain_parse_failure_does_not_collide_sample_indices() -> None:
@@ -1055,7 +991,6 @@ def test_b12_contrastive_abstain_parse_failure_does_not_collide_sample_indices()
         }
     )
 
-    # sample=0 succeeds (0, 1), sample=1 fails JSON (must be 2, not 1!)
     calls = {"n": 0}
 
     def first_ok_second_bad(_ask: Any) -> tuple[str, str]:
@@ -1072,7 +1007,6 @@ def test_b12_contrastive_abstain_parse_failure_does_not_collide_sample_indices()
     assert samples == [0, 1, 2]
     assert len(set(samples)) == len(samples)
 
-    # Reverse: sample=0 fails JSON (0), sample=1 succeeds (2, 3)
     calls["n"] = 0
 
     def first_bad_second_ok(_ask: Any) -> tuple[str, str]:

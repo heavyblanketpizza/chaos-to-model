@@ -1,12 +1,9 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import ctypes
 from collections import Counter
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import cast
 
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
@@ -62,7 +59,7 @@ def page_features(path: Path, tiny_font_pt: float) -> list[PageProfile]:
 def render_page(path: Path, page_no: int, dpi: int) -> Image.Image:
     with _page(path, page_no) as page:
         scale = dpi / POINTS_PER_INCH
-        return page.render(scale=scale).to_pil().convert("RGB")  # pyright: ignore[reportArgumentType]
+        return page.render(scale=scale).to_pil().convert("RGB")
 
 
 def render_shown(
@@ -77,7 +74,7 @@ def render_shown(
             raise ValueError(f"the crop {crop} covers no part of page {page_no}, {width} by {height} points")
         cut = (left, height - bottom, width - right, top)
         factor = scale(right - left, bottom - top)
-        bitmap = page.render(scale=factor, crop=cut)  # pyright: ignore[reportArgumentType]
+        bitmap = page.render(scale=factor, crop=cut)
         return bitmap.to_pil().convert("RGB"), (width, height), factor
 
 
@@ -128,7 +125,7 @@ def _page(path: Path, page_no: int) -> Generator[pdfium.PdfPage]:
 def _profile(page: pdfium.PdfPage, page_no: int, tiny_font_pt: float) -> PageProfile:
     try:
         width, height = page.get_size()
-        box = cast("Box", page.get_cropbox())
+        box = page.get_cropbox()
         area = width * height
         chars = _CharStats.measure(page, box, tiny_font_pt)
         image_count, image_area = _images(page, box)
@@ -202,7 +199,6 @@ def vector_regions(  # noqa: PLR0913
     min_share: float = 0.02,
     min_paths: int = 8,
 ) -> tuple[Box, ...]:
-    """Cluster unboxed PDF vector drawing paths into top-left point-space candidate boxes."""
     with _page(path, page_no) as page:
         width, height = (float(side) for side in page.get_size())
         if width <= 0 or height <= 0:
@@ -239,8 +235,8 @@ def vector_regions(  # noqa: PLR0913
 
 
 def _visible_box(page: pdfium.PdfPage) -> Box:
-    cb = cast("Box", page.get_cropbox())
-    mb = cast("Box", page.get_mediabox())
+    cb = page.get_cropbox()
+    mb = page.get_mediabox()
     clipped = (max(cb[0], mb[0]), max(cb[1], mb[1]), min(cb[2], mb[2]), min(cb[3], mb[3]))
     if clipped[2] > clipped[0] and clipped[3] > clipped[1]:
         return clipped

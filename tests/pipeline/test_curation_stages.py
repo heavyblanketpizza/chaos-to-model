@@ -242,12 +242,18 @@ def annotated(tmp_path: Path) -> tuple[Path, dict[str, str]]:
 def test_annotators_cover_every_chunk(annotated: tuple[Path, dict[str, str]]) -> None:
     root, names = annotated
     con = connect(TableStore(root))
-    for view in ("current_languages", "current_quality"):
-        missing = con.execute(
-            f"select count(*) from current_chunks c where not exists "  # noqa: S608
-            f"(select 1 from {view} a where a.chunk_id = c.id)"
-        ).fetchone()
-        assert missing == (0,), view
+    missing_queries = {
+        "current_languages": (
+            "select count(*) from current_chunks c where not exists "
+            "(select 1 from current_languages a where a.chunk_id = c.id)"
+        ),
+        "current_quality": (
+            "select count(*) from current_chunks c where not exists "
+            "(select 1 from current_quality a where a.chunk_id = c.id)"
+        ),
+    }
+    for view, query in missing_queries.items():
+        assert con.execute(query).fetchone() == (0,), view
     note = con.execute("select language, script from current_languages where doc_sha256 = ?", [names["note"]])
     assert note.fetchall() == [("ko", "Hangul")]
     share = "select language, share from document_languages where doc_sha256 = ?"

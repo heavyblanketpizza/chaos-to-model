@@ -1,19 +1,3 @@
-"""Deterministic first-time-user end-to-end smoke verifier for Chaos-to-Model (`c2m`).
-
-Exercises:
-1. Linux default + `sidecar/c2m.linux.toml` parity (full and minimal `c2m.toml`) and clean Linux `doctor()`.
-2. `c2m make` fast preflight rejection (non-empty dir, bogus `--profile`) without Act 1 boot animation,
-   and lazy signing-key creation on empty input directories.
-3. Real messy-folder `c2m make` (digital PDF with figure, Markdown, HTML with inline PNG, TXT, 0-byte,
-   corrupt PDF, `.DS_Store`, `.zip`) against a local OpenAI-compatible stub server, followed by
-   `c2m status`, `c2m search`, `c2m sql`, standalone `c2m verify --public-key --plain` from `/tmp`,
-   PyArrow JSONL parsing on every exported `.jsonl` file, and absence of `assets/` on text-only exports.
-4. Piped `c2m make | cat` (exits 0 with no settled-wait hang) and piped `c2m show -i | cat` plus
-   `C2M_DECK=plain c2m show -i` (plain text, zero Signal Deck box art).
-5. `sidecar/serve.sh` dry-runs (bogus arg fails before `uv sync`; Mac MLX and Linux vLLM `teacher`/`judge`
-   models match `WorkspaceConfig()` and `sidecar/c2m.linux.toml`).
-"""
-
 from __future__ import annotations
 
 import base64
@@ -47,7 +31,6 @@ from reportlab.lib.pagesizes import letter
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas as pdf_canvas
 
-from chaos_to_model import metadata_ops as _metadata_ops  # preload native libs before platform check
 from chaos_to_model.adapters.signing import public_key_path
 from chaos_to_model.config import WorkspaceConfig, default_config_toml, load_config
 from chaos_to_model.core.proxy import family_warning
@@ -75,8 +58,7 @@ _QUESTION_SENTENCE: Mapping[str, int] = {
 _STUB_MODEL = "stub/first-run-model"
 
 
-class SmokeError(RuntimeError):
-    """Raised when a first-run smoke invariant fails."""
+class SmokeError(RuntimeError): ...
 
 
 def _check(condition: object, message: str) -> None:
@@ -328,7 +310,6 @@ def _run_in_pty(
 
 
 def _check_linux_config_and_doctor(tmp: Path) -> None:
-    _ = _metadata_ops
     linux_overlay = _REPO_ROOT / "sidecar" / "c2m.linux.toml"
     full_ws = tmp / "linux_full_ws"
     full_ws.mkdir()
@@ -371,12 +352,7 @@ def _check_linux_config_and_doctor(tmp: Path) -> None:
             .replace("http://127.0.0.1:8001/v1", url)
         )
         (min_ws / "c2m.toml").write_text(doc_cfg, encoding="utf-8")
-        orig_platform = sys.platform
-        try:
-            sys.platform = "linux"
-            checks = Workspace.open(min_ws, sandbox=False).doctor()
-        finally:
-            sys.platform = orig_platform
+        checks = Workspace.open(min_ws, sandbox=False).doctor(platform="linux")
     failed_required = [c for c in checks if not c.ok and not c.optional]
     _check(not failed_required, f"Linux doctor failed required checks: {failed_required}")
     sandbox_checks = [c for c in checks if c.name == "sandbox"]
@@ -566,7 +542,7 @@ def _check_messy_folder_and_piped_cli(tmp: Path, c2m_bin: Path) -> None:
         pub_key = public_key_path(key_path)
         verified = _run_cmd(
             [str(c2m_bin), "verify", str(export_dir), "--public-key", str(pub_key), "--plain"],
-            cwd=Path("/tmp"),  # noqa: S108
+            cwd=Path(tempfile.gettempdir()),
             env=env,
         )
         _check(
@@ -579,7 +555,6 @@ def _check_messy_folder_and_piped_cli(tmp: Path, c2m_bin: Path) -> None:
             "no text-only assets/, status/search/sql, and standalone /tmp verify"
         )
 
-        # 4. Piped `c2m make | cat` (on 140x40 PTY stderr/stdin, piped stdout, NO --no-show)
         tty_env = {**os.environ, "TERM": "xterm-256color", "C2M_DECK": "cassette", "C2M_OPENING": "off"}
         tty_env.pop("CI", None)
         rc, piped_out, _pty_err, _elapsed = _run_in_pty(

@@ -1,5 +1,3 @@
-"""Act 6 Verify & Audit Console renderer matching the v4_r3 Signal Deck design."""
-
 from __future__ import annotations
 
 from collections import defaultdict
@@ -93,8 +91,6 @@ _LINEAGE_NOTE = "Every row traces back to source file, page coords, crop SHA & v
 
 @dataclass(frozen=True, slots=True)
 class VerifyStageRow:
-    """One pipeline stage summary row rendered inside the Verify & Audit ledger."""
-
     code: str
     name: str
     count_label: str
@@ -104,8 +100,6 @@ class VerifyStageRow:
 
 @dataclass(frozen=True, slots=True)
 class VerifyFileItem:
-    """One directory, file, or signature entry rendered in the export contents tree."""
-
     path: str
     size_bytes: int
     kind: Literal["dir", "file", "sig"] = "file"
@@ -113,8 +107,6 @@ class VerifyFileItem:
 
 @dataclass(frozen=True, slots=True)
 class VerifyState:
-    """Complete immutable state snapshot for the Act 6 Verify & Audit Console."""
-
     workspace_label: str
     profile: str
     export_dir: str
@@ -324,7 +316,6 @@ def build_verify_state(  # noqa: PLR0913
     can_return_to_cassette: bool = False,
     can_return_to_show: bool = False,
 ) -> VerifyState:
-    """Build a renderable `VerifyState` from an `ExportAudit` and optional workspace `Status`."""
     stage_rows = tuple(stages) if stages else _build_stage_rows(status)
     rows_total = sum(audit.rows_by_split.values()) or sum(audit.sets_by_kind.values())
     docs = audit.documents or (status.documents if status is not None else 0)
@@ -1132,7 +1123,6 @@ def render_verify(
     width: int = VERIFY_FULL_W,
     height: int = VERIFY_FULL_H,
 ) -> cv.DeckCanvas:
-    """Render the Act 6 Verify & Audit Console across FULL, COMPACT, and NARROW viewports."""
     w = max(1, width)
     h = max(1, height)
     if w >= _FULL_LAYOUT_MIN_W and h >= _FULL_LAYOUT_MIN_H:

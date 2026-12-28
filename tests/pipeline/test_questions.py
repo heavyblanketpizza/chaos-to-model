@@ -1,5 +1,3 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import json
 import shutil
 from collections.abc import Mapping
@@ -7,7 +5,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import pyarrow.parquet as pq
 import pytest
 
 from chaos_to_model.adapters.signing import generate_key
@@ -20,6 +17,7 @@ from tests.pipeline.helpers import executed
 from tests.pipeline.test_proxy import Stub
 from tests.stub_chat import ChatStub, stub_chat
 from tests.synthesis import HELD_OUT_CLUSTER, HELD_OUT_TOML, RECIPES, configure, grounded, synthesis_library
+from tests.typed import parquet_rows, sql_relation
 
 GENERATOR, WRITER = "stub/model", "stub/writer"
 RESEARCH = """
@@ -56,7 +54,7 @@ def alt_pairs(workspace: Workspace, recipe: str = "questions.research") -> list[
         "select p.id, p.doc_sha256, p.generator_model, p.accepted, p.short_answer, w.split, w.work_id "
         "from current_qa_pairs p join current_works w using (doc_sha256) where p.recipe = ?"
     )
-    return workspace.sql(query, [recipe]).to_arrow_table().to_pylist()
+    return sql_relation(workspace, query, [recipe]).to_arrow_table().to_pylist()
 
 
 def lines(path: Path) -> list[dict[str, Any]]:
@@ -64,7 +62,7 @@ def lines(path: Path) -> list[dict[str, Any]]:
 
 
 def meta(path: Path) -> list[dict[str, Any]]:
-    return pq.read_table(path).to_pylist()
+    return parquet_rows(path)
 
 
 @dataclass(frozen=True)
@@ -104,9 +102,10 @@ def test_the_writer_asks_every_passage_of_the_held_out_works_and_nothing_else(wr
     assert found
     assert {pair["split"] for pair in found} <= {"validation", "test"}
     assert {pair["generator_model"] for pair in found} == {WRITER}
-    [(held,)] = workspace.sql(
+    [(held,)] = sql_relation(
+        workspace,
         "select count(*) from current_contexts c join current_works w using (doc_sha256) "
-        "where c.profile = 'research' and w.split in ('validation', 'test')"
+        "where c.profile = 'research' and w.split in ('validation', 'test')",
     ).fetchall()
     assert len(found) == 3 * held, "three questions a passage, every held-out passage"
     assert written.calls == {GENERATOR: 0, WRITER: len(found)}, "the generator is not asked"
@@ -116,10 +115,13 @@ def test_synthesize_and_the_writer_leave_each_others_pairs_current(written: Writ
     with stub_chat(answering, (GENERATOR, WRITER)) as stub:
         workspace = configured(written.root, stub, RESEARCH + QUESTIONS, written.key)
         before = alt_pairs(workspace)
-        own = workspace.sql("select count(*) from current_qa_pairs where recipe = 'qa'").fetchone()
+        own = sql_relation(workspace, "select count(*) from current_qa_pairs where recipe = 'qa'").fetchone()
         assert executed(workspace.synthesize()) == {"contexts": 0, "synthesize": 0}
         assert executed(workspace.questions()) == {"contexts": 0, "questions": 0}
-        assert workspace.sql("select count(*) from current_qa_pairs where recipe = 'qa'").fetchone() == own
+        assert (
+            sql_relation(workspace, "select count(*) from current_qa_pairs where recipe = 'qa'").fetchone()
+            == own
+        )
         assert alt_pairs(workspace) == before
         assert not stub.requests
 
@@ -140,7 +142,10 @@ def test_vet_leaves_the_writers_pairs_alone(written: Written) -> None:
         workspace = configured(written.root, stub, RESEARCH + QUESTIONS, written.key)
         assert executed(workspace.vet())["vet"] > 0
         alt = {pair["id"] for pair in alt_pairs(workspace)}
-        vetted = {pair for (pair,) in workspace.sql("select candidate_id from current_vettings").fetchall()}
+        vetted = {
+            pair
+            for (pair,) in sql_relation(workspace, "select candidate_id from current_vettings").fetchall()
+        }
         assert vetted
         assert not alt & vetted
 
@@ -227,7 +232,9 @@ def controlled(tmp_path_factory: pytest.TempPathFactory) -> Controlled:
     doc = names["essay"]
     with stub_chat(answering, (GENERATOR, WRITER)) as stub:
         workspace = configured(root, stub, RESEARCH, key)
-        [(work,)] = workspace.sql("select work_id from current_works where doc_sha256 = ?", [doc]).fetchall()
+        [(work,)] = sql_relation(
+            workspace, "select work_id from current_works where doc_sha256 = ?", [doc]
+        ).fetchall()
         control = f"""
 [exports.control]
 control_work = "{work}"
@@ -247,15 +254,20 @@ samples = 2
 
 def test_nothing_is_synthesized_from_a_control_work(controlled: Controlled) -> None:
     workspace = Workspace.open(controlled.root)
-    made = workspace.sql(
+    made = sql_relation(
+        workspace,
         "select count(*) from current_qa_pairs where doc_sha256 = ? and recipe not like 'questions.%'",
         [controlled.doc],
     ).fetchone()
-    texts = workspace.sql(
-        "select count(*) from current_synthetic_texts where doc_sha256 = ?", [controlled.doc]
+    texts = sql_relation(
+        workspace,
+        "select count(*) from current_synthetic_texts where doc_sha256 = ?",
+        [controlled.doc],
     ).fetchone()
     assert (made, texts) == ((0,), (0,))
-    assert workspace.sql("select count(*) from current_qa_pairs where recipe = 'qa'").fetchone() != (0,)
+    assert sql_relation(
+        workspace, "select count(*) from current_qa_pairs where recipe = 'qa'"
+    ).fetchone() != (0,)
 
 
 def test_only_the_control_profiles_writer_asks_of_its_work_whatever_its_split(controlled: Controlled) -> None:

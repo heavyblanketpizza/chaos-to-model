@@ -1,5 +1,3 @@
-"""Boss Cabinet opening choreography for Signal Deck in full (100x18) and compact (80x16) cuts."""
-
 import math
 from dataclasses import dataclass
 from enum import StrEnum
@@ -92,8 +90,6 @@ _RANGE32 = 4294967296.0
 
 
 class Layout(StrEnum):
-    """Responsive cabinet sizes matched to terminal dimensions."""
-
     FULL = "full"
     COMPACT = "compact"
 
@@ -185,8 +181,6 @@ _GEOMS: dict[Layout, _Geometry] = {Layout.FULL: _FULL_GEOM, Layout.COMPACT: _COM
 
 @dataclass(frozen=True, slots=True)
 class Scene:
-    """One opening performance: chosen cabinet layout, deterministic seed, caption, and duration."""
-
     layout: Layout
     seed: int
     caption: str
@@ -197,8 +191,6 @@ class Scene:
 
 @dataclass(frozen=True, slots=True)
 class Frame:
-    """One rendered terminal frame: flat row-major character, color, and bold buffers."""
-
     width: int
     height: int
     chars: list[str]
@@ -206,7 +198,6 @@ class Frame:
     bold: list[bool]
 
     def text(self) -> str:
-        """Plain characters alone, one trimmed line per row."""
         lines = ("".join(self.chars[at : at + self.width]) for at in range(0, len(self.chars), self.width))
         return "\n".join(line.rstrip() for line in lines)
 
@@ -249,7 +240,6 @@ class _Canvas:
 
 
 def layout_for(columns: int, lines: int) -> Layout | None:
-    """Pick the best Boss Cabinet layout for a terminal of `columns` by `lines`, or `None` if too small."""
     if columns >= _FULL_GEOM.width and lines >= _FULL_GEOM.height + 2:
         return Layout.FULL
     if columns >= _COMPACT_GEOM.width and lines >= _COMPACT_GEOM.height + 2:
@@ -258,7 +248,6 @@ def layout_for(columns: int, lines: int) -> Layout | None:
 
 
 def scene(layout: Layout, seed: int = 0, *, caption: str = "") -> Scene:
-    """Create a deterministic Boss Cabinet opening scene."""
     geom = _GEOMS[layout]
     return Scene(
         layout=layout, seed=seed, caption=caption, width=geom.width, height=geom.height, end=DURATION
@@ -745,7 +734,6 @@ def _draw_footer_caption(
 
 
 def frame(opening: Scene, at: float | None = None) -> Frame:
-    """Render `opening` at `at` seconds in, or at rest when `at` is `None` or past `opening.end`."""
     geom = _GEOMS[opening.layout]
     now = opening.end if at is None else _clamp(at, 0.0, opening.end)
     canvas = _Canvas(geom)

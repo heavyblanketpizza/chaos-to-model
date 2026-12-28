@@ -1,16 +1,9 @@
-# pyright: reportPrivateImportUsage=false
-
-from docling_core.types.doc import (
-    BoundingBox,
-    ContentLayer,
-    CoordOrigin,
-    DocItemLabel,
-    DoclingDocument,
-    ProvenanceItem,
-    Size,
-    TableCell,
-    TableData,
-)
+from docling_core.types.doc.base import BoundingBox, CoordOrigin, Size
+from docling_core.types.doc.common.content_layer import ContentLayer
+from docling_core.types.doc.common.reference import ProvenanceItem
+from docling_core.types.doc.document import DoclingDocument
+from docling_core.types.doc.items.table.table_data import TableCell, TableData
+from docling_core.types.doc.labels import DocItemLabel
 
 PAGE_HEIGHT = 800.0
 LEFT, RIGHT = 72.0, 500.0

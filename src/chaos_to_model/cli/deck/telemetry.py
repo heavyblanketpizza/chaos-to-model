@@ -1,5 +1,3 @@
-"""Non-blocking live workspace telemetry and dual-protocol stage tracker for the Cassette Deck."""
-
 from __future__ import annotations
 
 import math
@@ -312,13 +310,6 @@ class _ReelDynamics:
 
 
 class CassetteTracker:
-    """Thread-safe dual-protocol progress tracker and background DuckDB poller for the Cassette Deck.
-
-    Implements both `ProgressCallback` (`__call__`) and `StageEventSink` (`on_stage_event`,
-    `on_interrupt`) while maintaining a `LiveDeckState` projection for seamless small-terminal
-    resizing and zero-I/O snapshots for the 20fps render loop.
-    """
-
     def __init__(
         self,
         command: str = "c2m pipeline",
@@ -328,7 +319,6 @@ class CassetteTracker:
         input_paths: Sequence[Path] = (),
         sandbox: bool = True,
     ) -> None:
-        """Initialize the tracker with optional workspace path and pre-ingest file hints."""
         self._command = command
         self._profile = profile
         self._workspace_root = workspace_root.expanduser().resolve() if workspace_root is not None else None
@@ -396,7 +386,6 @@ class CassetteTracker:
         self._poller: threading.Thread | None = None
 
     def __call__(self, stage: str, done: int, total: int) -> None:
-        """Record a `ProgressCallback` update from any pipeline stage or helper."""
         now = time.monotonic()
         wake = False
         with self._lock:
@@ -429,7 +418,6 @@ class CassetteTracker:
             self._wake_event.set()
 
     def on_stage_event(self, event: StageEvent) -> None:
-        """Handle a structured `StageEvent` from `Runner`."""
         now = time.monotonic()
         wake = False
         with self._lock:
@@ -448,8 +436,7 @@ class CassetteTracker:
         if wake:
             self._wake_event.set()
 
-    def on_interrupt(self) -> bool:
-        """Enter stopping state and claim interrupt notice rendering so `Runner` stays quiet."""
+    def claim_interrupt_notice(self) -> bool:
         now = time.monotonic()
         with self._lock:
             self._mark_stopping_locked()
@@ -463,7 +450,6 @@ class CassetteTracker:
         can_show_rows: bool = False,
         can_verify_export: bool = False,
     ) -> None:
-        """Mark the pipeline run cleanly settled and ready for optional Act 4 handoff."""
         now = time.monotonic()
         with self._lock:
             already_settled = self._settled
@@ -486,7 +472,6 @@ class CassetteTracker:
             self._sync_mode_locked(now)
 
     def mark_failed(self, detail: str) -> None:
-        """Record a terminal pipeline failure without breaking the TUI teardown path."""
         cleaned = _clean_detail(detail) or "Pipeline failed"
         now = time.monotonic()
         with self._lock:
@@ -497,7 +482,6 @@ class CassetteTracker:
             self._sync_mode_locked(now)
 
     def set_live_page_target_px(self, width_px: int, height_px: int) -> None:
-        """Tell the background poller what pixel dimensions to rasterize `LIVE PAGE` at."""
         target = (max(_MIN_PAGE_PX, width_px), max(_MIN_PAGE_PX, height_px))
         wake = False
         with self._lock:
@@ -508,7 +492,6 @@ class CassetteTracker:
             self._wake_event.set()
 
     def set_inline_images(self, *, enabled: bool) -> None:
-        """Enable or disable background PNG rasterization for inline terminal graphics."""
         wake = False
         with self._lock:
             changed = self._inline_images != enabled
@@ -523,7 +506,6 @@ class CassetteTracker:
         inline_images: bool = False,
         poll_interval: float = DEFAULT_POLL_INTERVAL,
     ) -> None:
-        """Start the low-frequency daemon poller thread if a workspace root is configured."""
         if self._workspace_root is None:
             return
         with self._lock:
@@ -543,7 +525,6 @@ class CassetteTracker:
         worker.start()
 
     def stop_polling(self, *, timeout: float = _JOIN_TIMEOUT_S) -> None:
-        """Stop the background poller thread cleanly; safe to call repeatedly."""
         self._stop_event.set()
         self._wake_event.set()
         with self._lock:
@@ -553,7 +534,6 @@ class CassetteTracker:
             worker.join(timeout=timeout)
 
     def poll_once(self) -> bool:
-        """Run one read-only DuckDB/Lance poll cycle off-lock and apply fresh telemetry."""
         req = self._build_poll_request()
         if req is None:
             return False
@@ -569,7 +549,6 @@ class CassetteTracker:
         inline_images: bool = False,
         reel_style: ReelStyle = "braille",
     ) -> CassetteState:
-        """Return a pure lock-read `CassetteState` snapshot with zero disk or DB I/O."""
         now = time.monotonic()
         wake = False
         with self._lock:
@@ -642,7 +621,6 @@ class CassetteTracker:
         return state
 
     def live_state(self) -> LiveDeckState:
-        """Return a `LiveDeckState` compatible with compact 15-row `render_live()`."""
         now = time.monotonic()
         with self._lock:
             self._prune_ticks_locked(now)
@@ -661,7 +639,6 @@ class CassetteTracker:
         width_px: int | None = None,
         height_px: int | None = None,
     ) -> bytes | None:
-        """Return pre-rendered PNG bytes for the current `live_page` from the LRU cache (zero I/O)."""
         wake = False
         with self._lock:
             live_page = self._live_page
@@ -1493,10 +1470,10 @@ def _render_live_png(
                     DeckBox(
                         ref=el.ref,
                         label=el.label,
-                        left=el.left,
-                        top=el.top,
-                        right=el.right,
-                        bottom=el.bottom,
+                        left=el.left_pt,
+                        top=el.top_pt,
+                        right=el.right_pt,
+                        bottom=el.bottom_pt,
                         active=el.active,
                         tag=el.tag,
                     )

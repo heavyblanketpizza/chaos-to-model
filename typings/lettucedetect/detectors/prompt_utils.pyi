@@ -1,0 +1,3 @@
+class PromptUtils:
+    @staticmethod
+    def format_context(passages: list[str], question: str, language: str) -> str: ...

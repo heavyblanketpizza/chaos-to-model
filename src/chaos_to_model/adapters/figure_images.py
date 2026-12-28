@@ -1,5 +1,3 @@
-# pyright: reportUnknownMemberType=false
-
 import hashlib
 import io
 import math
@@ -72,7 +70,6 @@ def cut_figure(  # noqa: PLR0913
 def cut_pdf_region(  # noqa: PLR0913
     path: Path, page_no: int, box: Box, *, dpi: int, max_side: int, fmt: ImageFormat = "png"
 ) -> Crop:
-    """Crop a PDF region directly in PDFium at ``dpi``, then downscale with Lanczos."""
     target_scale = dpi / POINTS_PER_INCH
     try:
         image, _, _ = render_shown(
@@ -100,7 +97,6 @@ def cut_asset(  # noqa: PLR0913
     fmt: ImageFormat = "png",
     neighbors: Sequence[Box] = (),
 ) -> tuple[Crop, NormBBox, NormBBox]:
-    """Crop a padded asset and return (Crop, raw_bbox, crop_bbox) in canonical [0.0, 1.0] space."""
     page_w, page_h = page_size
     raw_norm = NormBBox.from_frame(box, page_w, page_h)
     desired_norm = raw_norm.padded(pad_ratio, pad_ratio)
@@ -136,7 +132,6 @@ def _clamp_padding(
     gap_pt: float = _NEIGHBOR_GAP_PT,
     touch_pt: float = _NEIGHBOR_TOUCH_PT,
 ) -> Box:
-    """Stop outward padding clear of adjacent page elements without ever shrinking raw."""
     raw_l, raw_t, raw_r, raw_b = raw
     crop_l, crop_t, crop_r, crop_b = desired
     for n_l, n_t, n_r, n_b in neighbors:
@@ -200,7 +195,6 @@ def crop_bytes(data: bytes, *, max_side: int, fmt: ImageFormat = "png") -> Crop:
 
 
 def fit_image_bytes(data: bytes, *, max_pixels: int, mime_type: str = "image/png") -> tuple[bytes, str]:
-    """Proportionally downscale an encoded image when its pixel count exceeds ``max_pixels``."""
     if max_pixels <= 0:
         return data, mime_type
     try:
@@ -225,7 +219,6 @@ def fit_image_bytes(data: bytes, *, max_pixels: int, mime_type: str = "image/png
 
 
 def phash64(image: Image.Image) -> str:
-    """Pure NumPy+Pillow 64-bit 2D DCT perceptual hash (16 lowercase hex chars)."""
     small = image.convert("L").resize((_DCT_SIZE, _DCT_SIZE), Image.Resampling.LANCZOS)
     pixels = np.asarray(small, dtype=np.float64)
     dct = _DCT_MATRIX @ pixels @ _DCT_MATRIX.T
@@ -278,7 +271,6 @@ def measure_quality_bytes(data: bytes) -> ImageQuality:
 
 
 def neutral_grey_image(width: int = 224, height: int = 224) -> bytes:
-    """Return a neutral mid-grey PNG placeholder used for blind-image ablation checks."""
     buf = io.BytesIO()
     Image.new("RGB", (max(1, width), max(1, height)), (128, 128, 128)).save(buf, format="PNG")
     return buf.getvalue()

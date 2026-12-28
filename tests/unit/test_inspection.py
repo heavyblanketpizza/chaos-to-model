@@ -386,14 +386,12 @@ def test_multimodal_inspect_stages_assets_verifies_hashes_and_reconstructs_inter
     )
     assert written.assets == expected_audit
 
-    # Duplicate asset_sha256 is deduplicated, and page-level write_page populates AssetAudit
     dup_page = page(assets=(good, good, corrupt, missing))
     written_page = write_page(
         tmp_path / "single", dup_page, lambda _: image(), dpi=150.0, asset_bytes=store.get
     )
     assert written_page.assets == expected_audit
 
-    # Without asset_bytes, AssetAudit still counts total and by_role with 0 verification counters
     no_cas = write_document(tmp_path / "nocas", doc_view, lambda _: image(), dpi=100.0, asset_bytes=None)
     assert no_cas.assets == AssetAudit(
         total=3,

@@ -1,5 +1,3 @@
-"""CJK-safe terminal canvas, ANSI fg/bg encoder, and retro-arcade Signal Deck widgets."""
-
 from __future__ import annotations
 
 import math
@@ -186,8 +184,6 @@ class _OpeningRun:
 
 @dataclass(frozen=True, slots=True)
 class ImageSlot:
-    """Cell rectangle where an inline terminal graphic (Kitty/iTerm2 PNG) can be placed."""
-
     kind: Literal["page", "crop"]
     col: int
     row: int
@@ -343,8 +339,6 @@ def _wrap_clean_paragraph(para: str, max_cols: int, max_lines: int, lines: list[
 
 
 class DeckCanvas:
-    """CJK-aware 2D terminal cell grid with 24-bit foreground, background, bold, and inline image slots."""
-
     def __init__(self, width: int, height: int, *, fill_bg: int = pal.BG) -> None:
         self.width = max(1, width)
         self.height = max(1, height)
@@ -611,8 +605,6 @@ class DeckCanvas:
 
 
 class DeckPen:
-    """ANSI SGR encoder for `DeckCanvas` supporting truecolor, 256-color, standard, and plain output."""
-
     def __init__(self, depth: ColorSystem | None) -> None:
         self._depth = depth
         self._code_cache: dict[tuple[int, bool], str] = {}
@@ -720,7 +712,6 @@ def _merge_spans(spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
 
 
 def strokes(old: DeckCanvas | None, new: DeckCanvas, pen: DeckPen) -> str:
-    """Emit minimal differential ANSI cursor/color updates from `old` to `new` (cursor ends below frame)."""
     out: list[str] = []
     at = new.height
     for row in range(new.height):
@@ -743,7 +734,6 @@ def strokes_abs(
     row_offset: int = 1,
     col_offset: int = 1,
 ) -> str:
-    """Emit minimal differential ANSI updates using 1-based absolute cursor addressing."""
     out: list[str] = []
     for row in range(new.height):
         base = row * new.width
@@ -897,7 +887,6 @@ def _row_needs_wide_layout(frame: OpeningFrame, src_base: int) -> bool:
 
 
 def paint_opening_frame(canvas: DeckCanvas, frame: OpeningFrame, *, x: int, y: int) -> None:
-    """Stamp an Opening Boss Cabinet `frame` onto `canvas` at `(x, y)` over `pal.BG`."""
     canvas.fill(x, y, frame.width, frame.height, " ", pal.ICE, pal.BG)
     for row in range(frame.height):
         dst_y = y + row
@@ -930,7 +919,6 @@ def _rgb(colour: int) -> Color | None:
 
 
 def still(canvas: DeckCanvas) -> Text:
-    """Convert `canvas` into a Rich `Text` block preserving fg/bg/bold and CJK widths."""
     text = Text(no_wrap=True, overflow="ignore")
     styles: dict[tuple[int, int, bool], Style] = {}
     for row in range(canvas.height):
@@ -1277,10 +1265,10 @@ def _compact_proof_tag(ref: str) -> str:
 def _is_wireframe_noise(el: DeckElement, page_size: tuple[float, float], inner: tuple[int, int]) -> bool:
     pw, ph = page_size
     iw, ih = inner
-    left = _finite(el.left)
-    top = _finite(el.top)
-    right = _finite(el.right, left)
-    bottom = _finite(el.bottom, top)
+    left = _finite(el.left_pt)
+    top = _finite(el.top_pt)
+    right = _finite(el.right_pt, left)
+    bottom = _finite(el.bottom_pt, top)
     dx = max(0.0, right - left) / pw
     dy = max(0.0, bottom - top) / ph
     raw_w = round(dx * iw)
@@ -1301,10 +1289,10 @@ def _project_box_with_min(
     min_w, min_h = min_dims
     iw = max(1, mw - 2)
     ih = max(1, mh - 2)
-    left = _finite(el.left)
-    top = _finite(el.top)
-    right = _finite(el.right, left)
-    bottom = _finite(el.bottom, top)
+    left = _finite(el.left_pt)
+    top = _finite(el.top_pt)
+    right = _finite(el.right_pt, left)
+    bottom = _finite(el.bottom_pt, top)
     x0 = mx + 1 + round((left / pw) * iw)
     y0 = my + 1 + round((top / ph) * ih)
     x1 = mx + 1 + round((right / pw) * iw)
@@ -1406,7 +1394,7 @@ def _collect_foreground_rects(
     ph = norm_size[1]
     ih = rect[3] - 2
     for el in inactive_texts:
-        prop_h = (max(0.0, _finite(el.bottom, _finite(el.top)) - _finite(el.top)) / ph) * ih
+        prop_h = (max(0.0, _finite(el.bottom_pt, _finite(el.top_pt)) - _finite(el.top_pt)) / ph) * ih
         if prop_h >= _WF_INLINE_H_NARROW:
             bx0, by0, bw, bh = _project_box_with_min(el, rect, norm_size, (_WF_BOX_MIN_W, _WF_BOX_MIN_H))
             foreground_rects.append((bx0, by0, bx0 + bw, by0 + bh))
@@ -1502,16 +1490,16 @@ def _draw_inactive_text_element(
     mx, my, mw, mh = ctx.rect
     pw, ph = ctx.page_size
     iw, ih = mw - 2, mh - 2
-    top = _finite(el.top)
-    bottom = _finite(el.bottom, top)
+    top = _finite(el.top_pt)
+    bottom = _finite(el.bottom_pt, top)
     prop_h = (max(0.0, bottom - top) / ph) * ih
     inline_thresh = _WF_INLINE_H_NARROW if ctx.narrow else _WF_INLINE_H_WIDE
     colour = _EL_COLORS.get(el.label, pal.TEAL)
     is_hdr = el.label in ("section_header", "title")
 
     if prop_h < inline_thresh:
-        left = _finite(el.left)
-        right = _finite(el.right, left)
+        left = _finite(el.left_pt)
+        right = _finite(el.right_pt, left)
         ly = max(my + 1, min(my + mh - 2, my + 1 + round((top / ph) * ih)))
         lx0 = max(mx + 1, min(mx + mw - 3, mx + 1 + round((left / pw) * iw)))
         lx1 = max(lx0 + 1, min(mx + mw - 2, mx + 1 + round((right / pw) * iw) - 1))
@@ -1642,8 +1630,6 @@ def _blit_half_cell(
 
 
 class ArtBuffer:
-    """Half-block (`▀▄█`) sub-cell pixel rasterizer with `(width, height * 2)` resolution."""
-
     def __init__(self, width: int, height: int, *, fill: int | None = None) -> None:
         self.width = max(1, width)
         self.height = max(1, height)
@@ -1652,18 +1638,15 @@ class ArtBuffer:
         self._px: list[int | None] = [fill] * (self.px_w * self.px_h)
 
     def set_px(self, x: int, y: int, color: int | None) -> None:
-        """Set pixel `(x, y)` to a 24-bit RGB color or `None` for transparency."""
         if 0 <= x < self.px_w and 0 <= y < self.px_h:
             self._px[y * self.px_w + x] = color
 
     def get_px(self, x: int, y: int) -> int | None:
-        """Return the color at pixel `(x, y)`, or `None` when unset or out of bounds."""
         if 0 <= x < self.px_w and 0 <= y < self.px_h:
             return self._px[y * self.px_w + x]
         return None
 
     def rect(self, bounds: tuple[int, int, int, int], color: int | None) -> None:
-        """Fill pixel rectangle `(x, y, w, h)` with `color`."""
         x, y, w, h = bounds
         x0, x1 = max(0, x), min(self.px_w, x + w)
         y0, y1 = max(0, y), min(self.px_h, y + h)
@@ -1675,7 +1658,6 @@ class ArtBuffer:
             self._px[base + x0 : base + x1] = [color] * span_len
 
     def stadium(self, bounds: tuple[int, int, int, int], color: int | None) -> None:
-        """Fill a capsule/pill shape inside pixel rectangle `(x, y, w, h)`."""
         x, y, w, h = bounds
         if w <= 0 or h <= 0:
             return
@@ -1695,7 +1677,6 @@ class ArtBuffer:
                     self._px[base + px] = color
 
     def rrect(self, bounds: tuple[int, int, int, int], color: int | None, *, radius: int = 1) -> None:
-        """Fill a rounded pixel rectangle `(x, y, w, h)` with corner `radius`."""
         x, y, w, h = bounds
         if w <= 0 or h <= 0:
             return
@@ -1720,7 +1701,6 @@ class ArtBuffer:
                     self._px[base + px] = color
 
     def blit(self, canvas: DeckCanvas, x: int, y: int, *, bg: int = pal.KEEP) -> None:
-        """Composite half-block pixel pairs onto `canvas` at top-left cell `(x, y)`."""
         for cy in range(self.height):
             dst_y = y + cy
             if dst_y < 0 or dst_y >= canvas.height:
@@ -1735,8 +1715,6 @@ class ArtBuffer:
 
 
 class DotBuffer:
-    """Sub-cell dot rasterizer supporting 2x4 Braille (`0x2800..0x28FF`) and 2x2 Quadrant blocks."""
-
     def __init__(self, width: int, height: int, *, quadrants: bool = False) -> None:
         self.width = max(1, width)
         self.height = max(1, height)
@@ -1749,22 +1727,18 @@ class DotBuffer:
         self._px: list[int | None] = [None] * (self.px_w * self.px_h)
 
     def clear(self) -> None:
-        """Reset every sub-cell dot to transparent."""
         self._px[:] = [None] * len(self._px)
 
     def set_px(self, x: int, y: int, color: int | None) -> None:
-        """Set sub-cell dot `(x, y)` to a 24-bit RGB color or `None` to clear it."""
         if 0 <= x < self.px_w and 0 <= y < self.px_h:
             self._px[y * self.px_w + x] = color
 
     def get_px(self, x: int, y: int) -> int | None:
-        """Return the color at sub-cell dot `(x, y)`, or `None` when unset or out of bounds."""
         if 0 <= x < self.px_w and 0 <= y < self.px_h:
             return self._px[y * self.px_w + x]
         return None
 
     def line(self, start: tuple[float, float], end: tuple[float, float], color: int | None) -> None:
-        """Draw a sub-cell line segment from `start` to `end` in `color`."""
         x0, y0 = start
         x1, y1 = end
         steps = max(1, math.ceil(max(abs(x1 - x0), abs(y1 - y0))))
@@ -1780,7 +1754,6 @@ class DotBuffer:
         *,
         y_scale: float | None = None,
     ) -> None:
-        """Fill an annulus around `center` with `(r_inner, r_outer)` aspect-corrected by `y_scale`."""
         cx, cy = center
         r_in, r_out = radii
         if r_out <= 0.0 or r_out < r_in:
@@ -1811,7 +1784,6 @@ class DotBuffer:
         *,
         y_scale: float | None = None,
     ) -> None:
-        """Fill a circle around `center` of `radius` aspect-corrected by `y_scale`."""
         self.ring(center, (0.0, radius), color, y_scale=y_scale)
 
     def _sample_cell(self, cx: int, cy: int) -> tuple[int, int]:
@@ -1848,7 +1820,6 @@ class DotBuffer:
         bg: int = pal.KEEP,
         bold: bool = False,
     ) -> None:
-        """Composite lit Braille or Quadrant cells onto `canvas` at top-left cell `(x, y)`."""
         for cy in range(self.height):
             dst_y = y + cy
             if dst_y < 0 or dst_y >= canvas.height:

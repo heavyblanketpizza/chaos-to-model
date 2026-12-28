@@ -1,18 +1,12 @@
-# pyright: reportPrivateImportUsage=false
-
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from docling_core.types.doc import (
-    BoundingBox,
-    ContentLayer,
-    CoordOrigin,
-    DocItemLabel,
-    DoclingDocument,
-    ProvenanceItem,
-    Size,
-)
+from docling_core.types.doc.base import BoundingBox, CoordOrigin, Size
+from docling_core.types.doc.common.content_layer import ContentLayer
+from docling_core.types.doc.common.reference import ProvenanceItem
+from docling_core.types.doc.document import DoclingDocument
+from docling_core.types.doc.labels import DocItemLabel
 
 from chaos_to_model.config import WorkspaceConfig
 from chaos_to_model.core.digest import digest_of

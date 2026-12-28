@@ -14,9 +14,7 @@ QUOTES = ("The press in town 12 printed 36 pamphlets that week.", "Readers argue
 
 
 def test_the_checker_is_asked_with_the_prompt_it_was_trained_on() -> None:
-    from lettucedetect.detectors.llm_client import (  # noqa: PLC0415
-        build_generative_schema,  # pyright: ignore[reportUnknownVariableType]
-    )
+    from lettucedetect.detectors.llm_client import build_generative_schema  # noqa: PLC0415
     from lettucedetect.prompts import generative  # noqa: PLC0415
 
     request = spans.span_request(QUOTES, "How many pamphlets?", ANSWER, "en", max_tokens=512)
@@ -26,7 +24,7 @@ def test_the_checker_is_asked_with_the_prompt_it_was_trained_on() -> None:
     assert "Briefly answer the following question:\nHow many pamphlets?" in user
     assert f"passage 1: {QUOTES[0]}\npassage 2: {QUOTES[1]}" in user
     assert user.endswith(f"Answer to verify:\n{ANSWER}")
-    assert dict(request.schema or {}) == build_generative_schema(explain=False)  # pyright: ignore[reportUnknownArgumentType]
+    assert dict(request.schema or {}) == build_generative_schema(explain=False)
     assert (request.temperature, request.max_tokens, request.seed) == (0.0, 512, 0)
     chinese = spans.span_request(QUOTES, "几本?", ANSWER, "zh-Hans", max_tokens=512)
     assert "段落 1:" in chinese.messages[1][1], "Chinese pairs get lettucedetect's Chinese template"

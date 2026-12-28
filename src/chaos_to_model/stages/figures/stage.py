@@ -84,14 +84,14 @@ where list_contains(?, p.id)
 _IMAGE_SIZES = (
     "select id, json_extract(docling_json, '$.pages') from current_parses where list_contains(?, id)"
 )
-_SAMPLES = f"""
+_SAMPLES = """
 select doc_sha256, text from resolved_elements
 where list_contains(?, doc_sha256) and content_layer = 'body'
   and label in ('text', 'paragraph', 'list_item', 'section_header', 'title', 'caption') and text <> ''
 qualify row_number() over (
   partition by doc_sha256 order by picture_ref is not null, coalesce(page_no, 0), seq
-) <= {_SAMPLE_ELEMENTS}
-"""  # noqa: S608
+) <= ?
+"""
 _LINEAGE = "select lineage from resolved_elements where parse_id = ? and self_ref = ? order by seq limit 1"
 _PARSE = "select docling_json from current_parses where id = ?"
 
@@ -154,7 +154,7 @@ class FigureStage:
         pictures = [row for row in connection.execute(_PICTURES).fetchall() if _figured(MediaType(row[1]))]
         pages = connection.execute(_PAGES, [_PAGE_IMAGE, list(_DOCLING_ROUTES)]).fetchall()
         docs = sorted({row[0] for row in pictures} | {row[0] for row in pages})
-        languages = _languages(connection.execute(_SAMPLES, [docs]).fetchall())
+        languages = _languages(connection.execute(_SAMPLES, [docs, _SAMPLE_ELEMENTS]).fetchall())
         counts: dict[str, int] = dict(connection.execute(_PICTURE_COUNTS).fetchall())
         printed: defaultdict[tuple[str, str], list[JSONValue]] = defaultdict(list)
         for parse_id, picture_ref, text in connection.execute(_PRINTED).fetchall():
@@ -273,19 +273,14 @@ class FigureStage:
         if description:
             rows.append(figure("description", description, None, self.describer.label))
         if (data := self._data(ctx, memo, crop, kind, source)) is not None:
-            markdown, html = data
-            rows.append(figure("data", markdown, html, self._reader_label))
+            markdown, html, reader_label = data
+            rows.append(figure("data", markdown, html, reader_label))
         return Output(
             rows={"figures": rows, "figure_replies": memo.made},
             heads=[head],
             label=kind.value,
             objects={crop.sha256: crop.png},
         )
-
-    @property
-    def _reader_label(self) -> str:
-        assert self.reader is not None  # noqa: S101
-        return f"{self.reader.model}@{self.reader.revision or UNPINNED}"
 
     def _cut(self, ctx: StageContext, inputs: Mapping[str, JSONValue]) -> tuple[Crop, Box | None] | None:
         media = MediaType(str(inputs["media_type"]))
@@ -339,7 +334,8 @@ class FigureStage:
             [(lineage,)] = ctx.sql().execute(_LINEAGE, [inputs["parse_id"], anchor]).fetchall()
             return Lineage.model_validate(lineage)
         page_no = int(cast("int", inputs["page_no"]))
-        assert box is not None  # noqa: S101
+        if box is None:
+            raise InvalidOutputError(f"page figure {anchor!r} on page {page_no} has no bounding box")
         source = SourceRef(
             doc_sha256=doc,
             page=page_no,
@@ -351,11 +347,12 @@ class FigureStage:
 
     def _data(
         self, ctx: StageContext, memo: "_Memo", crop: Crop, kind: FigureKind, source: Lineage
-    ) -> tuple[str, str] | None:
+    ) -> tuple[str, str, str] | None:
         task = _TASKS.get(kind)
         if task is None or self.reader is None:
             return None
-        reader, label = self.reader, self._reader_label
+        reader = self.reader
+        label = f"{reader.model}@{reader.revision or UNPINNED}"
         read = memo.reply(
             digest_of({"reader": reader.identity, "task": task, "image": crop.sha256}),
             model=label,
@@ -364,9 +361,10 @@ class FigureStage:
             ask=lambda: _reply(read_region(reader, crop.png, task)),
         )
         if task == "chart":
-            return chart_table(read.content)
+            parsed = chart_table(read.content)
+            return None if parsed is None else (*parsed, label)
         markdown = html_table(read.content)
-        return None if markdown is None else (markdown, read.content)
+        return None if markdown is None else (markdown, read.content, label)
 
 
 _RECENT_REPLIES: OrderedDict[tuple[str, str, str], FigureReplyRow] = OrderedDict()

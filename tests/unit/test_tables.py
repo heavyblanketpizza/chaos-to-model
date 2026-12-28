@@ -1,5 +1,7 @@
 import shutil
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any, cast
 
 import lance
 import pyarrow as pa
@@ -10,6 +12,7 @@ from chaos_to_model.store.arrow import arrow_schema
 from chaos_to_model.store.rows import TABLES, HeadRow, PageRow, TableName
 from chaos_to_model.store.tables import TableStore
 from tests import factories
+from tests.typed import write_lance
 
 
 @pytest.fixture
@@ -55,7 +58,7 @@ def test_heads_upsert_replaces_producer_and_the_last_write_in_a_batch_wins(store
 
 def test_schema_drift_detected(store: TableStore, tmp_path: Path) -> None:
     drifted = pa.table({"id": ["x"]})
-    lance.write_dataset(drifted, str(tmp_path / "tables" / "pages.lance"), mode="overwrite")  # pyright: ignore[reportUnknownMemberType]
+    write_lance(drifted, tmp_path / "tables" / "pages.lance", mode="overwrite")
     with pytest.raises(WorkspaceError, match="pages"):
         store.verify_schemas()
 
@@ -81,7 +84,7 @@ def test_create_all_adds_missing_tables_to_an_older_workspace(store: TableStore)
 
 def test_create_all_tolerates_a_concurrent_creator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = TableStore(tmp_path)
-    real = lance.write_dataset  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    real = cast("Callable[..., Any]", lance.write_dataset)
 
     def racing(data: pa.Table, uri: str, *_args: object, **_kwargs: object) -> object:
         real(data, uri)
@@ -117,7 +120,7 @@ def test_maintain_creates_missing_indexes(store: TableStore) -> None:
 def _rewrite_without(store: TableStore, name: TableName, *columns: str) -> None:
     row = factories.SAMPLES[name]().model_dump()
     older = pa.Table.from_pylist([row], schema=arrow_schema(TABLES[name])).drop_columns(list(columns))
-    lance.write_dataset(older, str(store.path(name)), mode="overwrite")  # pyright: ignore[reportUnknownMemberType]
+    write_lance(older, store.path(name), mode="overwrite")
 
 
 _CATALOG_HINTS = (
@@ -142,10 +145,10 @@ def test_column_upgrade_tolerates_a_concurrent_upgrader(
     store: TableStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _rewrite_without(store, "rights", *_ADDED_TO_RIGHTS)
-    real = lance.LanceDataset.add_columns  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    real = cast("Callable[..., None]", lance.LanceDataset.add_columns)
 
     def raced(self: lance.LanceDataset, *args: object, **kwargs: object) -> None:
-        real(self, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+        real(self, *args, **kwargs)
         raise OSError("Commit conflict: the schema changed concurrently")
 
     monkeypatch.setattr(lance.LanceDataset, "add_columns", raced)

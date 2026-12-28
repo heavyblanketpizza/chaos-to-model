@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -30,8 +30,6 @@ def _png_bytes(color: tuple[int, int, int] = (30, 90, 150)) -> bytes:
 
 
 class _FakeArray:
-    """Minimal NumPy-backed stand-in for ``mlx.core.array`` (avoids Metal in unit tests)."""
-
     def __init__(self, data: Any) -> None:
         self.data = np.asarray(data)
 
@@ -92,6 +90,9 @@ class _FakeMx:
 
     def take_along_axis(self, arr: _FakeArray, indices: _FakeArray, *, axis: int = -1) -> _FakeArray:
         return _FakeArray(np.take_along_axis(arr.data, indices.data, axis=axis))
+
+    def pad(self, arr: _FakeArray, pad_width: Any, constant_values: float = 0) -> _FakeArray:
+        return _FakeArray(np.pad(arr.data, pad_width, constant_values=constant_values))
 
     def clear_cache(self) -> None:
         self.cleared += 1
@@ -233,7 +234,7 @@ def test_snapshot_delegates_to_hub_snapshot(tmp_path: Path, monkeypatch: pytest.
         return snap_dir
 
     fake_mlx_embedding = ModuleType("chaos_to_model.adapters.mlx_embedding")
-    fake_mlx_embedding.hub_snapshot = _fake_hub  # type: ignore[attr-defined]
+    fake_mlx_embedding.__dict__["hub_snapshot"] = _fake_hub
     monkeypatch.setitem(sys.modules, "chaos_to_model.adapters.mlx_embedding", fake_mlx_embedding)
     snapshot = MlxVlmStudent().snapshot("org/vlm", "rev1")
     assert snapshot == VlmSnapshot(model="org/vlm", path=snap_dir, revision="deadbeef")
@@ -290,10 +291,17 @@ def test_vlm_scorer_reply_writes_temp_pngs_and_cleans_up_always() -> None:
                 observed_bytes.append(path.read_bytes())
         return SimpleNamespace(text="42%")
 
+    class _FakeReplyModel:
+        def __init__(self) -> None:
+            self.config = {"model_type": "qwen2_5_vl"}
+
+        def __call__(self, *_args: Any, **_kwargs: Any) -> Any:
+            return None
+
     fake_vlm = SimpleNamespace(generate=_generate)
     fake_prompt_utils = SimpleNamespace(apply_chat_template=_apply_chat_template)
     fake_mx = _FakeMx()
-    model = SimpleNamespace(config={"model_type": "qwen2_5_vl"})
+    model = _FakeReplyModel()
     processor = SimpleNamespace(tokenizer=SimpleNamespace(eos_token_ids=[2]))
     scorer = VlmScorer(model, processor, vlm=fake_vlm, mx=fake_mx, prompt_utils=fake_prompt_utils)
 
@@ -312,13 +320,11 @@ def test_vlm_scorer_reply_writes_temp_pngs_and_cleans_up_always() -> None:
     assert generate_calls[0]["temperature"] == 0.0
     assert generate_calls[0]["verbose"] is False
 
-    # Text-only call strips orphan image markers and creates no temp images
     assert scorer.reply(messages, 16) == "42%"
     assert template_calls[1]["num_images"] == 0
     assert template_calls[1]["messages"][1]["content"] == "Value?"
     assert generate_calls[1]["image"] is None
 
-    # Temp PNGs are still cleaned up when mlx_vlm.generate raises
     leaked_paths: list[Path] = []
 
     def _failing_generate(*args: Any, image: list[str] | None = None, **kwargs: Any) -> Any:
@@ -361,7 +367,6 @@ def test_vlm_scorer_loglik_matches_exact_logprobs_stops_at_eos_and_cleans_up() -
 
     ids_by_prompt = {
         "PROMPT": [[1, 2]],
-        # target tokens: [3, 4 (eos), 5 (ignored after eos)]
         "PROMPT::ok": [[1, 2, 3, 4, 5]],
     }
 
@@ -384,8 +389,6 @@ def test_vlm_scorer_loglik_matches_exact_logprobs_stops_at_eos_and_cleans_up() -
             "pixel_values": "PIXELS" if images else None,
         }
 
-    # Logits for seq len 3 (input_ids = [1, 2, 3] predicting [2, 3, 4]):
-    # pos 1 (token 2) predicts token 3; pos 2 (token 3) predicts token 4 (eos)
     logit_table = np.array(
         [
             [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -512,36 +515,56 @@ def _install_fake_runtime(
         "chaos_to_model.adapters.accelerators.mlx_backend",
         lambda: (True, "mlx 0.32.4 on Device(gpu, 0)"),
     )
+
+    def _fake_load(_path: Any) -> tuple[Any, Any]:
+        return (
+            model_factory(),
+            SimpleNamespace(tokenizer=SimpleNamespace(eos_token_ids=[2])),
+        )
+
+    def _fake_generate(*_args: Any, **_kwargs: Any) -> Any:
+        return SimpleNamespace(text=reply_text)
+
+    def _fake_apply_chat_template(*_args: Any, **_kwargs: Any) -> str:
+        return "PROMPT"
+
+    def _fake_find_linear(_target: Any) -> list[str]:
+        return ["q_proj", "v_proj"]
+
+    def _fake_peft(model: Any, _modules: Any, **_kwargs: Any) -> Any:
+        return model
+
+    def _fake_adam(learning_rate: Any) -> Any:
+        return SimpleNamespace(learning_rate=learning_rate)
+
     vlm_mod = ModuleType("mlx_vlm")
-    vlm_mod.load = lambda _path: (  # type: ignore[attr-defined]
-        model_factory(),
-        SimpleNamespace(tokenizer=SimpleNamespace(eos_token_ids=[2])),
-    )
-    vlm_mod.generate = lambda *_args, **_kwargs: SimpleNamespace(text=reply_text)  # type: ignore[attr-defined]
+    vlm_mod.__dict__["load"] = _fake_load
+    vlm_mod.__dict__["generate"] = _fake_generate
 
     prompt_mod = ModuleType("mlx_vlm.prompt_utils")
-    prompt_mod.apply_chat_template = lambda *_args, **_kwargs: "PROMPT"  # type: ignore[attr-defined]
+    prompt_mod.__dict__["apply_chat_template"] = _fake_apply_chat_template
 
     mx_mod = ModuleType("mlx.core")
-    mx_mod.clear_cache = fake_mx.clear_cache  # type: ignore[attr-defined]
-    mx_mod.float32 = fake_mx.float32  # type: ignore[attr-defined]
+    mx_mod.__dict__["clear_cache"] = fake_mx.clear_cache
+    mx_mod.__dict__["float32"] = fake_mx.float32
 
-    monkeypatch.setitem(sys.modules, "mlx_vlm", vlm_mod)
-    monkeypatch.setitem(sys.modules, "mlx_vlm.prompt_utils", prompt_mod)
-    monkeypatch.setitem(sys.modules, "mlx.core", mx_mod)
+    modules = cast("dict[str, ModuleType | None]", sys.modules)
+    monkeypatch.setitem(modules, "mlx_vlm", vlm_mod)
+    monkeypatch.setitem(modules, "mlx_vlm.prompt_utils", prompt_mod)
+    monkeypatch.setitem(modules, "mlx.core", mx_mod)
     if trainer_cls is None:
-        monkeypatch.setitem(sys.modules, "mlx.optimizers", None)  # type: ignore[arg-type]
-        monkeypatch.setitem(sys.modules, "mlx_vlm.trainer", None)  # type: ignore[arg-type]
+        monkeypatch.setitem(modules, "mlx.optimizers", None)
+        monkeypatch.setitem(modules, "mlx_vlm.trainer", None)
         return
     trainer_mod = ModuleType("mlx_vlm.trainer")
-    trainer_mod.Trainer = trainer_cls  # type: ignore[attr-defined]
-    trainer_mod.SFTTrainConfig = _FakeSFTTrainConfig  # type: ignore[attr-defined]
-    trainer_mod.find_all_linear_names = lambda _target: ["q_proj", "v_proj"]  # type: ignore[attr-defined]
-    trainer_mod.get_peft_model = lambda model, _modules, **_kwargs: model  # type: ignore[attr-defined]
+    trainer_mod.__dict__["Trainer"] = trainer_cls
+    trainer_mod.__dict__["SFTTrainConfig"] = _FakeSFTTrainConfig
+    trainer_mod.__dict__["find_all_linear_names"] = _fake_find_linear
+    trainer_mod.__dict__["get_peft_model"] = _fake_peft
     optim_mod = ModuleType("mlx.optimizers")
-    optim_mod.Adam = lambda learning_rate: SimpleNamespace(learning_rate=learning_rate)  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "mlx_vlm.trainer", trainer_mod)
-    monkeypatch.setitem(sys.modules, "mlx.optimizers", optim_mod)
+    optim_mod.__dict__["Adam"] = _fake_adam
+    monkeypatch.setitem(modules, "mlx_vlm.trainer", trainer_mod)
+    monkeypatch.setitem(modules, "mlx.optimizers", optim_mod)
 
 
 def test_tune_runs_eval_only_when_iters_zero_or_rows_empty_and_raises_when_trainer_missing(
@@ -648,7 +671,10 @@ def test_tune_runs_lora_writes_adapters_parses_metrics_and_cleans_temp_images(
             self.task = SimpleNamespace(loss=_zero_loss)
 
         def train(self) -> dict[str, Any]:
-            _FakeLayer.__call__ = lambda _self, x: x  # type: ignore[method-assign]
+            def _passthrough(_self: object, x: Any) -> Any:
+                return x
+
+            type.__setattr__(_FakeLayer, "__call__", _passthrough)
             for item in self.train_dataset[0]["images"]:
                 path = Path(item)
                 assert path.is_file()
@@ -712,7 +738,7 @@ def _install_fake_pad_op() -> None:
         return _FakeArray(np.pad(arr.data, pad_width, constant_values=constant_values))
 
     mx_mod = sys.modules["mlx.core"]
-    mx_mod.pad = _pad  # type: ignore[attr-defined]
+    mx_mod.__dict__["pad"] = _pad
 
 
 def test_tune_wraps_gemma4_task_loss_to_normalize_pixels_and_align_mm_token_type_ids(
@@ -740,14 +766,12 @@ def test_tune_wraps_gemma4_task_loss_to_normalize_pixels_and_align_mm_token_type
             self.task = SimpleNamespace(loss=_base_loss)
 
         def train(self) -> dict[str, Any]:
-            # 1) mm_token_type_ids shorter than seq_len (=5) -> padded to 5; 5D pixels -> 4D
             batch_short = {
                 "input_ids": _FakeArray([[1, 2, 3, 4, 0, 0]]),
                 "attention_mask": _FakeArray([[1, 1, 1, 1, 0, 0]]),
                 "mm_token_type_ids": _FakeArray([[1, 0, 0, 0]]),
                 "pixel_values": _FakeArray(np.zeros((1, 2, 3, 4, 4), dtype=np.float32)),
             }
-            # 2) mm_token_type_ids longer than seq_len (=5) -> sliced to 5
             batch_long = {
                 "input_ids": _FakeArray([[1, 2, 3, 4, 5, 6]]),
                 "attention_mask": _FakeArray([[1, 1, 1, 1, 1, 1]]),
@@ -802,7 +826,7 @@ def test_tune_flattens_multi_image_pixel_values_lists_and_restores_collator(
             pass
 
     runtime_mod = ModuleType("mlx_vlm.trainer.vlm.cross_entropy.runtime")
-    runtime_mod._collate_feature = _orig_collate  # type: ignore[attr-defined]
+    runtime_mod.__dict__["_collate_feature"] = _orig_collate
     monkeypatch.setitem(sys.modules, "mlx_vlm.trainer.vlm.cross_entropy.runtime", runtime_mod)
 
     class _FakeTrainer:
@@ -839,7 +863,7 @@ def test_tune_flattens_multi_image_pixel_values_lists_and_restores_collator(
         "stacked",
     ]
     assert orig_calls == [(["single"], "pixel_values")]
-    assert runtime_mod._collate_feature is _orig_collate
+    assert runtime_mod.__dict__["_collate_feature"] is _orig_collate
 
 
 def test_tune_seeds_rng_and_resets_peak_memory_before_lora_init(

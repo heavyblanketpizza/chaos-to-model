@@ -157,7 +157,7 @@ def test_a_recomposed_document_has_no_contexts_until_it_is_cut_again(
 
 
 def current[R: ObjectRow](root: Path, table: str, model: type[R]) -> list[R]:
-    rows = connect(TableStore(root)).execute(f"select * from current_{table} order by id")  # noqa: S608
+    rows = connect(TableStore(root)).table(f"current_{table}").order("id")
     return table_to_rows(rows.to_arrow_table(), model)
 
 
@@ -448,6 +448,7 @@ def test_a_bridge_joins_two_passages_of_one_split_that_name_an_entity(
         'select distinct "check".name from current_vettings where candidate_id in (?, ?)',
         [pair.id for pair in accepted],
     )
+    assert checked is not None
     assert {name for (name,) in checked.fetchall()} <= {"answerable_without"}, "no_shortcut asked necessary's"
 
 

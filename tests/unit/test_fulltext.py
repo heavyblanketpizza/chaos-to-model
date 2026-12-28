@@ -169,7 +169,7 @@ def test_a_builder_that_loses_the_race_keeps_the_winners_index(tmp_path: Path) -
     [chunk_id] = compose(tmp_path, [KOREAN])
     rows = [(chunk_id, DOC, 0, [1], KOREAN)]
     folder = tmp_path / INDEX_DIR
-    build = fulltext._build  # pyright: ignore[reportPrivateUsage]
+    build = fulltext.build_index
     won = build(folder, rows)
     assert build(folder, rows) == won
     assert list(folder.iterdir()) == [won]

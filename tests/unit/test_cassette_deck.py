@@ -1,5 +1,3 @@
-"""Behavioral tests for the Four-Act Signal Deck Cassette TUI, transitions, tracker, and CLI wiring."""
-
 from __future__ import annotations
 
 import dataclasses
@@ -610,11 +608,6 @@ def _run_in_pty(
     return received.decode("utf-8", errors="replace")
 
 
-# ---------------------------------------------------------------------------
-# 1. render_cassette coverage
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     "mode",
     ["standby", "play", "rec", "flip", "rew", "stopping", "done", "error"],
@@ -754,7 +747,6 @@ def test_render_cassette_3d_flip_monotonic_width_and_dark_molded_spine(reel: Ree
     assert (second_half_w[0], second_half_w[-1]) == (3, 74)
     assert second_half_w == sorted(second_half_w)
 
-    # Edge-on midpoint (p=0.50): 3-col dark Tokyo Night molded spine, ZERO solid-gold bullion block
     edge_cv = render_cassette(
         dataclasses.replace(base, flip_progress=0.50), width=CASSETTE_FULL_W, height=CASSETTE_FULL_H
     )
@@ -777,7 +769,6 @@ def test_render_cassette_3d_flip_oblique_labels_soft_hold_and_tuner_glide(reel: 
     layout = build_cassette_layout(CASSETTE_FULL_W, CASSETTE_FULL_H)
     base = dataclasses.replace(_sample_cassette_state(mode="flip", reel=reel), side="A", wind_frac=0.94)
 
-    # Near-flat Side A (p=0.05): intact headers, RPM 0000, retracted magnetic head
     flat_cv = render_cassette(
         dataclasses.replace(base, flip_progress=0.05), width=CASSETTE_FULL_W, height=CASSETTE_FULL_H
     )
@@ -790,7 +781,6 @@ def test_render_cassette_3d_flip_oblique_labels_soft_hold_and_tuner_glide(reel: 
     head_row = sy + 5 + layout.reel_l[3] + 3
     assert "━" not in [flat_cv.ch[head_row * flat_cv.width + c] for c in range(sx + 28, sx + sw - 28)]
 
-    # Oblique turn (p=0.34 Side A -> p=0.66 Side B): clean centered pills, zero mangled text
     oblique_a = render_cassette(
         dataclasses.replace(base, flip_progress=0.34), width=CASSETTE_FULL_W, height=CASSETTE_FULL_H
     )
@@ -807,7 +797,6 @@ def test_render_cassette_3d_flip_oblique_labels_soft_hold_and_tuner_glide(reel: 
     top_bar = "".join(oblique_a.ch[(sy + 1) * oblique_a.width + c] for c in range(sx, sx + sw))
     assert not any(ch.isalnum() for ch in top_bar)
 
-    # Transport keys during flip: dark unfilled HOLD key with lit amber border/text/bar, NOT solid fill
     edge_cv = render_cassette(
         dataclasses.replace(base, flip_progress=0.50), width=CASSETTE_FULL_W, height=CASSETTE_FULL_H
     )
@@ -819,7 +808,6 @@ def test_render_cassette_3d_flip_oblique_labels_soft_hold_and_tuner_glide(reel: 
     assert edge_cv.bg[(ey + 1) * edge_cv.width + (ex + 1)] == pal.PANEL
     assert edge_cv.fg[ey * edge_cv.width + ex] == pal.LINE
 
-    # Smooth TUNER MHz glide between CLU (103.0 FM) and CTX (104.2 FM)
     for p, expected_mhz in ((0.0, "103.0 FM"), (0.50, "103.6 FM"), (1.0, "104.2 FM")):
         cv_p = render_cassette(
             dataclasses.replace(base, flip_progress=p), width=CASSETTE_FULL_W, height=CASSETTE_FULL_H
@@ -871,7 +859,6 @@ def test_render_cassette_braille_reels_pure_void_high_contrast_and_motion() -> N
             if ch == "◦":
                 roller_pins += 1
             if 0x2800 <= ord(ch) <= 0x28FF:
-                # Single-pass pure CAS_VOID background: zero murky cell_bg halos
                 assert cv_a.bg[idx] == pal.CAS_VOID
             kind = _classify_braille_reel_cell(ch, cv_a.fg[idx])
             if kind is None:
@@ -890,7 +877,6 @@ def test_render_cassette_braille_reels_pure_void_high_contrast_and_motion() -> N
     assert roller_pins == 2
     assert hub_a != hub_b
 
-    # Both center spindle holes remain clean dark CAS_VOID spaces
     for reel_cx_px in (22.0, 118.0):
         sc = win_x + round(reel_cx_px / 2.0 - 0.5)
         sr = win_y + round(18.0 / 4.0 - 0.5)
@@ -916,7 +902,6 @@ def test_render_cassette_blocks_mode_zero_pole_rim_gap_and_crisp_tuner_ruler(
 
     assert not any(0x2800 <= ord(ch) <= 0x28FF for ch in blocks_cv.text())
 
-    # Full right reel (wind=0.99) has zero 12/6 o'clock dropout (top=BORDER, bottom=BORDER/TAPE_HI exit)
     sx, sy, sw, _ = layout.shell
     win_x, win_y, win_w, reel_h = sx + 2, sy + 5, sw - 4, layout.reel_l[3]
     right_center_col = win_x + win_w - 11
@@ -939,7 +924,6 @@ def test_render_cassette_blocks_mode_zero_pole_rim_gap_and_crisp_tuner_ruler(
     assert len(bot_solid_hits) == 6, f"6 o'clock rim gap ({width}x{height})"
     assert blocks_cv.fg[bot_pole_row * width + right_center_col + 2] == pal.BORDER
 
-    # TUNER ruler row: non-Braille blocks mode stays crisp (│/╷), Braille mode uses fine Braille dots
     tx, ty, _, _ = layout.tuner
     ruler_row = ty + 2
     blocks_ruler = "".join(blocks_cv.ch[ruler_row * width + c] for c in range(tx + 3, tx + 3 + 74))
@@ -986,7 +970,6 @@ def test_cassette_reel_physics_monotonic_ccw_forward_cw_rewind_under_rate_jitter
     tracker = CassetteTracker(command="c2m make")
     tracker.on_stage_event(StageEvent(kind="stage_start", stage="parse", done=0, total=40))
 
-    # Fluctuate recent_rate sharply during forward play: angles must decrease strictly monotonically (CCW)
     play_l: list[float] = []
     play_r: list[float] = []
     for step, burst in enumerate((8, 0, 0, 12, 0, 1)):
@@ -1007,7 +990,6 @@ def test_cassette_reel_physics_monotonic_ccw_forward_cw_rewind_under_rate_jitter
     assert all(play_l[i + 1] < play_l[i] for i in range(len(play_l) - 1))
     assert all(play_r[i + 1] < play_r[i] for i in range(len(play_r) - 1))
 
-    # Side B recording: angles also decrease strictly monotonically (CCW) under rate bursts
     tracker.on_stage_event(StageEvent(kind="stage_start", stage="synthesize", done=0, total=20))
     clock[0] += FLIP_DURATION + 0.1
     rec_l: list[float] = []
@@ -1034,7 +1016,6 @@ def test_cassette_reel_physics_monotonic_ccw_forward_cw_rewind_under_rate_jitter
     assert all(rec_l[i + 1] < rec_l[i] for i in range(len(rec_l) - 1))
     assert all(rec_r[i + 1] < rec_r[i] for i in range(len(rec_r) - 1))
 
-    # Rewind stage: angles must increase strictly monotonically (CW)
     tracker("export", 0, 10)
     rew_l: list[float] = []
     rew_r: list[float] = []
@@ -1051,7 +1032,6 @@ def test_cassette_reel_physics_monotonic_ccw_forward_cw_rewind_under_rate_jitter
     assert all(rew_l[i + 1] > rew_l[i] for i in range(len(rew_l) - 1))
     assert all(rew_r[i + 1] > rew_r[i] for i in range(len(rew_r) - 1))
 
-    # Stateless renderer (angle_l/r=None) never jitters when recent_rate fluctuates at fixed timestamp
     base = _sample_cassette_state(mode="play", elapsed_s=15.0)
     layout = build_cassette_layout(CASSETTE_FULL_W, CASSETTE_FULL_H)
     cv_slow = render_cassette(
@@ -1074,7 +1054,6 @@ def test_cassette_tracker_per_side_wind_swap_and_angle_freeze_across_flip(
     tracker = CassetteTracker(command="c2m make")
     assert tracker.snapshot().wind_frac == pytest.approx(0.06)
 
-    # Side A winds 0.06 -> 0.94 across stages 0..12
     tracker.on_stage_event(StageEvent(kind="stage_start", stage="ingest", done=0, total=4))
     clock[0] += 0.2
     assert tracker.snapshot().wind_frac == pytest.approx(0.06)
@@ -1087,7 +1066,6 @@ def test_cassette_tracker_per_side_wind_swap_and_angle_freeze_across_flip(
     assert end_a.angle_r is not None
     pre_l, pre_r = end_a.angle_l, end_a.angle_r
 
-    # Side B flip: frozen pre-mid (0.94), swapped post-mid (0.06 + mirrored angles)
     tracker.on_stage_event(StageEvent(kind="stage_start", stage="contexts", done=0, total=10))
     clock[0] += FLIP_DURATION * 0.20
     flip_pre1 = tracker.snapshot()
@@ -1109,7 +1087,6 @@ def test_cassette_tracker_per_side_wind_swap_and_angle_freeze_across_flip(
         pytest.approx(flip_post1.angle_r),
     )
 
-    # After flip completes, Side B winds 0.06 -> 0.94, then rewind unwinds 0.94 -> 0.06
     clock[0] += FLIP_DURATION * 0.30
     rec_start = tracker.snapshot()
     assert (rec_start.mode, rec_start.side, rec_start.wind_frac) == ("rec", "B", pytest.approx(0.06))
@@ -1143,13 +1120,11 @@ def test_render_cassette_tuner_preserves_fm_scale_and_animates_carrier_wave(
     cv_a = render_cassette(base, width=width, height=height)
     cv_b = render_cassette(dataclasses.replace(base, now=base.now + 0.7), width=width, height=height)
 
-    # Row ty + 1 keeps the full 88..108 FM frequency scale 100% intact with no needle overwrite
     scale_row = "".join(cv_a.ch[(ty + 1) * width + c] for c in range(tx + 1, tx + tw - 1))
     assert "┬" not in scale_row
     for mhz in ("88", "90", "92", "94", "96", "98", "100", "102", "104", "106", "108"):
         assert mhz in scale_row
 
-    # Red needle lives on the tick-ruler row (ty + 2)
     ruler_needles = [
         col
         for col in range(tx + 3, tx + 3 + 74)
@@ -1167,7 +1142,6 @@ def test_render_cassette_tuner_preserves_fm_scale_and_animates_carrier_wave(
             assert cv_a.ch[ty * width + needle_col] == "┬"
             assert cv_a.fg[ty * width + needle_col] == pal.CORAL
 
-    # Bottom carrier wave row shows lively multi-height waveform peaking near the active station
     wave_y = ty + 5 if th >= 7 else ty + 4
     wave_blocks = "▁▂▃▄▅▆▇"
     wave_cols = range(tx + 3, tx + 3 + 74)
@@ -1183,7 +1157,6 @@ def test_render_cassette_tuner_preserves_fm_scale_and_animates_carrier_wave(
     far_vals = [h for i, h in enumerate(heights) if abs(i - needle_off) >= 18]
     assert near_peak > sum(far_vals) / len(far_vals) + 2.0
     peak_fg = cv_a.fg[wave_y * width + needle_col]
-    # Pure luminous cyan-to-ice carrier peak (no hot-pink/coral blob)
     assert ((peak_fg >> 8) & 0xFF) >= 0xC0
     assert (peak_fg & 0xFF) >= 0xE0
     assert ((peak_fg >> 16) & 0xFF) <= 0xD0
@@ -1202,7 +1175,6 @@ def test_cassette_to_show_plan_docks_reels_on_crown_row_without_row3_collision(
     new_c = render_show(_sample_snapshot(), at=None, options=RenderOptions(width=width, height=height))
     plan = cassette_to_show_plan(width, height)
 
-    # Find exact `(◎)` coordinates rendered by show_scene.py in the crown
     show_reel_cells = [
         (col, row) for row in range(6) for col in range(width) if new_c.ch[row * width + col] == "◎"
     ]
@@ -1224,11 +1196,6 @@ def test_cassette_to_show_plan_docks_reels_on_crown_row_without_row3_collision(
     mid35 = run_transition(old_c, new_c, 0.35, plan)
     row2_crown = "".join(mid35.ch[2 * width + c] for c in range(left_x, right_x + 3))
     assert row2_crown.count("(◎)") == 2
-
-
-# ---------------------------------------------------------------------------
-# 2. Transitions: opening_to_cassette_plan & cassette_to_show_plan
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -1312,11 +1279,6 @@ def test_cassette_to_show_plan_endpoints_bounds_and_immutability(width: int, hei
     assert (list(new_c.ch), list(new_c.fg), list(new_c.bg), list(new_c.bold)) == new_snap
 
 
-# ---------------------------------------------------------------------------
-# 3. CassetteTracker behavior
-# ---------------------------------------------------------------------------
-
-
 def test_cassette_tracker_events_side_flip_ticker_bound_and_interrupt(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1343,7 +1305,6 @@ def test_cassette_tracker_events_side_flip_ticker_bound_and_interrupt(
     assert standby.mode == "standby"
     assert [doc.name for doc in standby.docs] == ["한국어_문서.pdf", "plate.png"]
 
-    # Side A progress + structured events
     tracker("parse", 0, 4)
     tracker.on_stage_event(StageEvent(kind="stage_start", stage="parse", done=0, total=4))
     tracker.on_stage_event(
@@ -1369,7 +1330,6 @@ def test_cassette_tracker_events_side_flip_ticker_bound_and_interrupt(
 
     tracker.on_stage_event(StageEvent(kind="stage_done", stage="parse", done=4, total=4, duration_s=1.2))
 
-    # Transition to Side B triggers flip animation
     clock[0] += 0.1
     tracker.on_stage_event(StageEvent(kind="stage_start", stage="synthesize", done=0, total=10))
     clock[0] += FLIP_DURATION * 0.25
@@ -1383,7 +1343,6 @@ def test_cassette_tracker_events_side_flip_ticker_bound_and_interrupt(
     assert recording.mode == "rec"
     assert recording.side == "B"
 
-    # Ticker remains strictly bounded to MAX_TICKER_ENTRIES
     for i in range(MAX_TICKER_ENTRIES + 35):
         tracker.on_stage_event(
             StageEvent(kind="unit_done", stage="synthesize", done=i + 1, total=120, unit_key=f"u{i}")
@@ -1392,8 +1351,7 @@ def test_cassette_tracker_events_side_flip_ticker_bound_and_interrupt(
     assert len(bounded.ticker) == MAX_TICKER_ENTRIES
     assert f"u{MAX_TICKER_ENTRIES + 34}" in bounded.ticker[-1].message
 
-    # on_interrupt claims notice rendering and enters stopping mode
-    assert tracker.on_interrupt() is True
+    assert tracker.claim_interrupt_notice() is True
     stopping = tracker.snapshot()
     assert stopping.mode == "stopping"
     assert any(entry.badge == "INT" for entry in stopping.ticker)
@@ -1415,11 +1373,6 @@ def test_cassette_tracker_polls_seeded_workspace(tmp_path: Path) -> None:
     assert any("한국어_가이드.pdf" in doc.name for doc in snap.docs)
     assert snap.live_page is not None
     assert snap.live_page.page_no == 3
-
-
-# ---------------------------------------------------------------------------
-# 4. Env matrix: deck_mode, reel_style, can_cassette_deck, can_live_deck
-# ---------------------------------------------------------------------------
 
 
 def test_deck_mode_reel_style_and_can_cassette_deck_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1482,14 +1435,8 @@ def test_deck_mode_reel_style_and_can_cassette_deck_matrix(monkeypatch: pytest.M
     assert can_cassette_deck(dumb_console, env={"C2M_DECK": "cassette"}) is False
     assert can_cassette_deck(ascii_console, env={"C2M_DECK": "cassette"}) is False
 
-    # Compact fallback still permits live_progress
     assert can_live_deck(full_tty, env={"C2M_DECK": "compact"}) is True
     assert can_live_deck(full_tty, env={"CI": "1", "C2M_DECK": "compact"}) is True
-
-
-# ---------------------------------------------------------------------------
-# 5. Real PTY end-to-end cassette_progress tests
-# ---------------------------------------------------------------------------
 
 
 def _speed_up_session(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1562,7 +1509,7 @@ def test_cassette_progress_pty_exception_and_interrupt_skip_post_show_and_restor
         with cassette_progress(
             console, command="c2m run", post_show=post_show, skip_opening=True, env={}
         ) as tracker:
-            assert tracker.on_interrupt() is True
+            assert tracker.claim_interrupt_notice() is True
             time.sleep(0.08)
 
     raw_soft = _run_in_pty(160, 45, action_soft_interrupt)
@@ -1814,11 +1761,6 @@ def test_cassette_progress_pty_blits_kitty_live_page_once_and_clears_on_exit(
     assert raw.endswith(tty_io.ALT_EXIT + tty_io.RESTORE_TTY)
 
 
-# ---------------------------------------------------------------------------
-# 6. CLI `c2m make --show / --no-show` wiring
-# ---------------------------------------------------------------------------
-
-
 def test_cli_make_help_and_show_flags(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     help_res = _CLI.invoke(app, ["make", "--help"])
     assert help_res.exit_code == 0
@@ -1861,7 +1803,6 @@ def test_cli_make_help_and_show_flags(monkeypatch: pytest.MonkeyPatch, tmp_path:
     monkeypatch.setattr(render, "progress", spy_progress)
     monkeypatch.setattr("chaos_to_model.make.make", fake_make)
 
-    # Non-TTY piped stdout skips Act 4 settled wait unless --show is explicitly passed
     pipe_out = Console(file=io.StringIO(), width=140, height=40, force_terminal=False)
     monkeypatch.setattr(render, "out", pipe_out)
     res_pipe = _CLI.invoke(app, ["-w", str(root), "make"])
@@ -1873,7 +1814,6 @@ def test_cli_make_help_and_show_flags(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert callable(seen_post[-1][0])
     assert callable(seen_post[-1][1])
 
-    # Interactive TTY stdout: --no-show skips post_show while keeping post_verify
     tty_out = Console(file=io.StringIO(), width=140, height=40, force_terminal=True)
     monkeypatch.setattr(render, "out", tty_out)
     res_no_show = _CLI.invoke(app, ["-w", str(root), "make", "--no-show"])
@@ -1891,10 +1831,6 @@ def test_cli_make_help_and_show_flags(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert callable(seen_post[-1][0])
     assert callable(seen_post[-1][1])
 
-
-# ---------------------------------------------------------------------------
-# 7. Adversarial hardening regression suite (A1-A10, B1-B7)
-# ---------------------------------------------------------------------------
 
 _ABS_CURSOR_RE = re.compile(r"\x1b\[(\d+);(\d+)H")
 
@@ -2363,7 +2299,6 @@ def test_a4_live_resize_small_viewports_never_overflow_and_clear_screen(
     monkeypatch.setattr(deck_terminal, "_BROWSE_KEY_TIMEOUT_S", 0.02)
     sizes = ((80, 24), (90, 24), (80, 12))
 
-    # Act 3: live 20fps cassette_progress resized through 80x24 -> 90x24 -> 80x12
     def act3_action(console: Console, _master: int, slave: int) -> None:
         with cassette_progress(console, command="c2m run", skip_opening=True, env={}) as tracker:
             tracker("parse", 2, 8)
@@ -2382,7 +2317,6 @@ def test_a4_live_resize_small_viewports_never_overflow_and_clear_screen(
             seg = seg.split(tty_io.ALT_EXIT)[0]
         _assert_abs_cursor_within_bounds(seg, cols, rows)
 
-    # Act 4: live browse_show(alt_screen=True) resized through 80x24 -> 90x24 -> 80x12
     snap = _sample_snapshot()
 
     def resize_and_quit(master: int, slave: int) -> None:
@@ -2471,7 +2405,6 @@ def test_a6_partial_workspace_poll_once_returns_false_without_creating_lance_tab
     assert tracker.poll_once() is False
     assert list(tables_dir.iterdir()) == []
 
-    # Even with one table directory present, a partial workspace must not create missing .lance tables
     (tables_dir / "documents.lance").mkdir()
     assert tracker.poll_once() is False
     assert [entry.name for entry in tables_dir.iterdir()] == ["documents.lance"]
@@ -2597,7 +2530,6 @@ def test_a8_failed_or_tripped_runner_notifies_mark_failed_and_aux_stages_preserv
     assert trackers[-1].snapshot().mode == "error"
     assert "synthesize (1 failed)" in trackers[-1].snapshot().status_detail
 
-    # Auxiliary stages sharing a rail index must not overwrite "failed" back to "done"
     tracker = CassetteTracker(command="c2m run")
     tracker.on_stage_event(StageEvent("stage_start", stage="flatten", done=0, total=2))
     tracker.on_stage_event(StageEvent("stage_done", stage="flatten", done=2, total=2, failed=2))
@@ -2739,7 +2671,6 @@ def test_a10_make_missing_path_fails_before_alt_screen_and_piped_stdin_skips_pos
     assert res.exit_code == 2
     assert progress_calls == 0
 
-    # Piped stdin with real PTY output skips invoking post_show()
     monkeypatch.setenv("TERM", "xterm-256color")
     _speed_up_session(monkeypatch)
     post_show_calls = 0
@@ -2836,7 +2767,6 @@ def test_b3_canvas_fill_oob_right_and_zero_width_on_wide_glyphs_safe() -> None:
         list(canvas.wide_trail),
     )
 
-    # OOB right and zero/negative-width fills on lead and trail cells must be safe no-ops
     canvas.fill(10, 1, 5, 1, "X")
     canvas.fill(15, 0, 4, 3, "X")
     canvas.fill(2, 1, 0, 1, "X")
@@ -2847,7 +2777,6 @@ def test_b3_canvas_fill_oob_right_and_zero_width_on_wide_glyphs_safe() -> None:
     assert (canvas.ch, canvas.wide_lead, canvas.wide_trail) == before
     _assert_all_rows_exact_cell_width(canvas)
 
-    # Partial fills intersecting wide glyph boundaries clean up both halves
     canvas.fill(3, 1, 2, 1, "Z")
     _assert_all_rows_exact_cell_width(canvas)
     canvas.fill(5, 1, 2, 1, "Y")
@@ -2867,7 +2796,7 @@ def test_b4_nonfinite_floats_never_crash_and_negative_rate_keeps_forward_spin() 
         (neg_inf, pos_inf, neg_inf, neg_inf, neg_inf, "flip"),
     ):
         bad_elements = tuple(
-            dataclasses.replace(el, left=bad_now, top=bad_start, right=bad_rate, bottom=bad_wind)
+            dataclasses.replace(el, left_pt=bad_now, top_pt=bad_start, right_pt=bad_rate, bottom_pt=bad_wind)
             for el in base.live_page.elements
         )
         bad_lp = dataclasses.replace(
@@ -2891,7 +2820,6 @@ def test_b4_nonfinite_floats_never_crash_and_negative_rate_keeps_forward_spin() 
         canvas = render_cassette(bad_state, width=CASSETTE_MIN_W, height=CASSETTE_MIN_H)
         _assert_all_rows_exact_cell_width(canvas)
 
-    # Negative recent_rate clamps to 0.0 and never reverses reel spin
     zero_state = dataclasses.replace(base, mode="play", recent_rate=0.0, now=1020.0)
     neg_state = dataclasses.replace(base, mode="play", recent_rate=-50.0, now=1020.0)
     later_zero = dataclasses.replace(zero_state, now=1020.4)
@@ -3051,7 +2979,6 @@ def test_cassette_tracker_rewind_single_unit_export_verify_and_settle(
     monkeypatch.setattr("chaos_to_model.cli.deck.telemetry.time.monotonic", lambda: clock[0])
     tracker = CassetteTracker(command="c2m make", profile="full")
 
-    # Complete all 17 Side A + Side B stages through judge
     for idx, (_code, name, _side) in enumerate(STAGE_SPECS):
         tracker.on_stage_event(StageEvent(kind="stage_start", stage=name, done=0, total=2))
         clock[0] += 0.2
@@ -3062,7 +2989,6 @@ def test_cassette_tracker_rewind_single_unit_export_verify_and_settle(
 
     assert tracker.snapshot().wind_frac == pytest.approx(0.94)
 
-    # Real `c2m make` emits single-unit export (0/1 -> 1/1) then verify (0/1 -> 1/1), then mark_settled()
     tracker("export", 0, 1)
     export_winds: list[float] = []
     for _ in range(5):
@@ -3091,7 +3017,6 @@ def test_cassette_tracker_rewind_single_unit_export_verify_and_settle(
     assert done.mode == "done"
     assert done.wind_frac == pytest.approx(0.06)
 
-    # Single-unit rewind observed immediately after completion (1/1) before mark_settled also settles to 0.06
     single = CassetteTracker(command="c2m export")
     single("export", 0, 1)
     assert single.snapshot().wind_frac == pytest.approx(0.94)
@@ -3101,7 +3026,6 @@ def test_cassette_tracker_rewind_single_unit_export_verify_and_settle(
     clock[0] += 0.05
     assert single.snapshot().wind_frac == pytest.approx(0.06)
 
-    # Non-rewind pipeline run still settles at 0.94
     no_rew = CassetteTracker(command="c2m run")
     no_rew.on_stage_event(StageEvent(kind="stage_done", stage="judge", done=2, total=2))
     no_rew.mark_settled(can_show_rows=True)
@@ -3127,7 +3051,6 @@ def _mirror_braille_cell(ch: str) -> str:
 
 
 def test_render_cassette_cavity_symmetry_done_progress_and_stopping_rpm() -> None:
-    # Recessed bottom trough cutout is 100% horizontally symmetric in both braille and blocks styles
     for width, height in ((CASSETTE_MIN_W, CASSETTE_MIN_H), (CASSETTE_FULL_W, CASSETTE_FULL_H)):
         layout = build_cassette_layout(width, height)
         win_x = layout.shell[0] + 2
@@ -3149,7 +3072,6 @@ def test_render_cassette_cavity_symmetry_done_progress_and_stopping_rpm() -> Non
                 f"asymmetric trough ({style} {width}x{height}): L={left_span!r} R={right_span!r}"
             )
 
-    # Settled LOCKED deck renders 100.0 % full progress bar even when physical tape rewound to 0.06 or 0.74
     layout_full = build_cassette_layout(CASSETTE_FULL_W, CASSETTE_FULL_H)
     for rewound_wind, expected_shell_wind in ((0.06, "06%"), (0.74, "74%")):
         done_state = dataclasses.replace(_sample_cassette_state(mode="done"), wind_frac=rewound_wind)
@@ -3159,7 +3081,6 @@ def test_render_cassette_cavity_symmetry_done_progress_and_stopping_rpm() -> Non
         assert "░" not in prog_lines[1]
         assert expected_shell_wind in _canvas_region_text(scr, layout_full.deck)
 
-    # Stopping mode displays decelerating RPM proportional to recent_rate and 0000 below 0.05 u/s
     stopping_base = _sample_cassette_state(mode="stopping")
     observed_rpms: list[int] = []
     for rate in (5.0, 2.8, 1.0, 0.5, 0.05, 0.04, 0.0):
@@ -3173,7 +3094,6 @@ def test_render_cassette_cavity_symmetry_done_progress_and_stopping_rpm() -> Non
         assert match is not None
         observed_rpms.append(int(match.group(1)))
 
-    # Strictly decreasing across active braking rates, bounded below play RPM, and zero below 0.05
     active_rpms = observed_rpms[:5]
     assert active_rpms[0] < 112
     assert active_rpms[-1] > 0
@@ -3204,7 +3124,6 @@ def test_render_opening_boot_post_and_act2_retract(width: int, height: int) -> N
         tape_note="tape in · 14 inputs · Side A (13 read/curate) -> Side B (4 write/check)",
     )
 
-    # Phase 1 (progress=0.20): Boss Cabinet centered before lower bay extends
     solo, solo_rect = render_opening_boot(
         opening_scene.frame(opening_sc, opening_sc.end * 0.5),
         state,
@@ -3212,7 +3131,6 @@ def test_render_opening_boot_post_and_act2_retract(width: int, height: int) -> N
         height=height,
         progress=0.20,
     )
-    # Phase 2 (progress=0.47): unified lower cabinet rectangle is open and unfilled before POST fills
     unfilled, unfilled_rect = render_opening_boot(
         opening_scene.frame(opening_sc, None),
         state,
@@ -3220,7 +3138,6 @@ def test_render_opening_boot_post_and_act2_retract(width: int, height: int) -> N
         height=height,
         progress=0.47,
     )
-    # Phase 3 (progress=1.0): full POST + LOADING TAPE settled inside the unified cabinet
     settled, banner_rect = render_opening_boot(
         opening_scene.frame(opening_sc, None),
         state,
@@ -3261,7 +3178,6 @@ def test_render_opening_boot_post_and_act2_retract(width: int, height: int) -> N
     assert "8/8 OK" not in settled_txt
     assert "✓ ok" not in settled_txt
 
-    # Act 2 opening_to_cassette rolls up POST while keeping Boss Cabinet intact, then unfolds DECK in-place
     target = render_cassette(_sample_cassette_state(mode="play"), width=width, height=height)
     plan = opening_to_cassette_plan(width, height, banner_rect=banner_rect)
     early = run_transition(settled, target, 0.14, plan, ltr=True)
@@ -3314,7 +3230,6 @@ def test_cassette_magnetic_head_engaged_on_play_and_rec_only() -> None:
     assert "METAL IV" in rec_deck
     assert "REC BIAS" in rec_deck
 
-    # Active transport keys never fill their square with solid color; only border, text, and bar light up
     key_cases: tuple[tuple[TransportMode, int, int], ...] = (
         ("play", 0, pal.CYAN),
         ("rec", 2, pal.CORAL),
@@ -3384,7 +3299,6 @@ def test_cassette_fft_hybrid_oled_gradient_banner_vu_ticks_and_verify_footer() -
         assert "FFT-22" in full_txt
         assert "FFT-24" not in full_txt
 
-    # Active play/rec FFT window paints hybrid "▀" half-block OLED gradient cells (fg != bg)
     for mode in ("play", "rec"):
         scr = render_cassette(
             _sample_cassette_state(mode=mode), width=CASSETTE_FULL_W, height=CASSETTE_FULL_H
@@ -3398,7 +3312,6 @@ def test_cassette_fft_hybrid_oled_gradient_banner_vu_ticks_and_verify_footer() -
         assert half_blocks, f"expected hybrid '▀' OLED cells in FFT window for {mode}"
         assert any(fg != bg for fg, bg in half_blocks), f"expected vertical fg!=bg OLED gradient for {mode}"
 
-    # LEVELS panel renders logarithmic VU scale ticks (-20 .. +3) across full and min viewports
     for width, height in ((CASSETTE_MIN_W, CASSETTE_MIN_H), (CASSETTE_FULL_W, CASSETTE_FULL_H)):
         vp_layout = build_cassette_layout(width, height)
         scr = render_cassette(_sample_cassette_state(mode="play"), width=width, height=height)
@@ -3407,7 +3320,6 @@ def test_cassette_fft_hybrid_oled_gradient_banner_vu_ticks_and_verify_footer() -
         assert "+3" in levels_txt
         assert "dB" in levels_txt
 
-    # Settled footer displays `v verify` when can_verify_export=True and omits it when False
     done_verify = dataclasses.replace(
         _sample_cassette_state(mode="done"),
         can_show_rows=True,

@@ -126,21 +126,31 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._error(HTTPStatus.NOT_FOUND, f"no such path: {self.path}")
 
+    def _read_json_body(self) -> object:
+        raw_length = self.headers.get("Content-Length") or "0"
+        try:
+            length = int(raw_length)
+        except ValueError:
+            raise _RequestError(HTTPStatus.BAD_REQUEST, "invalid Content-Length") from None
+        if length < 0:
+            raise _RequestError(HTTPStatus.BAD_REQUEST, "invalid Content-Length")
+        body = self.rfile.read(length)
+        try:
+            return json.loads(body)
+        except ValueError:
+            raise _RequestError(HTTPStatus.BAD_REQUEST, "the body is not JSON") from None
+
     def do_POST(self) -> None:
         if self._route() != "/embeddings":
             self._error(HTTPStatus.NOT_FOUND, f"no such path: {self.path}")
             return
         try:
-            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            try:
-                request = json.loads(body)
-            except ValueError:
-                raise _RequestError(HTTPStatus.BAD_REQUEST, "the body is not JSON") from None
+            request = self._read_json_body()
             answer = self._server.embeddings(request)
         except _RequestError as error:
             self._error(error.status, str(error))
             return
-        except Exception as error:  # noqa: BLE001
+        except (RuntimeError, ValueError, OSError, MemoryError) as error:
             _log.exception("embedding failed")
             self._error(HTTPStatus.INTERNAL_SERVER_ERROR, f"embedding failed: {error}")
             return

@@ -84,6 +84,7 @@ class Runner:
         config_json: str = "{}",
         argv: Sequence[str] = (),
         on_progress: ProgressCallback | None = None,
+        event_sink: StageEventSink | None = None,
         sandbox: Sandbox | None = None,
     ) -> None:
         self._root = root
@@ -93,6 +94,7 @@ class Runner:
         self._config_json = config_json
         self._argv = tuple(argv)
         self._on_progress = on_progress
+        self._event_sink = event_sink
         self._sandbox = sandbox
 
     def run(
@@ -119,21 +121,14 @@ class Runner:
                     notified = True
                     self._notify_interrupt()
 
+            options = _RunOptions(retry_failed=retry_failed, limit=limit, ready=ready)
             reports: list[StageReport] = []
             try:
                 for stage in selected:
                     if interrupted.is_set():
                         notify_interrupt()
                         break
-                    stage_report = self._run_stage(
-                        stage,
-                        ctx,
-                        interrupted,
-                        notify_interrupt,
-                        retry_failed=retry_failed,
-                        limit=limit,
-                        ready=ready,
-                    )
+                    stage_report = self._run_stage(stage, ctx, notify_interrupt, options)
                     reports.append(stage_report)
                     if stage_report.tripped:
                         break
@@ -162,12 +157,12 @@ class Runner:
         return counts
 
     def _emit_event(self, event: StageEvent) -> None:
-        if isinstance(self._on_progress, StageEventSink):
-            self._on_progress.on_stage_event(event)
+        if self._event_sink is not None:
+            self._event_sink.on_stage_event(event)
 
     def _notify_interrupt(self) -> None:
-        if isinstance(self._on_progress, StageEventSink) and self._on_progress.on_interrupt():
-            self._on_progress.on_stage_event(StageEvent("interrupt_requested", stage=""))
+        if self._event_sink is not None and self._event_sink.claim_interrupt_notice():
+            self._event_sink.on_stage_event(StageEvent("interrupt_requested", stage=""))
             return
         with suppress(OSError):
             sys.stderr.write(_STOP_NOTICE)
@@ -185,28 +180,26 @@ class Runner:
         index = names.index(wanted)
         return self._stages[: index + 1] if until is not None else (self._stages[index],)
 
-    def _run_stage(  # noqa: PLR0913
+    def _run_stage(
         self,
         stage: Stage,
         ctx: StageContext,
-        interrupted: threading.Event,
         notify_interrupt: Callable[[], None],
-        *,
-        retry_failed: bool,
-        limit: int | None,
-        ready: Callable[[Stage], None] | None,
+        options: "_RunOptions",
     ) -> StageReport:
         clock = time.perf_counter()
-        tables = TableStore(self._root)
+        tables = ctx.tables
         batch = _Batch(tables, stage.name, ctx.run_id)
-        plan = self._plan(stage, ctx, tables, batch, retry_failed=retry_failed, limit=limit)
+        plan = self._plan(stage, ctx, retry_failed=options.retry_failed, limit=options.limit)
+        if plan.replays:
+            batch.replay(plan.replays)
         batch.flush()
         breaker = _Breaker(self._config.circuit_breaker, stage.name)
         executed = failed = transient = 0
 
         def stopping() -> bool:
             notify_interrupt()
-            return breaker.tripped or interrupted.is_set()
+            return breaker.tripped or ctx.stopping()
 
         if plan.todo and not stopping():
             if self._on_progress is not None:
@@ -221,8 +214,8 @@ class Runner:
                     skipped=plan.skipped,
                 )
             )
-            if ready is not None:
-                ready(stage)
+            if options.ready is not None:
+                options.ready(stage)
             if not stopping():
                 session = stage.executor.session
                 with session(ctx) if session is not None else nullcontext():
@@ -230,7 +223,7 @@ class Runner:
                         stage, ctx, plan, batch=batch, breaker=breaker, stopping=stopping
                     )
         notify_interrupt()
-        if limit is None and not interrupted.is_set() and not breaker.tripped:
+        if options.limit is None and not ctx.stopping() and not breaker.tripped:
             self._retract_orphans(stage, tables, plan.produced)
         duration = time.perf_counter() - clock
         self._emit_event(
@@ -292,16 +285,15 @@ class Runner:
                 batch.flush()
         return executed, failed, transient
 
-    def _plan(  # noqa: PLR0913
+    def _plan(
         self,
         stage: Stage,
         ctx: StageContext,
-        tables: TableStore,
-        batch: "_Batch",
         *,
         retry_failed: bool,
         limit: int | None,
     ) -> "_Plan":
+        tables = ctx.tables
         known = _Known.load(tables, stage.name)
         heads = {(head.entity, head.key): head.producer for head in tables.rows("heads", HeadRow)}
         plan = _Plan()
@@ -310,7 +302,7 @@ class Runner:
             if key in known.ok:
                 plan.cached += 1
                 plan.produced.update((spec.entity, spec.key) for spec in known.ok[key])
-                batch.replay(
+                plan.replays.extend(
                     spec for spec in known.ok[key] if heads.get((spec.entity, spec.key)) != spec.producer
                 )
             elif key in known.permanent and not retry_failed:
@@ -349,9 +341,17 @@ class Runner:
         TableStore(self._root).insert_if_absent("runs", [run])
 
 
+@dataclass(frozen=True, slots=True)
+class _RunOptions:
+    retry_failed: bool
+    limit: int | None
+    ready: Callable[[Stage], None] | None
+
+
 @dataclass(slots=True)
 class _Plan:
     todo: list[tuple[Unit, Digest]] = field(default_factory=list[tuple[Unit, Digest]])
+    replays: list[HeadSpec] = field(default_factory=list[HeadSpec])
     cached: int = 0
     skipped: int = 0
     produced: set[tuple[str, str]] = field(default_factory=set[tuple[str, str]])

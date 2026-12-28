@@ -1,5 +1,3 @@
-"""Structured stage and unit lifecycle events emitted by the pipeline runner."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -16,8 +14,6 @@ type StageEventKind = Literal[
 
 @dataclass(frozen=True, slots=True)
 class StageEvent:
-    """Immutable telemetry event emitted at stage, unit, and interrupt boundaries."""
-
     kind: StageEventKind
     stage: str
     done: int = 0
@@ -34,15 +30,9 @@ class StageEvent:
 
 @runtime_checkable
 class StageEventSink(Protocol):
-    """Optional structured event observer implemented alongside `ProgressCallback`."""
+    def on_stage_event(self, event: StageEvent) -> None: ...
 
-    def on_stage_event(self, event: StageEvent) -> None:
-        """Handle a structured pipeline lifecycle event."""
-        ...
-
-    def on_interrupt(self) -> bool:
-        """Report whether the sink handles graceful interrupt notice rendering."""
-        ...
+    def claim_interrupt_notice(self) -> bool: ...
 
 
 __all__ = [

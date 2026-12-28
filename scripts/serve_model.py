@@ -134,15 +134,19 @@ def stage(directory: Path, served: Served, *, root: Path = ROOT) -> tuple[Path, 
     if payload.exists():
         shutil.rmtree(payload)
     shutil.copytree(PAYLOAD, payload)
+    git = shutil.which("git")
+    tar = shutil.which("tar")
+    if git is None or tar is None:
+        raise RuntimeError("git and tar must be on PATH to stage the vLLM project")
     archive = subprocess.run(  # noqa: S603
-        ["git", "archive", "--format=tar", "HEAD", "--", *VLLM_PROJECT],  # noqa: S607
+        [git, "archive", "--format=tar", "HEAD", "--", *VLLM_PROJECT],
         cwd=root,
         capture_output=True,
         check=True,
     )
     unpacked = directory / "unpacked"
     unpacked.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["tar", "-x", "-C", str(unpacked)], input=archive.stdout, check=True)  # noqa: S603, S607
+    subprocess.run([tar, "-x", "-C", str(unpacked)], input=archive.stdout, check=True)  # noqa: S603
     shutil.copytree(unpacked / "sidecar" / "vllm", payload / "vllm")
     shutil.rmtree(unpacked)
     jobs = directory / "jobs"

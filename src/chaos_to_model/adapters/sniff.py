@@ -1,5 +1,3 @@
-# pyright: reportUnknownMemberType=false
-
 import zipfile
 from collections.abc import Callable
 from contextlib import suppress
@@ -8,8 +6,9 @@ from enum import StrEnum
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
-from xml.etree import ElementTree as ET
+from xml.etree.ElementTree import ParseError
 
+from defusedxml import DefusedXmlException, ElementTree
 from PIL import Image, UnidentifiedImageError
 
 from chaos_to_model.adapters.images import open_image
@@ -198,13 +197,13 @@ def _triage_epub(path: Path) -> TriageVerdict:
                     return _quarantine(QuarantineReason.DRM, f"content encrypted with {sorted(algorithms)}")
             if bad := archive.testzip():
                 return _quarantine(QuarantineReason.CORRUPT, f"bad CRC in {bad}")
-    except (zipfile.BadZipFile, OSError, ET.ParseError) as error:
+    except (zipfile.BadZipFile, OSError, ParseError, DefusedXmlException) as error:
         return _quarantine(QuarantineReason.CORRUPT, str(error))
     return TriageVerdict("accepted")
 
 
 def _encryption_algorithms(xml: bytes) -> set[str]:
-    root = ET.fromstring(xml)  # noqa: S314
+    root = ElementTree.fromstring(xml)
     return {
         element.attrib["Algorithm"]
         for element in root.iter()

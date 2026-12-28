@@ -175,7 +175,7 @@ def renderer_digest() -> str:
 
 
 def _maybe_abstain(  # noqa: PLR0913
-    builder: "_Builder",
+    builder: "SetBuilder",
     facts: PairFacts,
     pool: Mapping[tuple[str, str], list["_Passage"]],
     context_images: Mapping[str, tuple[str, ...]],
@@ -209,7 +209,7 @@ def build_sets(
     pairs: Sequence[PairFacts], profile: ExportProfile, export_step: Step, screening: Screening | None = None
 ) -> Sets:
     screening = screening or Screening()
-    builder = _Builder(profile, export_step)
+    builder = SetBuilder(profile, export_step)
     alt = _first_asked([facts for facts in pairs if facts.source == "alt"], builder.sets.alt_tally)
     pairs = _first_asked([facts for facts in pairs if facts.source == "own"], builder.sets.questions)
     pool = _pool(pairs)
@@ -219,11 +219,12 @@ def build_sets(
         _count_vetting(facts, builder.sets.vetting)
         builder.answer(facts)
         if facts.pair.short_answer is not None:
-            task = builder.exact(facts)
+            short_answer = facts.pair.short_answer
+            task = builder.exact(facts, short_answer)
             if task is not None and facts.partner is not None:
                 builder.sets.variation["no_single_passage"] += 1
             elif task is not None:
-                builder.variants(facts, task, _distractor(facts, pool))
+                builder.variants(facts, short_answer, task, _distractor(facts, pool))
         _maybe_abstain(
             builder,
             facts,
@@ -237,12 +238,12 @@ def build_sets(
 
 
 def _ask_alt(
-    builder: "_Builder", pairs: Sequence[PairFacts], pool: Mapping[tuple[str, str], list["_Passage"]]
+    builder: "SetBuilder", pairs: Sequence[PairFacts], pool: Mapping[tuple[str, str], list["_Passage"]]
 ) -> None:
     for facts in sorted(pairs, key=lambda facts: facts.pair.id):
         task = builder.alt(facts)
-        if task is not None:
-            builder.variants(facts, task, _distractor(facts, pool))
+        if task is not None and facts.pair.short_answer is not None:
+            builder.variants(facts, facts.pair.short_answer, task, _distractor(facts, pool))
 
 
 def _first_asked(pairs: Sequence[PairFacts], tally: Counter[str]) -> list[PairFacts]:
@@ -521,7 +522,7 @@ def _insertable(partner: str, answer: str) -> str | None:
     return None
 
 
-class _Builder:
+class SetBuilder:
     def __init__(self, profile: ExportProfile, export_step: Step) -> None:
         self.profile = profile
         self.export_step = export_step
@@ -539,20 +540,18 @@ class _Builder:
         system = rl_system(facts.verifier_type, multimodal=bool(facts.images))
         self._sft(facts, "answer", facts.prompt(), reply, *facts.passages, system=system)
 
-    def exact(self, facts: PairFacts) -> str | None:
-        pair = facts.pair
-        assert pair.short_answer is not None  # noqa: S101
+    def exact(self, facts: PairFacts, short_answer: str) -> str | None:
         has_images = bool(facts.images)
         system = rl_system(facts.verifier_type, multimodal=has_images)
         user = f"{facts.prompt()}\n\n{rl_instruction(facts.verifier_type, multimodal=has_images)}"
-        self._sft(facts, "short", user, pair.short_answer, *facts.passages, system=system)
+        self._sft(facts, "short", user, short_answer, *facts.passages, system=system)
         withheld = facts.withheld
         if withheld is not None and facts.document.split == "train" and SetKind.RL in self.profile.sets:
             self.sets.vetting[f"rl_{withheld}"] += 1
             return None
         content = self._rl(
             user,
-            pair.short_answer,
+            short_answer,
             system=system,
             images=facts.images,
             verifier_type=facts.verifier_type,
@@ -583,10 +582,8 @@ class _Builder:
         self.sets.alt_tally[split] += 1
         return row_id
 
-    def variants(self, facts: PairFacts, task: str, partner: _Passage | None) -> None:
+    def variants(self, facts: PairFacts, answer: str, task: str, partner: _Passage | None) -> None:
         pair, context = facts.pair, facts.context
-        answer = pair.short_answer
-        assert answer is not None  # noqa: S101
         own = (context, facts.document)
         is_bbox = facts.verifier_type == "bbox_iou"
         has_images = bool(facts.images)
@@ -743,7 +740,7 @@ class _Builder:
             if SetKind.PREFERENCE in self.profile.sets:
                 self.sets.vetting[f"preference_{reason}"] += 2
             return
-        self._preference(
+        self.add_preference(
             facts,
             "prefer_abstain",
             elsewhere,
@@ -755,7 +752,7 @@ class _Builder:
             images=partner_images,
         )
         here = _user(facts.context.text, pair.question)
-        self._preference(
+        self.add_preference(
             facts,
             "prefer_answer",
             here,
@@ -926,7 +923,7 @@ class _Builder:
                 content["images"] = list(attached)
         self._add(SetKind.SFT, variant, content, facts, *passages)
 
-    def _preference(  # noqa: PLR0913
+    def add_preference(  # noqa: PLR0913
         self,
         facts: PairFacts,
         variant: str,
@@ -1057,7 +1054,7 @@ def _normalize_row(
     return updated
 
 
-def _message(role: str, content: Any) -> Message:  # noqa: ANN401
+def _message(role: str, content: str | Sequence[Mapping[str, Any]]) -> Message:
     return {"role": role, "content": content}
 
 

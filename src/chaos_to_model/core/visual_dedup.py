@@ -7,12 +7,10 @@ type VisualReason = Literal["visual_exact", "visual_near"]
 
 
 def phash_hamming(left: str, right: str) -> int:
-    """Bitwise Hamming distance between two 64-bit hex perceptual hashes."""
     return (int(left, 16) ^ int(right, 16)).bit_count()
 
 
 def boilerplate_assets(asset_docs: Mapping[str, frozenset[str]], *, min_works: int = 3) -> frozenset[str]:
-    """Return asset SHA-256 digests appearing across at least min_works distinct documents."""
     if min_works <= 0:
         return frozenset()
     return frozenset(digest for digest, docs in asset_docs.items() if len(docs) >= min_works)
@@ -26,7 +24,6 @@ def visual_document_links(
     min_shared_ratio: float = 0.5,
     work_of: Mapping[str, str] | None = None,
 ) -> list[tuple[str, str, VisualReason, float]]:
-    """Link documents sharing exact non-boilerplate assets or near-duplicate pHash assets."""
     if len(doc_assets) < 2:  # noqa: PLR2004
         return []
     work_digests: defaultdict[str, set[str]] = defaultdict(set)
@@ -103,7 +100,6 @@ def _pair_match(
 def embedding_duplicate_pairs(
     vectors: Mapping[str, Sequence[float]], *, threshold: float = 0.92
 ) -> list[tuple[str, str, float]]:
-    """Find pairs with cosine similarity >= threshold (SSCD, EmbeddingGemma 2, SigLIP 2)."""
     keys = sorted(vectors)
     normed: dict[str, tuple[float, ...]] = {}
     for key in keys:

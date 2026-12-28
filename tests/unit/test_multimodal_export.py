@@ -1,14 +1,12 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false, reportPrivateUsage=false
-
 import io
 import json
 from dataclasses import replace
 from pathlib import Path
+from typing import Any, cast
 
 import mlcroissant as mlc
 import pyarrow as pa
 import pyarrow.json as paj
-import pyarrow.parquet as pq
 import pytest
 from PIL import Image
 
@@ -22,6 +20,7 @@ from chaos_to_model.config import (
     QaRecipe,
     Recipe,
     SolveRecipe,
+    Trainer,
     VisualGroundRecipe,
     VisualSolveRecipe,
     WorkspaceConfig,
@@ -32,7 +31,7 @@ from chaos_to_model.core.multimodal import AssetRole, asset_segment, text_segmen
 from chaos_to_model.core.proxy import compare_arms, family_warning, model_family, multimodal_delta
 from chaos_to_model.core.synthesis import SetKind, refuses
 from chaos_to_model.export import scoring, verifier
-from chaos_to_model.export.bundle import Exporter, _recipe, _write_decontamination
+from chaos_to_model.export.bundle import Exporter, recipe_summary, write_decontamination
 from chaos_to_model.export.cards import croissant, dataset_card, disclosure
 from chaos_to_model.export.decontamination import (
     Decontamination,
@@ -58,7 +57,7 @@ from chaos_to_model.export.sets import (
     rl_system,
 )
 from chaos_to_model.export.shards import shard_plan, write_shards
-from chaos_to_model.proxy import _conversation, _question, _said, score_multimodal_reply
+from chaos_to_model.proxy import conversation, question_from_row, said_texts, score_multimodal_reply
 from chaos_to_model.proxy import parts as proxy_parts
 from chaos_to_model.store.cas import ObjectStore
 from chaos_to_model.store.rows import (
@@ -77,6 +76,7 @@ from chaos_to_model.store.tables import TableStore
 from chaos_to_model.store.views import connect
 from tests import factories
 from tests.curation import Seed, curate, native, seed_workspace
+from tests.typed import as_dict, as_list, parquet_schema, schema_fields
 from tests.unit.test_cards import CC_BY, PUBLIC_DOMAIN, summary
 from tests.unit.test_sets import OTHER, PASSAGE, built, facts
 
@@ -151,7 +151,7 @@ def test_write_shards_plans_by_image_bytes_and_attaches_hf_metadata(tmp_path: Pa
     assert len(planned) == 2
     shards = write_shards(tmp_path, [r1, r2], shard_rows=10, shard_bytes=1 << 20)
     assert len(shards) == 1
-    schema = pq.read_schema(tmp_path / shards[0].path)
+    schema = parquet_schema(tmp_path / shards[0].path)
     assert b"huggingface" in (schema.metadata or {})
     hf_meta = json.loads(schema.metadata[b"huggingface"].decode("utf-8"))
     assert hf_meta["info"]["features"]["images"]["feature"]["_type"] == "Image"
@@ -160,7 +160,7 @@ def test_write_shards_plans_by_image_bytes_and_attaches_hf_metadata(tmp_path: Pa
         pa.list_(pa.struct([pa.field("bytes", pa.binary()), pa.field("path", pa.string())])),
         nullable=True,
     )
-    assert schema.field("images") == expected_images
+    assert {field.name: field for field in schema_fields(schema)}["images"] == expected_images
 
 
 def test_croissant_card_and_disclosure_handle_multimodal_images(tmp_path: Path) -> None:
@@ -184,23 +184,22 @@ def test_croissant_card_and_disclosure_handle_multimodal_images(tmp_path: Path) 
     assert ds.metadata.ctx.issues.errors == set()
     assert ds.metadata.ctx.issues.warnings == set()
     rows = {row["corpus/split"]: row for row in ds.records("corpus")}
-    decoded = rows[b"train"]["corpus/images"]
-    assert isinstance(decoded, list)
+    decoded = as_list(rows[b"train"]["corpus/images"])
     assert len(decoded) == 1
     assert decoded[0].size == (16, 16)
     assert rows[b"test"]["corpus/images"] is None
 
     card = dataset_card(facts_summary)
     assert "- image-text-to-text\n" in card
-    art53: dict[str, object] = disclosure(facts_summary)["eu_ai_act_article_53_1_d"]  # type: ignore[assignment]
-    general: dict[str, object] = art53["1. General information"]  # type: ignore[assignment]
-    info: dict[str, object] = general["1.3 Modalities, overall training data size and other characteristics"]  # type: ignore[assignment]
+    art53 = as_dict(disclosure(facts_summary))["eu_ai_act_article_53_1_d"]
+    general = art53["1. General information"]
+    info = general["1.3 Modalities, overall training data size and other characteristics"]
     assert info["modalities"] == ["text", "image"]
     assert info["images"] == 1
 
 
 @pytest.mark.parametrize("trainer", ["trl", "mlx-vlm", "verl", "openai"])
-def test_multimodal_set_renderers_and_visual_decontamination(trainer: str) -> None:
+def test_multimodal_set_renderers_and_visual_decontamination(trainer: Trainer) -> None:
     shared_sha = "a" * 64
     other_sha = "b" * 64
     train_clean = replace(
@@ -221,7 +220,7 @@ def test_multimodal_set_renderers_and_visual_decontamination(trainer: str) -> No
         images=("assets/a.png",),
         visual_assets=(VisualAsset(asset_sha256=shared_sha, phash="ffffffffffffffff"),),
     )
-    profile = ExportProfile(trainer=trainer, abstain_share=0.0)  # type: ignore[arg-type]
+    profile = ExportProfile(trainer=trainer, abstain_share=0.0)
     sets = build_sets([train_clean, train_leaking, held_out], profile, factories.step("export"))
     assert sets.decontamination is not None
     assert sets.decontamination.visual is not None
@@ -265,7 +264,6 @@ def test_multimodal_verifiers_and_scoring() -> None:
         "[0.0, 0.0, 1.5, 1.5]",
         "[0.0, 0.0, 1500.0, 1500.0]",
     ):
-        assert verifier._parse_box(bad_box) is None, bad_box
         assert verifier.score_bbox_iou(bad_box, "[0.0, 0.0, 0.5, 0.5]") == 0.0, bad_box
 
     assert verifier.score_anls("Pamphlets", "Pamphlet") > 0.8
@@ -382,14 +380,14 @@ def test_multimodal_proxy_stats_student_helpers_and_refusals(tmp_path: Path) -> 
         ],
         "answer": "Hello",
     }
-    conv = _conversation(mm_row, trl=False)
-    assert _said(conv[1]) == ["Hello.", "What?"]
-    rl_row = {
+    conv = conversation(mm_row, trl=False)
+    assert said_texts(conv[1]) == ["Hello.", "What?"]
+    rl_row: dict[str, Any] = {
         "id": "r" * 64,
         "messages": conv[:2],
         "answer": "Hello",
     }
-    q = _question(rl_row, {"qa_ids": ["q1"], "work_ids": ["w1"], "split": "test"}, trl=False)
+    q = question_from_row(rl_row, {"qa_ids": ["q1"], "work_ids": ["w1"], "split": "test"}, trl=False)
     assert q.question == "What?"
 
 
@@ -407,7 +405,8 @@ def _text_block(text: str) -> list[dict[str, str]]:
 
 def _has_image_part(content: object) -> bool:
     return isinstance(content, list) and any(
-        isinstance(part, dict) and part.get("type") in ("image", "image_url") for part in content
+        isinstance(part, dict) and cast("dict[str, Any]", part).get("type") in ("image", "image_url")
+        for part in cast("list[object]", content)
     )
 
 
@@ -667,8 +666,8 @@ def test_recipe_summary_preserves_multimodal_kinds_and_decontamination_counts_vi
 ) -> None:
     vs_pair = factories.qa_pair_row().model_copy(update={"recipe": "visual_solve"})
     alt_pair = factories.qa_pair_row().model_copy(update={"recipe": "questions.research"})
-    assert _recipe("visual_solve", [vs_pair], {"visual_solve": "visual_solve"}).kind == "visual_solve"
-    assert _recipe("questions.research", [alt_pair], {"visual_solve": "visual_solve"}).kind == "qa"
+    assert recipe_summary("visual_solve", [vs_pair], {"visual_solve": "visual_solve"}).kind == "visual_solve"
+    assert recipe_summary("questions.research", [alt_pair], {"visual_solve": "visual_solve"}).kind == "qa"
 
     sets_obj = Sets(
         decontamination=Decontamination(
@@ -683,7 +682,7 @@ def test_recipe_summary_preserves_multimodal_kinds_and_decontamination_counts_vi
             ),
         )
     )
-    decontam_file = _write_decontamination(tmp_path, sets_obj)
+    decontam_file = write_decontamination(tmp_path, sets_obj)
     assert decontam_file is not None
     assert decontam_file.rows == 1
 
@@ -1059,7 +1058,7 @@ def _seed_mixed_corpus_with_figures(tmp_path: Path) -> tuple[Path, str]:
 
 @pytest.mark.parametrize("trainer", ["trl", "verl", "mlx", "mlx-vlm", "openai"])
 def test_all_five_trainers_export_arrow_safe_jsonl_and_gate_text_only_assets(
-    tmp_path: Path, trainer: str
+    tmp_path: Path, trainer: Trainer
 ) -> None:
     root, asset_sha = _seed_mixed_corpus_with_figures(tmp_path)
     rights = WorkspaceConfig().exports["research"].rights
@@ -1071,12 +1070,11 @@ def test_all_five_trainers_export_arrow_safe_jsonl_and_gate_text_only_assets(
         "interleaved_qa": InterleavedQaRecipe(),
     }
 
-    # 1. Pure text-only export (zero vision recipes) on a corpus containing embedded PDF figures
     text_profile = ExportProfile(
         rights=rights,
         sensitivity=sensitivity,
         recipes=("qa", "bridge", "solve"),
-        trainer=trainer,  # type: ignore[arg-type]
+        trainer=trainer,
         sign=False,
         judge=False,
         abstain_share=1.0,
@@ -1098,12 +1096,11 @@ def test_all_five_trainers_export_arrow_safe_jsonl_and_gate_text_only_assets(
             assert "images" not in row
             assert MULTIMODAL_SYSTEM not in line
 
-    # 2. Mixed text + multimodal export (interleaved_qa enabled) across all 5 trainers
     mixed_profile = ExportProfile(
         rights=rights,
         sensitivity=sensitivity,
         recipes=("qa", "bridge", "solve", "interleaved_qa"),
-        trainer=trainer,  # type: ignore[arg-type]
+        trainer=trainer,
         sign=False,
         judge=False,
         abstain_share=1.0,

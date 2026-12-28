@@ -2,6 +2,7 @@ import json
 from collections.abc import Mapping, Sequence
 from http import HTTPStatus
 from pathlib import Path
+from typing import TypedDict, Unpack
 
 import pytest
 from scripts import audit_advisories
@@ -118,8 +119,20 @@ def osv_record(  # noqa: PLR0913
     }
 
 
-def record(identifier: str, **fields: object) -> Record:
-    return Record.model_validate(osv_record(identifier, **fields))  # pyright: ignore[reportArgumentType]
+class _OsvFields(TypedDict, total=False):
+    package: str
+    aliases: Sequence[str]
+    severity: str | None
+    fixed: Sequence[str]
+    summary: str
+    span: str
+    withdrawn: str | None
+    events: Sequence[Mapping[str, str]] | None
+    versions: Sequence[str]
+
+
+def record(identifier: str, **fields: Unpack[_OsvFields]) -> Record:
+    return Record.model_validate(osv_record(identifier, **fields))
 
 
 def advisory(severity: str, *spans: Span) -> Advisory:

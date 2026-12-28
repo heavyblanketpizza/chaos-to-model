@@ -1,14 +1,12 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import json
 import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import mlcroissant as mlc
 import numpy as np
 import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 
 from chaos_to_model.adapters.signing import generate_key, key_fingerprint, public_key_path
@@ -31,6 +29,7 @@ from tests import corpus, factories
 from tests.curation import Seed, assert_rights, curate, native, paginated, reparse, seed_workspace
 from tests.factories import NOW
 from tests.pipeline.helpers import inline, run
+from tests.typed import as_dict, as_list, insert_lance, parquet_rows
 
 BOILERPLATE = "This text is distributed by the Example Archive. Visit the archive for more works like it."
 CHAPTER_ONE = " ".join(f"The press in town {i} printed {i * 3} pamphlets that week." for i in range(12))
@@ -112,16 +111,16 @@ def names(template: tuple[Path, dict[str, str]]) -> dict[str, str]:
     return template[1]
 
 
-def rows(result: ExportResult, doc: str | None = None) -> list[dict[str, object]]:
+def rows(result: ExportResult, doc: str | None = None) -> list[dict[str, Any]]:
     return [
         row
         for path in sorted((result.path / "data").glob("*.parquet"))
-        for row in pq.read_table(path).to_pylist()
+        for row in parquet_rows(path)
         if doc is None or row["doc_sha256"] == doc
     ]
 
 
-def manifest(result: ExportResult) -> dict[str, object]:
+def manifest(result: ExportResult) -> dict[str, Any]:
     return json.loads((result.path / "manifest.json").read_text())
 
 
@@ -131,7 +130,7 @@ def test_export_respects_rights_sensitivity_and_optouts(
     result = Exporter(root, settings).export("public")
     assert {row["doc_sha256"] for row in rows(result)} == {names["book.epub"], names["essay"], names["notes"]}
     assert (result.documents, result.works, result.signed, result.unchanged) == (3, 3, True, False)
-    assert manifest(result)["summary"]["excluded"] == {  # type: ignore[index]
+    assert manifest(result)["summary"]["excluded"] == {
         "duplicate": 1,
         "opted_out": 1,
         "rights:unknown": 1,
@@ -144,14 +143,13 @@ def test_front_toc_index_and_boilerplate_are_dropped_but_headers_kept(
 ) -> None:
     result = Exporter(root, settings).export("public")
     [book] = rows(result, names["book.epub"])
-    spans = book["section_spans"]
-    assert isinstance(spans, list)
+    spans = as_list(book["section_spans"])
     assert [span["title"] for span in spans if span["depth"] == 0] == ["Chapter One", "Chapter Two"]
     text = "\n\n".join(str(row["text"]) for row in rows(result))
     assert str(book["text"]).startswith(f"Chapter One\n\n{CHAPTER_ONE}")
     for gone in ("Copyright", "Contents", "presses, 1", BOILERPLATE):
         assert gone not in text
-    dropped = manifest(result)["summary"]["dropped_blocks"]  # type: ignore[index]
+    dropped = manifest(result)["summary"]["dropped_blocks"]
     assert dropped == {"boilerplate": 3, "section:front": 2, "section:index": 2, "section:toc": 2}
 
 
@@ -161,10 +159,10 @@ def test_redacted_kinds_leave_no_detector_hits(
     result = Exporter(root, settings).export("public")
     [essay] = rows(result, names["essay"])
     assert "Write to [EMAIL] or call [PHONE] with corrections." in str(essay["text"])
-    assert essay["flags"]["redactions"] == 2  # type: ignore[index]
+    assert essay["flags"]["redactions"] == 2
     for row in rows(result):
         assert detect(str(row["text"]), settings.pii.phone_regions) == []
-    assert manifest(result)["summary"]["redactions"] == {"email": 1, "phone": 1}  # type: ignore[index]
+    assert manifest(result)["summary"]["redactions"] == {"email": 1, "phone": 1}
 
 
 def test_reexport_is_unchanged_and_deterministic(root: Path, settings: WorkspaceConfig) -> None:
@@ -201,10 +199,10 @@ def test_lineage_sources_exist_in_the_store(root: Path, settings: WorkspaceConfi
     objects = ObjectStore(root)
     for row in rows(Exporter(root, settings).export("public")):
         lineage = row["lineage"]
-        sources = {source["doc_sha256"] for source in lineage["sources"]}  # type: ignore[index]
+        sources = {source["doc_sha256"] for source in lineage["sources"]}
         assert sources == {row["doc_sha256"]}
         assert all(objects.exists(str(doc)) for doc in sources)
-        assert lineage["steps"][-1]["op"] == "export"  # type: ignore[index]
+        assert lineage["steps"][-1]["op"] == "export"
 
 
 def test_the_croissant_card_of_a_real_export_validates(root: Path, settings: WorkspaceConfig) -> None:
@@ -312,8 +310,8 @@ def test_documents_too_short_for_a_row_are_excluded_documents_not_dropped_blocks
     long_rows = settings.model_copy(update={"exports": {"long": ExportProfile(min_chars=1_000)}})
     result = Exporter(root, long_rows).export("long")
     summary = manifest(result)["summary"]
-    assert summary["excluded"]["too_short"] == 1  # type: ignore[index]
-    assert "short_document" not in summary["dropped_blocks"]  # type: ignore[operator]
+    assert summary["excluded"]["too_short"] == 1
+    assert "short_document" not in summary["dropped_blocks"]
     assert names["notes"] not in {row["doc_sha256"] for row in rows(result)}
 
 
@@ -388,7 +386,7 @@ def test_a_recomposed_document_waits_for_its_annotators(
         "current_catalog",
         "current_works",
     ):
-        assert connection.execute(f"select count(*) from {view}").fetchone() == (0,), view  # noqa: S608
+        assert connection.table(view).aggregate("count(*)").fetchone() == (0,), view
     selection = select_documents(connection, settings.exports["public"])
     assert (selection.chosen, selection.excluded) == ((), {"uncurated": 1})
     assert curate(root, settings).exit_code == 0
@@ -417,8 +415,7 @@ def test_section_unit_rows_equal_slices_of_the_document_row(
     config = settings.model_copy(update={"exports": {**settings.exports, "chapters": chapters}})
     [whole] = rows(Exporter(root, config).export("public"), names["book.epub"])
     parts = rows(Exporter(root, config).export("chapters"), names["book.epub"])
-    text, spans = str(whole["text"]), whole["section_spans"]
-    assert isinstance(spans, list)
+    text, spans = str(whole["text"]), as_list(whole["section_spans"])
     starts = [span["start"] for span in spans if span["depth"] == 0]
     bounds = zip(starts, [*starts[1:], len(text)], strict=True)
     assert [row["text"] for row in parts] == [text[a:b].removesuffix("\n\n") for a, b in bounds]
@@ -428,12 +425,12 @@ def test_section_unit_rows_equal_slices_of_the_document_row(
 def test_the_manifest_states_the_conventions(root: Path, settings: WorkspaceConfig) -> None:
     written = manifest(Exporter(root, settings).export("public"))
     assert written["format"] == "chaos-to-model/export/5"
-    conventions = written["summary"]["conventions"]  # type: ignore[index]
+    conventions = written["summary"]["conventions"]
     tokenizer = load_tokenizer("o200k_base")
     assert conventions == {
         "export_version": 8,
         "offsets": "codepoint",
-        "char_span": conventions["char_span"],  # type: ignore[index]
+        "char_span": conventions["char_span"],
         "bbox_unit": "pt",
         "coord_origin": "TOPLEFT",
         "rotation": "displayed",
@@ -443,7 +440,7 @@ def test_the_manifest_states_the_conventions(root: Path, settings: WorkspaceConf
         "aipref_vocabulary": AIPREF_VOCABULARY,
         "metadata_issued": METADATA_ISSUED,
     }
-    assert "code points" in str(conventions["char_span"])  # type: ignore[index]
+    assert "code points" in str(conventions["char_span"])
 
 
 def test_token_counts_match_a_fresh_count(root: Path, settings: WorkspaceConfig) -> None:
@@ -464,13 +461,13 @@ def test_token_shards_hold_their_parquet_shards_rows_in_order(root: Path, settin
     for shard in shards:
         ids = np.fromfile(result.path / "tokens" / f"{shard.stem}.bin", dtype="<u4")
         start = 0
-        for row in pq.read_table(shard).to_pylist():
+        for row in parquet_rows(shard):
             end = start + row["token_count"]
             assert ids[start:end].tolist() == tokenizer.encode(row["text"])
             assert ids[end] == tokenizer.end_of_text
             start = end + 1
         assert start == len(ids)
-    assert sum(result.tokens.values()) == sum(row["token_count"] + 1 for row in rows(result))  # type: ignore[operator]
+    assert sum(result.tokens.values()) == sum(row["token_count"] + 1 for row in rows(result))
     assert Exporter(root, tokens).export("public").unchanged
     Exporter(root, tokens).verify(result.path)
     assert mlc.Dataset(jsonld=str(result.path / "croissant.json")).metadata.ctx.issues.errors == set()
@@ -481,16 +478,16 @@ def test_rights_and_opt_out_evidence_travel_with_every_row(
 ) -> None:
     by_doc = {row["doc_sha256"]: row for row in rows(Exporter(root, settings).export("public"))}
     book, essay = by_doc[names["book.epub"]], by_doc[names["essay"]]
-    assert book["rights"]["acquisition"] == {"method": "purchase", "detail": "bought", "path": None}  # type: ignore[index]
+    assert book["rights"]["acquisition"] == {"method": "purchase", "detail": "bought", "path": None}
     assert book["identifiers"] == [{"scheme": "isbn", "value": "9783161484100"}]
     assert (book["work_size"], book["near_duplicate_count"]) == (2, 1)
-    assert essay["rights"]["status"] == "open-license"  # type: ignore[index]
-    assert essay["rights"]["license"] == "CC-BY-4.0"  # type: ignore[index]
+    assert essay["rights"]["status"] == "open-license"
+    assert essay["rights"]["license"] == "CC-BY-4.0"
     for row in by_doc.values():
-        opt_out = row["rights"]["opt_out"]  # type: ignore[index]
-        assert opt_out["reserved"] is False  # type: ignore[index]
-        assert opt_out["aipref"]["vocabulary"] == AIPREF_VOCABULARY  # type: ignore[index]
-        assert opt_out["aipref"]["train_ai"] != "n"  # type: ignore[index]
+        opt_out = row["rights"]["opt_out"]
+        assert opt_out["reserved"] is False
+        assert opt_out["aipref"]["vocabulary"] == AIPREF_VOCABULARY
+        assert opt_out["aipref"]["train_ai"] != "n"
         assert row["synthesis"] is None
 
 
@@ -507,10 +504,12 @@ def test_a_legacy_purchased_copy_exports_as_unknown_bought(
         "acquisition_method": None,
         "asserted_at": datetime.now(UTC),
     }
-    tables.dataset("rights").insert(pa.Table.from_pylist([legacy], schema=tables.dataset("rights").schema))
+    insert_lance(
+        tables.dataset("rights"), pa.Table.from_pylist([legacy], schema=tables.dataset("rights").schema)
+    )
     [row] = rows(Exporter(root, settings).export("research"), names["unknown"])
-    assert row["rights"]["status"] == "unknown"  # type: ignore[index]
-    assert row["rights"]["acquisition"] == {"method": "purchase", "detail": "receipt:7", "path": None}  # type: ignore[index]
+    assert row["rights"]["status"] == "unknown"
+    assert row["rights"]["acquisition"] == {"method": "purchase", "detail": "receipt:7", "path": None}
     first, again = Exporter(root, settings).export("research"), Exporter(root, settings).export("research")
     assert (again.export_id, again.unchanged) == (first.export_id, True)
 
@@ -539,14 +538,13 @@ def test_every_paged_source_carries_its_frame(tmp_path: Path, settings: Workspac
     lenient = settings.exports["public"].model_copy(update={"min_chars": 0})
     config = settings.model_copy(update={"exports": {"public": lenient}})
     [row] = rows(Exporter(root, config).export("public"))
-    sources = row["lineage"]["sources"]  # type: ignore[index]
-    paged = [source for source in sources if source["page"] is not None]  # type: ignore[union-attr]
+    sources = row["lineage"]["sources"]
+    paged = [source for source in sources if source["page"] is not None]
     assert paged
-    assert {(source["page"], source["frame"]["page_rotation"]) for source in paged} == {(1, 0), (2, 90)}  # type: ignore[index]
-    assert {source["frame"]["coord_origin"] for source in paged} == {"TOPLEFT"}  # type: ignore[index]
-    assert {source["frame"]["render_dpi"] for source in paged} == {216.0}  # type: ignore[index]
-    text, page_ends = str(row["text"]), row["page_ends"]
-    assert isinstance(page_ends, list)
+    assert {(source["page"], source["frame"]["page_rotation"]) for source in paged} == {(1, 0), (2, 90)}
+    assert {source["frame"]["coord_origin"] for source in paged} == {"TOPLEFT"}
+    assert {source["frame"]["render_dpi"] for source in paged} == {216.0}
+    text, page_ends = str(row["text"]), as_list(row["page_ends"])
     assert [(end["page"], end["end"]) for end in page_ends] == [(1, text.index("A second")), (2, len(text))]
 
 
@@ -564,7 +562,7 @@ def test_personal_data_in_headings_is_redacted_in_span_titles(
     assert_rights(root, names["letters"], RightsStatus.OPEN_LICENSE, "CC-BY-4.0")
     assert curate(root, settings).exit_code == 0
     [row] = rows(Exporter(root, settings).export("research"))
-    titles = [span["title"] for span in row["section_spans"]]  # type: ignore[union-attr, index]
+    titles = [span["title"] for span in row["section_spans"]]
     assert titles == ["Write to [EMAIL]", "Or call [PHONE]"]
     for title in titles:
         assert detect(str(title), settings.pii.phone_regions) == []
@@ -641,9 +639,9 @@ def test_a_destroyed_copy_is_never_exported_and_its_work_falls_to_another_editio
     result = Exporter(root, settings).export("public")
     found = {row["doc_sha256"]: row for row in rows(result)}
     assert epub not in found
-    assert found[pdf]["rights"]["acquisition"]["path"] == "lawful-scan"  # type: ignore[index]
-    assert found[names["essay"]]["rights"]["use_profile"] == "research"  # type: ignore[index]
-    assert manifest(result)["summary"]["excluded"]["destroyed"] == 1  # type: ignore[index]
+    assert found[pdf]["rights"]["acquisition"]["path"] == "lawful-scan"
+    assert found[names["essay"]]["rights"]["use_profile"] == "research"
+    assert manifest(result)["summary"]["excluded"]["destroyed"] == 1
     card = json.loads((result.path / "croissant.json").read_text())
     [permission] = card["odrl:hasPolicy"]["odrl:permission"]
     assert permission["odrl:constraint"]["odrl:rightOperand"] == "research"
@@ -700,7 +698,7 @@ def test_rows_carry_metadata_with_sources(
         "sources": {"title": None, "creators": None, "publisher": "human", "issued": None},
         "described_by": None,
     }
-    assert manifest(result)["summary"]["metadata"] == {  # type: ignore[index]
+    assert manifest(result)["summary"]["metadata"] == {
         "described_rows": 1,
         "described_documents": 1,
         "models": ["qwen3.8-27b@unpinned"],
@@ -721,11 +719,10 @@ def test_metadata_with_phone_dropped(tmp_path: Path, settings: WorkspaceConfig) 
     assert curate(root, settings).exit_code == 0
     result = Exporter(root, settings).export("research")
     [row] = rows(result)
-    assert row["flags"]["sensitivity"] == "personal"  # type: ignore[index]
-    metadata = row["metadata"]
-    assert isinstance(metadata, dict)
+    assert row["flags"]["sensitivity"] == "personal"
+    metadata = as_dict(row["metadata"])
     assert (metadata["title"], metadata["sources"]["title"]) == (None, None)
-    assert manifest(result)["summary"]["metadata"]["dropped"] == 1  # type: ignore[index]
+    assert manifest(result)["summary"]["metadata"]["dropped"] == 1
     names = [creator["name"] for creator in metadata["creators"]]
     for value in (metadata["title"], metadata["publisher"], *names):
         assert value is None or detect(value, settings.pii.phone_regions) == []
@@ -746,19 +743,17 @@ def test_reexport_byte_identical(
 
     assert files(first.path) == files(again.path)
     assert again.export_id == first.export_id
-    assert any(row["metadata"]["described_by"] for row in rows(first))  # type: ignore[index]
+    assert any(row["metadata"]["described_by"] for row in rows(first))
 
 
 def test_nothing_selected_omits_zero_duplicate_and_prints_actionable_hints(
     tmp_path: Path, settings: WorkspaceConfig
 ) -> None:
-    # 1. Empty workspace -> "no documents" hint
     empty_ws = tmp_path / "empty_ws"
     seed_workspace(empty_ws, {})
     with pytest.raises(ConfigError, match=r"no documents; check the input folder.*`c2m status`"):
         Exporter(empty_ws, settings).export("public")
 
-    # 2. Only rights:unknown documents -> c2m rights set hint, no "0 duplicate"
     unknown_ws = tmp_path / "unknown_ws"
     seed_workspace(unknown_ws, {"doc": Seed(UNKNOWN)})
     assert curate(unknown_ws, settings).exit_code == 0
@@ -768,7 +763,6 @@ def test_nothing_selected_omits_zero_duplicate_and_prints_actionable_hints(
     assert "1 rights:unknown" in str(exc_rights.value)
     assert "c2m rights set DOC --status ... --evidence ..." in str(exc_rights.value)
 
-    # 3. Only too_short documents -> min_chars hint, no "0 duplicate"
     short_ws = tmp_path / "short_ws"
     doc = seed_workspace(short_ws, {"tiny": Seed(native("Too short text."))})["tiny"]
     assert_rights(short_ws, doc, RightsStatus.PUBLIC_DOMAIN)

@@ -1,5 +1,3 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import functools
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass

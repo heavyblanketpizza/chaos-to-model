@@ -44,6 +44,7 @@ _STEP = Step(op="escalate", op_version=1, tool="seed@0", model=None, config_sha2
 
 def _read_by_a_vlm(root: Path, doc: str) -> None:
     con = Workspace.open(root).sql("select id from base_parses where doc_sha256 = ?", [doc])
+    assert con is not None
     [(base_id,)] = con.fetchall()
     source = SourceRef(doc_sha256=doc, page=1, bbox_precision="page")
     lineage = Lineage(sources=(source,), steps=(_STEP,))

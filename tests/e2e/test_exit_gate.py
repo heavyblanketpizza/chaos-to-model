@@ -12,6 +12,7 @@ from tests.corpus import PARSED, build_corpus
 from tests.pipeline.helpers import executed
 from tests.stub_pages import PagesStub
 from tests.stub_vlm import StubServer
+from tests.typed import sql_relation
 
 pytestmark = pytest.mark.docling
 
@@ -51,10 +52,11 @@ def gate(tmp_path_factory: pytest.TempPathFactory, server: StubServer, pages: Pa
 def test_gate_1_every_file_in_exactly_one_terminal_state(gate: Gate) -> None:
     workspace, inbox, manifest = gate
     states: dict[str, str] = {}
-    for path, verdict, reason, parsed in workspace.sql(
+    for path, verdict, reason, parsed in sql_relation(
+        workspace,
         "select f.path, d.triage.verdict, d.triage.reason, "
         "exists (select 1 from base_parses p where p.doc_sha256 = d.doc_sha256) "
-        "from t_files f join current_documents d using (doc_sha256)"
+        "from t_files f join current_documents d using (doc_sha256)",
     ).fetchall():
         states[Path(path).name] = PARSED if verdict == "accepted" and parsed else f"quarantined:{reason}"
     assert states == manifest
@@ -70,14 +72,17 @@ def test_gate_2_immediate_rerun_executes_nothing(gate: Gate) -> None:
 def test_gate_4_every_element_traces_to_an_original(gate: Gate) -> None:
     workspace, _, _ = gate
     objects = ObjectStore(workspace.root)
-    sources = workspace.sql("select distinct lineage.sources[1].doc_sha256 from resolved_elements").fetchall()
+    sources = sql_relation(
+        workspace, "select distinct lineage.sources[1].doc_sha256 from resolved_elements"
+    ).fetchall()
     assert sources
     assert all(objects.exists(str(doc)) for (doc,) in sources)
-    imprecise = workspace.sql(
+    imprecise = sql_relation(
+        workspace,
         "select count(*) from resolved_elements e join current_parses p on p.id = e.parse_id "
         "join current_documents d on d.doc_sha256 = e.doc_sha256 "
         "where d.media_type = 'pdf' and p.route in ('standard', 'standard_force_ocr') "
-        "and e.bbox_precision <> 'element'"
+        "and e.bbox_precision <> 'element'",
     ).fetchone()
     assert imprecise == (0,)
 
@@ -91,16 +96,20 @@ def test_gate_5_throughput_per_route(gate: Gate) -> None:
 
 def test_gate_6_cascade_and_review(gate: Gate) -> None:
     workspace, _, _ = gate
-    methods = dict(workspace.sql("select method, count(*) from current_resolutions group by 1").fetchall())
+    methods = dict(
+        sql_relation(workspace, "select method, count(*) from current_resolutions group by 1").fetchall()
+    )
     assert methods.get("agree", 0) >= 2, "the scanned pages agree with the primary reader"
     assert methods.get("review", 0) >= 1, "pages the stub misreads go to review"
-    readers = workspace.sql(
-        "select distinct unnest(candidates).reader from current_resolutions where method = 'review'"
+    readers = sql_relation(
+        workspace,
+        "select distinct unnest(candidates).reader from current_resolutions where method = 'review'",
     ).fetchall()
     assert {reader for (reader,) in readers} == {"base", "paddleocr-vl", "glm-ocr"}
     [item, *_] = workspace.review_queue()
     workspace.resolve_review(item.doc_sha256, item.page_no, "base", note="exit gate")
-    selected = workspace.sql(
+    selected = sql_relation(
+        workspace,
         "select reader, selected_by from page_selection where doc_sha256 = ? and page_no = ?",
         [item.doc_sha256, item.page_no],
     ).fetchone()
@@ -109,14 +118,15 @@ def test_gate_6_cascade_and_review(gate: Gate) -> None:
 
 def test_gate_7_every_eligible_page_is_screened(gate: Gate) -> None:
     workspace, _, _ = gate
-    unscreened = workspace.sql(
+    unscreened = sql_relation(
+        workspace,
         "select count(*) from current_pages p join current_documents d using (doc_sha256) "
         "where d.media_type = 'pdf' and len(list_filter(p.flags, lambda f: f like 'hidden_%')) > 0 "
         "and not exists "
-        "(select 1 from current_screens s where s.doc_sha256 = p.doc_sha256 and s.page_no = p.page_no)"
+        "(select 1 from current_screens s where s.doc_sha256 = p.doc_sha256 and s.page_no = p.page_no)",
     ).fetchone()
     assert unscreened == (0,)
-    assert ("suspicious",) in workspace.sql("select verdict from current_screens").fetchall()
+    assert ("suspicious",) in sql_relation(workspace, "select verdict from current_screens").fetchall()
 
 
 def test_gate_3_flatten_bump_reruns_flatten_only(
@@ -136,12 +146,12 @@ def test_gate_8_reverting_a_config_change_is_free(gate: Gate, server: StubServer
     workspace, _, _ = gate
     workspace.run()
     resolved = "select doc_sha256, page_no, producer from current_resolutions order by 1, 2"
-    original = workspace.sql(resolved).fetchall()
+    original = sql_relation(workspace, resolved).fetchall()
     configure(workspace.root, server, pages, agree_threshold="0.2")
     changed = Workspace.open(workspace.root)
     assert executed(changed.run())["escalate"] > 0
-    assert changed.sql(resolved).fetchall() != original
+    assert sql_relation(changed, resolved).fetchall() != original
     configure(workspace.root, server, pages)
     reverted = Workspace.open(workspace.root)
     assert set(executed(reverted.run()).values()) == {0}
-    assert reverted.sql(resolved).fetchall() == original
+    assert sql_relation(reverted, resolved).fetchall() == original

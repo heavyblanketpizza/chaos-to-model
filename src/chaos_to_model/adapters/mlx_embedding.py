@@ -1,10 +1,9 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import importlib
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
-from huggingface_hub import snapshot_download
+import huggingface_hub
 from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
 
 from chaos_to_model.adapters.accelerators import require_mlx
@@ -71,13 +70,14 @@ def load_embedder(model: str, revision: str | None) -> LastTokenEmbedder:
 
 
 def hub_snapshot(model: str, revision: str | None, *, what: str) -> Path:
+    download = cast("Callable[..., str]", huggingface_hub.snapshot_download)
     try:
         try:
-            path = snapshot_download(
+            path = download(
                 model, revision=revision, allow_patterns=list(_DEFAULT_ALLOW_PATTERNS), local_files_only=True
             )
         except LocalEntryNotFoundError:
-            path = snapshot_download(model, revision=revision, allow_patterns=list(_DEFAULT_ALLOW_PATTERNS))
+            path = download(model, revision=revision, allow_patterns=list(_DEFAULT_ALLOW_PATTERNS))
     except (HfHubHTTPError, OSError) as error:
         raise ConfigError(f"cannot get {what} {model!r} from the Hugging Face Hub: {error}") from None
     return Path(path)

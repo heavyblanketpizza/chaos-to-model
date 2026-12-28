@@ -3,6 +3,7 @@ import pytest
 from chaos_to_model.adapters.engine import OCR
 from chaos_to_model.config import EscalateConfig
 from chaos_to_model.stages.escalate import needs_vlm, resolve, vlm_reasons
+from chaos_to_model.stages.profile import Route
 from chaos_to_model.store.rows import PageSummary
 
 PREFERENCE = ("paddleocr-vl", "glm-ocr", "base")
@@ -77,9 +78,13 @@ COVERED = frozenset({"Latin", "Hangul", "Han"})
     ],
 )
 def test_needs_vlm(
-    page: tuple[str, ...], route: str, page_summary: PageSummary, config: EscalateConfig, expected: str | None
+    page: tuple[str, ...],
+    route: Route,
+    page_summary: PageSummary,
+    config: EscalateConfig,
+    expected: str | None,
 ) -> None:
-    reason = needs_vlm(page, route, page_summary, config, COVERED)  # pyright: ignore[reportArgumentType]
+    reason = needs_vlm(page, route, page_summary, config, COVERED)
     if expected is None:
         assert reason is None
     else:

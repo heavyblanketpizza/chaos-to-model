@@ -17,7 +17,7 @@ _LICENSE_FIELD_LIMIT = 120
 
 @dataclass(frozen=True, slots=True)
 class Package:
-    metadata: Message
+    metadata: importlib.metadata.PackageMetadata | Message
     requires: tuple[str, ...] = ()
 
     @property
@@ -101,7 +101,7 @@ def runtime_closure(root: str, extras: Iterable[str] | None = None) -> list[Pack
             except importlib.metadata.PackageNotFoundError:
                 continue
             requires = tuple(distribution.requires or ())
-            seen[key] = Package(distribution.metadata, requires)  # pyright: ignore[reportArgumentType]
+            seen[key] = Package(distribution.metadata, requires)
         followed.setdefault(key, set()).update(new)
         for raw in seen[key].requires:
             requirement = Requirement(raw)

@@ -10,6 +10,7 @@ import termios
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -211,31 +212,25 @@ def test_progress_is_thread_safe_under_16_concurrent_threads_in_a_real_pty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     barrier = threading.Barrier(16)
-    errors: list[BaseException] = []
 
     def run_in_pty(console: Console) -> None:
         monkeypatch.setattr(render, "err", console)
         with render.progress() as on_progress:
 
             def worker(idx: int) -> None:
-                try:
-                    barrier.wait(timeout=5)
-                    on_progress("vet", idx, 100)
-                    on_progress("parse", idx, 100)
-                except BaseException as exc:  # noqa: BLE001
-                    errors.append(exc)
+                barrier.wait(timeout=5)
+                on_progress("vet", idx, 100)
+                on_progress("parse", idx, 100)
 
-            threads = [threading.Thread(target=worker, args=(i,)) for i in range(1, 17)]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join(timeout=5)
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                futures = [pool.submit(worker, i) for i in range(1, 17)]
+                for future in futures:
+                    future.result(timeout=5)
             on_progress("vet", 50, 100)
             on_progress("parse", 75, 100)
             time.sleep(0.18)
 
     raw = _capture_pty(monkeypatch, 80, 24, run_in_pty)
-    assert not errors
     plain = _ANSI.sub("", raw).replace("\r\n", "\n")
     frames = [frame for frame in plain.split("\r") if "50/100" in frame or "75/100" in frame]
     assert frames, f"expected rendered progress frame in PTY output: {plain!r}"

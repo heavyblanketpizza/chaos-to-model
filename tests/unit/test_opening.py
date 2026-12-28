@@ -33,8 +33,6 @@ _TICKS = 60
 
 
 class _Screen:
-    """Minimal terminal emulator to replay opening strokes: text and cursor moves."""
-
     def __init__(self, width: int, below: int = 0) -> None:
         self.width = width
         self.lines = [[" "] * width for _ in range(below + 1)]
@@ -273,7 +271,6 @@ def test_the_opening_command_its_old_name_and_bare_c2m_off_a_terminal() -> None:
 
 @pytest.fixture
 def terminal_pair() -> Generator[tuple[int, int]]:
-    """A pseudo-terminal 100 wide and 40 high: the side a terminal reads from, and the program's side."""
     screen_side, program_side = pty.openpty()
     fcntl.ioctl(program_side, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
     yield screen_side, program_side
@@ -391,8 +388,6 @@ def test_a_signal_waits_for_the_frame_in_hand_and_is_then_passed_on(terminal_pai
 
 
 class _ResizableScreen(_Screen):
-    """Terminal emulator that also understands erase-line (`2K`) and erase-below (`0J`)."""
-
     def _command(self, argument: str, final: str) -> None:
         if final == "K" and argument in ("", "0", "2"):
             start = 0 if argument == "2" else self.col
@@ -407,8 +402,6 @@ class _ResizableScreen(_Screen):
 
 
 class _TrackingScreen(_Screen):
-    """Terminal emulator that records every row, rightmost column, and rightmost char written to."""
-
     def __init__(self, width: int, below: int = 0) -> None:
         super().__init__(width, below=below)
         self.touched_rows: set[int] = set()

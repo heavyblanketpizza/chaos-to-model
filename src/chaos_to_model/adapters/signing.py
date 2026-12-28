@@ -1,17 +1,12 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import hashlib
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import Any, cast
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from chaos_to_model.core.errors import ConfigError, IntegrityError
-
-if TYPE_CHECKING:
-    import model_signing
 
 _PRIVATE_MODE = 0o600
 _DIRECTORY_MODE = 0o700
@@ -52,22 +47,27 @@ def sign_directory(directory: Path, private_key: Path, signature: Path) -> None:
     import model_signing  # noqa: PLC0415
 
     directory, signature = directory.resolve(), signature.resolve()
-    signing = model_signing.signing.Config().use_elliptic_key_signer(private_key=private_key)
-    signing.set_hashing_config(_hashing(signature)).sign(directory, signature)
+    signing: Any = model_signing.signing.Config()
+    signing.use_elliptic_key_signer(private_key=private_key).set_hashing_config(_hashing(signature)).sign(
+        directory, signature
+    )
 
 
 def verify_directory(directory: Path, public_key: Path, signature: Path) -> None:
     import model_signing  # noqa: PLC0415
 
     directory, signature = directory.resolve(), signature.resolve()
-    verifying = model_signing.verifying.Config().use_elliptic_key_verifier(public_key=public_key)
+    verifying: Any = model_signing.verifying.Config()
     try:
-        verifying.set_hashing_config(_hashing(signature)).verify(directory, signature)
+        verifying.use_elliptic_key_verifier(public_key=public_key).set_hashing_config(
+            _hashing(signature)
+        ).verify(directory, signature)
     except ValueError as error:
         raise IntegrityError(str(error)) from error
 
 
-def _hashing(signature: Path) -> "model_signing.hashing.Config":
+def _hashing(signature: Path) -> object:
     import model_signing  # noqa: PLC0415
 
-    return model_signing.hashing.Config().set_ignored_paths(paths=[signature], ignore_git_paths=True)
+    hashing: Any = model_signing.hashing.Config()
+    return cast("object", hashing.set_ignored_paths(paths=[signature], ignore_git_paths=True))

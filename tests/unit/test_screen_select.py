@@ -2,6 +2,7 @@ import hashlib
 
 import pytest
 
+from chaos_to_model.stages.profile import Route
 from chaos_to_model.stages.screen import effective_route, hidden_report, sampled
 
 
@@ -64,8 +65,8 @@ def test_hidden_report_caps_spans() -> None:
         ("force_ocr", "clean", "force_ocr"),
     ],
 )
-def test_effective_route_upgrades_on_suspicious(route: str, verdict: str | None, expected: str) -> None:
-    assert effective_route(route, verdict, ()) == expected  # pyright: ignore[reportArgumentType]
+def test_effective_route_upgrades_on_suspicious(route: Route, verdict: str | None, expected: Route) -> None:
+    assert effective_route(route, verdict, ()) == expected
 
 
 def test_a_flagged_page_is_read_by_ocr_until_a_screen_clears_it() -> None:

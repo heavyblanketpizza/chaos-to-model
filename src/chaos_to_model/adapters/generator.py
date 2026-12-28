@@ -41,7 +41,9 @@ class Generator:
         self._client = chat_client(config.base_url, timeout_s=config.timeout_s)
 
     def complete(self, request: ChatRequest) -> ChatReply:
-        return reply_of(chat_http.post_completion(self._client, self._body(request), model=self.config.model))
+        return reply_of(
+            chat_http.post_completion(self._client, self.request_body(request), model=self.config.model)
+        )
 
     @property
     def closed(self) -> bool:
@@ -56,7 +58,7 @@ class Generator:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def _body(self, request: ChatRequest) -> dict[str, Any]:
+    def request_body(self, request: ChatRequest) -> dict[str, Any]:
         messages: list[dict[str, Any]] = [
             {"role": role, "content": content} for role, content in request.messages
         ]

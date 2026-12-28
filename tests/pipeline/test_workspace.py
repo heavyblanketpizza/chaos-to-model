@@ -59,6 +59,7 @@ from tests.describing import (
 from tests.factories import DOC, NOW
 from tests.stub_chat import stub_chat
 from tests.stub_web import stub_web
+from tests.typed import sql_relation
 
 
 @pytest.fixture
@@ -97,7 +98,7 @@ def doctor(root: Path) -> dict[str, Check]:
 def test_init_creates_layout_tables_and_an_empty_inbox(workspace: Workspace) -> None:
     assert (workspace.root / "c2m.toml").is_file()
     assert (workspace.root / "tables" / "documents.lance").is_dir()
-    assert workspace.sql("select count(*) from current_documents").fetchone() == (0,)
+    assert sql_relation(workspace, "select count(*) from current_documents").fetchone() == (0,)
     assert workspace.inbox == workspace.root / "raw"
     assert workspace.inbox.is_dir()
     assert not any(workspace.inbox.iterdir())
@@ -191,7 +192,8 @@ def test_set_rights_appends_and_wins(workspace: Workspace, doc: str) -> None:
         evidence="receipt:7",
     )
     workspace.set_rights(doc, bought)
-    row = workspace.sql(
+    row = sql_relation(
+        workspace,
         "select status, jurisdiction, acquisition_method, acquisition, evidence from current_rights "
         "where doc_sha256 = ?",
         [doc],
@@ -247,7 +249,10 @@ def test_review_resolve_changes_selection(workspace: Workspace) -> None:
     assert (item.doc_sha256, item.page_no, item.readers) == (DOC, 1, ("base", "paddleocr-vl"))
     workspace.resolve_review(DOC, 1, "base", note="the scan is fine")
     assert workspace.review_queue() == []
-    assert workspace.sql("select parse_id, selected_by from page_selection").fetchone() == (base_id, "review")
+    assert sql_relation(workspace, "select parse_id, selected_by from page_selection").fetchone() == (
+        base_id,
+        "review",
+    )
 
 
 def test_resolve_review_rejects_unknown_reader(workspace: Workspace) -> None:
@@ -275,7 +280,7 @@ def test_show_resolves_document(workspace: Workspace, inbox: Path, doc: str) -> 
 def test_show_any_row_by_id(workspace: Workspace, inbox: Path) -> None:
     workspace.ingest([inbox])
     workspace.run(until="profile")
-    [(page_id,)] = workspace.sql("select id from current_pages order by page_no limit 1").fetchall()
+    [(page_id,)] = sql_relation(workspace, "select id from current_pages order by page_no limit 1").fetchall()
     shown = workspace.show(str(page_id))
     assert shown.table == "pages"
     assert [step["op"] for step in shown.steps] == ["ingest", "profile"]
@@ -421,16 +426,14 @@ def test_a_model_stage_with_no_work_needs_no_model_and_starts_none(offline: Path
 def test_sandboxed_workers_may_reach_the_describer(tmp_path: Path) -> None:
     root = tmp_path / "lib"
     Workspace.init(root)
-    default_sandbox = Workspace.open(root)._sandbox(())  # pyright: ignore[reportPrivateUsage]
-    assert endpoint_of("http://127.0.0.1:8003/v1") not in default_sandbox._endpoints  # pyright: ignore[reportPrivateUsage]
+    assert endpoint_of("http://127.0.0.1:8003/v1") not in Workspace.open(root).sandbox_endpoints()
     config = root / "c2m.toml"
     config.write_text(
         config.read_text().replace(
             'enabled = false\nreader = "paddleocr-vl"', 'enabled = true\nreader = "paddleocr-vl"'
         )
     )
-    sandbox = Workspace.open(root)._sandbox(())  # pyright: ignore[reportPrivateUsage]
-    endpoints = sandbox._endpoints  # pyright: ignore[reportPrivateUsage]
+    endpoints = Workspace.open(root).sandbox_endpoints()
     assert endpoint_of("http://127.0.0.1:8003/v1") in endpoints
 
 
@@ -448,7 +451,7 @@ def test_a_workspace_never_ingests_itself_but_its_inbox(inbox: Path) -> None:
     corpus.write(workspace.inbox / "note.md", "# A note\n\nDropped in the inbox.\n")
     report = workspace.ingest([inbox])
     assert report.exit_code == 0
-    paths = [Path(path) for (path,) in workspace.sql("select path from t_files").fetchall()]
+    paths = [Path(path) for (path,) in sql_relation(workspace, "select path from t_files").fetchall()]
     assert [path for path in paths if path.is_relative_to(workspace.root)] == [workspace.inbox / "note.md"]
     assert workspace.status().documents == 4
 
@@ -459,8 +462,8 @@ def test_open_upgrades_an_older_workspace(workspace: Workspace) -> None:
     for name in ("compositions", "blocks", "exports"):
         shutil.rmtree(store.path(name))
     reopened = Workspace.open(workspace.root)
-    assert reopened.sql("select count(*) from t_blocks").fetchone() == (0,)
-    assert reopened.sql("select count(*) from t_documents").fetchone() == (1,)
+    assert sql_relation(reopened, "select count(*) from t_blocks").fetchone() == (0,)
+    assert sql_relation(reopened, "select count(*) from t_documents").fetchone() == (1,)
 
 
 def test_set_sensitivity_needs_a_note(workspace: Workspace) -> None:
@@ -520,8 +523,10 @@ def test_describe_end_to_end_with_stubs(books: tuple[Path, str]) -> None:
     assert len(written) > len(original)
     found = read_back(path)
     assert (found.title, found.author, found.xmp_title) == ("홍계월전", "김가람", "홍계월전")
-    editions = workspace.sql(
-        "select edition_sha256 from t_files where path = ? and edition_sha256 is not null", [str(path)]
+    editions = sql_relation(
+        workspace,
+        "select edition_sha256 from t_files where path = ? and edition_sha256 is not null",
+        [str(path)],
     ).fetchall()
     assert editions == [(sha256_file(path),)], "the written file was ingested as an edition of the book"
     assert [stage.executed for stage in again.run.stages] == [0]
@@ -708,7 +713,7 @@ def test_doctor_and_hints_cover_vision_embeddings_vlm_resolved_paths_and_busy_po
 
         busy_judge = ws.config.judge.model_copy(update={"base_url": busy.base_url})
         with pytest.raises(ConfigError, match="another model is already serving") as judge_err:
-            ws._ready(busy_judge, "the judge", "[judge]")  # pyright: ignore[reportPrivateUsage]
+            ws.check_model_ready(busy_judge, "the judge", "[judge]")
         assert "stop it first" in str(judge_err.value)
         assert "configure serve on both roles" in str(judge_err.value)
 
@@ -752,7 +757,7 @@ def test_embedding_server_uses_mlx_backend_check_for_linux_parity(
         return _FakeEmbedder()
 
     fake = types.ModuleType("chaos_to_model.adapters.mlx_embedding")
-    fake.load_embedder = _load_embedder  # pyright: ignore[reportAttributeAccessIssue]
+    fake.__dict__["load_embedder"] = _load_embedder
     monkeypatch.setitem(sys.modules, fake.__name__, fake)
     monkeypatch.setattr(sys, "platform", "linux")
 
@@ -880,8 +885,8 @@ def test_deck_browse_filters_rejected_qa_pairs_and_quarantined_documents(
     curated_ws = Workspace.open(root)
     heads = {
         str(entity): str(producer)
-        for entity, producer in curated_ws.sql(
-            "select entity, producer from t_heads where key = ?", [book]
+        for entity, producer in sql_relation(
+            curated_ws, "select entity, producer from t_heads where key = ?", [book]
         ).fetchall()
     }
     ctx_row = factories.context_row(producer="c" * 64, composition=heads["composition"]).model_copy(

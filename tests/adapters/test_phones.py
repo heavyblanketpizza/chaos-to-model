@@ -17,7 +17,7 @@ def test_national_numbers_need_their_region_and_regions_add_up_without_duplicate
 def test_isbns_years_page_numbers_measurements_and_dates_are_not_phones() -> None:
     regions = ["US", "GB", "KR", "JP", "CN", "DE", "FR"]
     isbn = "ISBN 978-3-16-148410-0, published 1998, page 12 of 300, 1,234,567 copies."
-    dates = "2016. 3. 17 ∼ 4. 25"  # noqa: RUF001
+    dates = "2016. 3. 17 \u223c 4. 25"
     for text in (isbn, "| 11.3 10.6 3.6 2 |", "| 169.8 | 164.0 |", "10~30 15~30 15~30", dates):
         assert find_phones(text, regions) == [], text
 

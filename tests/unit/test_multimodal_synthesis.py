@@ -1,5 +1,3 @@
-# pyright: reportPrivateUsage=false
-
 import base64
 import hashlib
 import io
@@ -59,10 +57,10 @@ from chaos_to_model.synthesis.judge import (
     MULTIMODAL_SCHEMA,
     JudgePlan,
     JudgeStage,
-    _pair_images,
     multimodal_judge_request,
     multimodal_judge_requests,
     multimodal_verdict,
+    pair_images,
 )
 from chaos_to_model.synthesis.memo import generation_key
 from chaos_to_model.synthesis.prompts import (
@@ -113,10 +111,10 @@ def test_generator_body_and_memo_key_handle_multimodal_images() -> None:
         mm_a = replace(plain, images=(img_a,))
         mm_b = replace(plain, images=(img_b,))
 
-        plain_body = gen._body(plain)
+        plain_body = gen.request_body(plain)
         assert plain_body["messages"][1]["content"] == "hello"
 
-        mm_body = gen._body(mm_a)
+        mm_body = gen.request_body(mm_a)
         user_content = mm_body["messages"][1]["content"]
         assert isinstance(user_content, list)
         assert user_content[0]["type"] == "image_url"
@@ -169,10 +167,8 @@ def test_interleaved_qa_and_cross_modal_bridge_recipes() -> None:
     img = _attachment()
     ctx = passage().model_copy(update={"asset_ids": (img.sha256,)})
 
-    # Empty images yields no candidates
     assert produce("iq", InterleavedQaRecipe(samples=1), ctx, replying("{}"), VERIFIER, images=()) == []
 
-    # Numbers read from chart (e.g. 94.2%) are allowed even when absent from prose
     qa_json = json.dumps(
         {
             "question": "What accuracy does Figure 1 report for the proposed model?",
@@ -206,7 +202,6 @@ def test_interleaved_qa_and_cross_modal_bridge_recipes() -> None:
         "iq", InterleavedQaRecipe(samples=1), ctx, replying(bad_index), VERIFIER, images=(img,)
     )[0].accepted
 
-    # Cross-modal bridge requires BOTH prose evidence AND visual evidence
     bridge_missing_prose = produce(
         "cmb", CrossModalBridgeRecipe(samples=1), ctx, replying(qa_json), VERIFIER, images=(img,)
     )
@@ -302,7 +297,6 @@ def test_visual_solve_figure_to_code_visual_ground_and_contrastive_abstain() -> 
     assert len(contrasted) == 2
     assert all(isinstance(c, QaCandidate) and c.accepted for c in contrasted)
 
-    # Bad JSON paths return rejected candidates cleanly
     bad = Scripted(lambda _: ("not json", "stop"))
     for recipe in (
         InterleavedQaRecipe(samples=1),
@@ -359,7 +353,6 @@ def test_multimodal_decompose_and_verify_judge() -> None:
     assert sup.passed
     assert cor.passed
 
-    # Even if model sets supported=True, an unsupported atomic claim forces supported=False
     hallucinated_json = json.dumps(
         {
             "atomic_claims": [
@@ -375,7 +368,6 @@ def test_multimodal_decompose_and_verify_judge() -> None:
     assert not sup_bad.passed
     assert not cor_bad.passed
 
-    # Truncated or malformed reply fails
     sup_trunc, _ = multimodal_verdict("{}", "length")
     assert not sup_trunc.passed
     sup_bad_json, _ = multimodal_verdict("not json", "stop")
@@ -394,7 +386,6 @@ def test_generator_caps_image_count_and_downscales_oversized_images(
         assert out.width * out.height <= 500_000
         assert abs((out.width / out.height) - 2.0) < 0.05
 
-    # Small and non-image payloads pass through unchanged
     small = _attachment()
     assert fit_image_bytes(small.data, max_pixels=500_000) == (small.data, "image/png")
     assert fit_image_bytes(b"not-an-image", max_pixels=500_000) == (b"not-an-image", "image/png")
@@ -430,7 +421,6 @@ def test_generator_caps_image_count_and_downscales_oversized_images(
     with Image.open(io.BytesIO(base64.b64decode(first_b64))) as sent_img:
         assert sent_img.width * sent_img.height <= 500_000
 
-    # windows() splits dense photo galleries when max_images is exceeded
     sec = SectionInfo(number=1, title="Gallery", level=1, kind=SectionKind.BODY, ancestors=())
     blocks = [
         KeptBlock(
@@ -641,14 +631,14 @@ def test_pending_filters_image_free_and_text_free_contexts(tmp_path: Path) -> No
     q_stage.close()
 
 
-def test_judge_pair_images_handles_missing_context_and_vet_routes_vision_checks_to_deep(
+def test_judgepair_images_handles_missing_context_and_vet_routes_vision_checks_to_deep(
     tmp_path: Path,
 ) -> None:
     root, doc, ids = _seed_mixed_contexts_workspace(tmp_path)
     ctx = StageContext(root, "run-1", {})
 
     orphan = factories.qa_pair_row().model_copy(update={"doc_sha256": doc, "context_id": "missing-ctx"})
-    assert _pair_images(ctx, orphan) == ()
+    assert pair_images(ctx, orphan) == ()
 
     j1 = JudgeStage(JudgeConfig())
     altered = JudgePlan(

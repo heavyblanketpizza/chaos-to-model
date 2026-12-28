@@ -1,6 +1,7 @@
 import zipfile
 from pathlib import Path
 
+import docx as python_docx
 import pytest
 
 from chaos_to_model.adapters import metadata
@@ -146,8 +147,6 @@ def test_epub_package_metadata(tmp_path: Path) -> None:
 
 
 def test_docx_core_properties(tmp_path: Path) -> None:
-    import docx as python_docx  # noqa: PLC0415
-
     document = python_docx.Document()
     document.core_properties.title = "Quarterly Notes"
     document.core_properties.author = "Grace Hopper"

@@ -1,5 +1,3 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -24,11 +22,13 @@ from chaos_to_model.export.cards import (
     dataset_card,
     disclosure,
 )
+from chaos_to_model.export.decontamination import Decontamination, SetScreen, VisualScreen
 from chaos_to_model.export.records import METADATA_ISSUED, ExportRecord, RowRights
 from chaos_to_model.export.shards import write_shards
 from chaos_to_model.store.rows import ExportFile
 from tests import factories
 from tests.factories import DOC
+from tests.typed import as_dict
 
 PUBLIC_DOMAIN = factories.row_rights(method=AcquisitionMethod.PURCHASE, detail="own scan", evidence="x")
 CC_BY = factories.row_rights(RightsStatus.OPEN_LICENSE, "CC-BY-4.0", jurisdiction=None, evidence="y")
@@ -151,29 +151,29 @@ def test_dataset_card_names_a_single_known_license(tmp_path: Path) -> None:
 
 
 def test_disclosure(tmp_path: Path) -> None:
-    facts = disclosure(summary(tmp_path))
+    facts = as_dict(disclosure(summary(tmp_path)))
     assert facts["format"] == "chaos-to-model/disclosure/6"
-    assert facts["synthetic_data"]["rows"] == 0  # type: ignore[index]
-    assert facts["synthetic_data"]["share"] == 0.0  # type: ignore[index]
-    assert facts["rights_reservations"]["documents_excluded"] == 1  # type: ignore[index]
+    assert facts["synthetic_data"]["rows"] == 0
+    assert facts["synthetic_data"]["share"] == 0.0
+    assert facts["rights_reservations"]["documents_excluded"] == 1
     personal = facts["personal_information"]
-    assert personal["documents_excluded_by_sensitivity"] == 1  # type: ignore[index]
-    assert personal["redacted_kinds"] == [kind.value for kind in ExportProfile().redact]  # type: ignore[index]
-    assert "detected_kinds" not in personal  # type: ignore[operator]
+    assert personal["documents_excluded_by_sensitivity"] == 1
+    assert personal["redacted_kinds"] == [kind.value for kind in ExportProfile().redact]
+    assert "detected_kinds" not in personal
     assert json.loads(json.dumps(facts)) == facts
 
 
 def test_disclosure_counts_synthetic_rows_and_tallies_bases_jurisdictions_and_methods(tmp_path: Path) -> None:
     facts = summary(tmp_path)
-    sources = disclosure(facts)["sources"]
-    assert sources["rights_statuses"] == {"open-license": 1, "public-domain": 1}  # type: ignore[index]
-    assert sources["jurisdictions"] == {"US": 1, "none": 1}  # type: ignore[index]
-    assert sources["acquisition"] == {"none": 1, "purchase": 1}  # type: ignore[index]
-    reservations = disclosure(facts)["rights_reservations"]
-    assert "IETF AIPREF (draft-ietf-aipref-vocab-08), mapped from the above" in reservations["mechanisms"]  # type: ignore[index]
-    synthetic = disclosure(facts.model_copy(update={"synthetic_rows": 4}))["synthetic_data"]
-    assert synthetic["rows"] == 4  # type: ignore[index]
-    assert synthetic["share"] == round(4 / facts.rows, 6)  # type: ignore[index]
+    sources = as_dict(disclosure(facts))["sources"]
+    assert sources["rights_statuses"] == {"open-license": 1, "public-domain": 1}
+    assert sources["jurisdictions"] == {"US": 1, "none": 1}
+    assert sources["acquisition"] == {"none": 1, "purchase": 1}
+    reservations = as_dict(disclosure(facts))["rights_reservations"]
+    assert "IETF AIPREF (draft-ietf-aipref-vocab-08), mapped from the above" in reservations["mechanisms"]
+    synthetic = as_dict(disclosure(facts.model_copy(update={"synthetic_rows": 4})))["synthetic_data"]
+    assert synthetic["rows"] == 4
+    assert synthetic["share"] == round(4 / facts.rows, 6)
 
 
 def test_the_card_states_the_conventions_a_reader_needs(tmp_path: Path) -> None:
@@ -198,8 +198,8 @@ def test_the_card_states_the_conventions_a_reader_needs(tmp_path: Path) -> None:
 
 
 def test_croissant_declares_r1_fields(tmp_path: Path) -> None:
-    [corpus] = croissant(summary(tmp_path))["recordSet"]  # type: ignore[misc]
-    fields = {field["name"]: field.get("dataType") for field in corpus["field"]}  # type: ignore[index]
+    [corpus] = as_dict(croissant(summary(tmp_path)))["recordSet"]
+    fields = {field["name"]: field.get("dataType") for field in corpus["field"]}
     expected = {
         "work_size": "sc:Integer",
         "near_duplicate_count": "sc:Integer",
@@ -352,13 +352,13 @@ def test_the_card_tells_an_mlx_reader_to_mask_the_prompt(tmp_path: Path) -> None
 
 
 def test_disclosure_reports_synthesis_generators_and_how_it_was_checked(tmp_path: Path) -> None:
-    synthetic = disclosure(with_sets(tmp_path))["synthetic_data"]
-    assert synthetic["characters"] == 400  # type: ignore[index]
-    assert synthetic["generators"] == ["qwen3.8-27b@unpinned"]  # type: ignore[index]
+    synthetic = as_dict(disclosure(with_sets(tmp_path)))["synthetic_data"]
+    assert synthetic["characters"] == 400
+    assert synthetic["generators"] == ["qwen3.8-27b@unpinned"]
     recipes = {"qa": {"kind": "qa", "rows": 1}, "rephrase": {"kind": "rephrase", "rows": 4}}
-    assert synthetic["recipes"] == recipes  # type: ignore[index]
-    assert synthetic["fine_tuning_sets"] == {"rl": 1, "sft": 2}  # type: ignore[index]
-    assert "no model judged" in synthetic["verification"]  # type: ignore[index]
+    assert synthetic["recipes"] == recipes
+    assert synthetic["fine_tuning_sets"] == {"rl": 1, "sft": 2}
+    assert "no model judged" in synthetic["verification"]
 
 
 def test_the_card_and_disclosure_count_what_synthesis_left_out_and_name_the_generators_license(
@@ -368,9 +368,9 @@ def test_the_card_and_disclosure_count_what_synthesis_left_out_and_name_the_gene
     card = flat_card(facts)
     assert "| over_share | 2 |" in card
     assert "qwen3.8-27b@unpinned (Apache-2.0)" in card
-    synthetic = disclosure(facts)["synthetic_data"]
-    assert synthetic["excluded"] == {"over_share": 2}  # type: ignore[index]
-    assert synthetic["generator_licenses"] == {"qwen3.8-27b@unpinned": "Apache-2.0"}  # type: ignore[index]
+    synthetic = as_dict(disclosure(facts))["synthetic_data"]
+    assert synthetic["excluded"] == {"over_share": 2}
+    assert synthetic["generator_licenses"] == {"qwen3.8-27b@unpinned": "Apache-2.0"}
 
 
 def with_rights(facts: Summary, *rights: RowRights) -> Summary:
@@ -398,19 +398,19 @@ def test_a_profile_that_applies_no_judge_says_so_in_the_card_and_the_disclosure(
     card = flat_card(facts)
     assert "The 'quick' profile applies no judge" in card
     assert "No model judged the rows" not in card
-    synthetic = disclosure(facts)["synthetic_data"]
-    assert synthetic["verification"] == "deterministic checks only; the profile applies no judge"  # type: ignore[index]
+    synthetic = as_dict(disclosure(facts))["synthetic_data"]
+    assert synthetic["verification"] == "deterministic checks only; the profile applies no judge"
 
 
 def test_the_croissant_card_states_rai_conformance_and_an_odrl_policy(tmp_path: Path) -> None:
-    card = croissant(summary(tmp_path))
+    card = as_dict(croissant(summary(tmp_path)))
     assert card["conformsTo"] == [
         "http://mlcommons.org/croissant/1.1",
         "http://mlcommons.org/croissant/RAI/1.0",
     ]
     policy = card["odrl:hasPolicy"]
-    assert policy["@type"] == "odrl:Set"  # type: ignore[index]
-    [permission] = policy["odrl:permission"]  # type: ignore[index]
+    assert policy["@type"] == "odrl:Set"
+    [permission] = policy["odrl:permission"]
     assert permission["odrl:action"] == {"@id": "odrl:use"}
     assert "odrl:constraint" not in permission, "no document's rights narrow its uses"
     assert card["rai:dataCollectionTimeframe"] == ["2026-10-01", "2026-10-08"]
@@ -422,13 +422,13 @@ def test_the_narrowest_use_any_documents_rights_cover_bounds_the_policy(tmp_path
     research = factories.row_rights(use_profile=UseProfile.RESEARCH)
     non_competing = factories.row_rights(use_profile=UseProfile.NON_COMPETING)
 
-    def constraint(changed: Summary) -> object:
-        [permission] = croissant(changed)["odrl:hasPolicy"]["odrl:permission"]  # type: ignore[index]
-        return permission.get("odrl:constraint")
+    def constraint(changed: Summary) -> dict[str, object]:
+        [permission] = as_dict(croissant(changed))["odrl:hasPolicy"]["odrl:permission"]
+        return as_dict(permission.get("odrl:constraint"))
 
-    assert constraint(with_rights(facts, non_competing, research))["odrl:rightOperand"] == "research"  # type: ignore[index]
+    assert constraint(with_rights(facts, non_competing, research))["odrl:rightOperand"] == "research"
     narrowed = constraint(with_rights(facts, non_competing, CC_BY))
-    assert narrowed["odrl:operator"] == {"@id": "odrl:neq"}  # type: ignore[index]
+    assert narrowed["odrl:operator"] == {"@id": "odrl:neq"}
 
 
 def test_the_disclosure_lists_sources_under_the_article_53_templates_headings(tmp_path: Path) -> None:
@@ -438,9 +438,10 @@ def test_the_disclosure_lists_sources_under_the_article_53_templates_headings(tm
     )
     update = {"excluded": {"destroyed": 1}, "synthetic_rows": 3, "generator_licenses": {"g@1": "Apache-2.0"}}
     facts = with_rights(summary(tmp_path), crawled, licensed).model_copy(update=update)
-    summary_input = disclosure(facts)["eu_ai_act_article_53_1_d"]
-    assert summary_input["1. General information"]["1.1 Provider identification"] is None  # type: ignore[index]
-    sources = summary_input["2. List of data sources"]  # type: ignore[index]
+    disclosed = as_dict(disclosure(facts))
+    summary_input = disclosed["eu_ai_act_article_53_1_d"]
+    assert summary_input["1. General information"]["1.1 Provider identification"] is None
+    sources = summary_input["2. List of data sources"]
     assert sources["2.3 Data crawled and scraped from online sources"]["documents"] == 1
     assert sources["2.2.1 Datasets commercially licensed by rightsholders or their representatives"] == {
         "documents": 1,
@@ -449,9 +450,9 @@ def test_the_disclosure_lists_sources_under_the_article_53_templates_headings(tm
     }
     assert sources["2.5 Synthetic data"] == {"rows": 3, "characters": 0, "generators": {"g@1": "Apache-2.0"}}
     assert sources["2.6 Other sources of data"]["documents"] == 0
-    processing = summary_input["3. Data processing aspects"]  # type: ignore[index]
+    processing = summary_input["3. Data processing aspects"]
     assert processing["3.3 Other information"]["destroyed_copies_excluded"] == 1
-    assert disclosure(facts)["frameworks"]["eu_ai_act_public_summary"] == "eu_ai_act_article_53_1_d"  # type: ignore[index]
+    assert disclosed["frameworks"]["eu_ai_act_public_summary"] == "eu_ai_act_article_53_1_d"
 
 
 def test_a_documents_synthetic_characters_are_counted_once_under_synthetic_data(tmp_path: Path) -> None:
@@ -459,20 +460,20 @@ def test_a_documents_synthetic_characters_are_counted_once_under_synthetic_data(
     first, second = facts.documents
     documents = (first, second.model_copy(update={"synthetic_chars": 9}))
     facts = facts.model_copy(update={"documents": documents, "synthetic_rows": 1, "synthetic_chars": 9})
-    sources = disclosure(facts)["eu_ai_act_article_53_1_d"]["2. List of data sources"]  # type: ignore[index]
+    sources = as_dict(disclosure(facts))["eu_ai_act_article_53_1_d"]["2. List of data sources"]
     assert sources["2.6 Other sources of data"]["characters"] == 18
     assert sum(heading["characters"] for heading in sources.values()) == facts.chars == 27
 
 
 def test_a_copy_with_no_asserted_path_is_another_source(tmp_path: Path) -> None:
     facts = summary(tmp_path)
-    sources = disclosure(facts)["eu_ai_act_article_53_1_d"]["2. List of data sources"]  # type: ignore[index]
+    sources = as_dict(disclosure(facts))["eu_ai_act_article_53_1_d"]["2. List of data sources"]
     other = sources["2.6 Other sources of data"]
     assert (other["documents"], other["acquisition_paths"]) == (2, {"none": 2})
     bought = factories.row_rights(path=AcquisitionPath.LAWFUL_SCAN, method=AcquisitionMethod.PURCHASE)
     public = factories.row_rights(path=AcquisitionPath.PUBLIC_SOURCE)
-    found = disclosure(with_rights(facts, bought, public))["eu_ai_act_article_53_1_d"]
-    sources = found["2. List of data sources"]  # type: ignore[index]
+    found = as_dict(disclosure(with_rights(facts, bought, public)))["eu_ai_act_article_53_1_d"]
+    sources = found["2. List of data sources"]
     assert sources["2.2.2 Private datasets obtained from other third parties"]["documents"] == 1
     assert sources["2.1 Publicly available datasets"]["documents"] == 1
 
@@ -493,22 +494,18 @@ def test_the_card_and_disclosure_name_the_span_checker_its_second_opinion_and_wh
     assert "3 pairs here passed it (3 in en)" in card
     assert "only when hhem-2.1-open@abc (Apache-2.0) also found its answer unsupported" in card
     assert "2 pairs were not read by one (2 in ko)" in card
-    assert disclosure(spanned)["synthetic_data"]["span_checker"] == spans.model_dump(mode="json")  # type: ignore[index]
+    assert as_dict(disclosure(spanned))["synthetic_data"]["span_checker"] == spans.model_dump(mode="json")
     assert "span checker" not in flat_card(facts)
-    assert disclosure(facts)["synthetic_data"]["span_checker"] is None  # type: ignore[index]
+    assert as_dict(disclosure(facts))["synthetic_data"]["span_checker"] is None
 
 
 def test_cards_handle_multimodal_vetting_visual_decontamination_set_assets_and_trainer_notes(
     tmp_path: Path,
 ) -> None:
-    from chaos_to_model.export.decontamination import Decontamination, SetScreen, VisualScreen  # noqa: PLC0415
-
     base = with_sets(tmp_path)
-    # TRL card must not include the mlx-lm valid.jsonl note
     assert "mlx-lm reads the validation split" not in flat_card(base)
     assert "mlx-lm reads the validation split" in flat_card(with_set_facts(base, trainer="mlx"))
 
-    # Staged set assets (even with corpus image_count == 0) trigger image modalities and verifier note
     staged = ExportFile(path="assets/abc.png", sha256="a" * 64, bytes=128, rows=None)
     decontam = Decontamination(
         targets=2,
@@ -551,8 +548,8 @@ def test_cards_handle_multimodal_vetting_visual_decontamination_set_assets_and_t
     ):
         assert token in card, token
 
-    art53 = disclosure(mm)["eu_ai_act_article_53_1_d"]
-    general = art53["1. General information"]  # type: ignore[index]
+    art53 = as_dict(disclosure(mm))["eu_ai_act_article_53_1_d"]
+    general = art53["1. General information"]
     info = general["1.3 Modalities, overall training data size and other characteristics"]
     assert info["modalities"] == ["text", "image"]
     assert info["images"] == 1

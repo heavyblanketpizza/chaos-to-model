@@ -492,18 +492,20 @@ def admit_synthetic(
     return kept
 
 
-_CELLS = ("true_pass", "false_pass", "false_fail", "true_fail")
-_COUNTED = ", ".join(
-    ("verdicts", *_CELLS, *(f"correct_{cell}" for cell in _CELLS), "ordered", "first_only", "second_only")
+_AGREEMENTS = (
+    "select judge, judge_id, verdicts, true_pass, false_pass, false_fail, true_fail, "
+    "correct_true_pass, correct_false_pass, correct_false_fail, correct_true_fail, "
+    "ordered, first_only, second_only from judge_agreement order by judge_id"
 )
-_AGREEMENTS = f"select judge, judge_id, {_COUNTED} from judge_agreement order by judge_id"  # noqa: S608
 _BY_LANGUAGE = (
-    f"select judge, judge_id, language, {_COUNTED} "  # noqa: S608
-    "from judge_agreement_by_language order by judge_id, language"
+    "select judge, judge_id, language, verdicts, true_pass, false_pass, false_fail, true_fail, "
+    "correct_true_pass, correct_false_pass, correct_false_fail, correct_true_fail, "
+    "ordered, first_only, second_only from judge_agreement_by_language order by judge_id, language"
 )
 _BY_GENERATOR = (
-    f"select judge, judge_id, generator_model, {_COUNTED} "  # noqa: S608
-    "from judge_agreement_by_generator order by judge_id, generator_model"
+    "select judge, judge_id, generator_model, verdicts, true_pass, false_pass, false_fail, true_fail, "
+    "correct_true_pass, correct_false_pass, correct_false_fail, correct_true_fail, "
+    "ordered, first_only, second_only from judge_agreement_by_generator order by judge_id, generator_model"
 )
 _VERDICTS = "select judge_id, pair_id, verdict from current_judgments where list_contains(?, judge_id)"
 

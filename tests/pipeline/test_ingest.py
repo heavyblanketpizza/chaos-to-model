@@ -217,8 +217,8 @@ def test_source_changed_between_triage_and_store_is_source_vanished(
     path = corpus.born_digital_pdf(inbox / "a.pdf")
     real_inspect = ingest_module.inspect_file
 
-    def mutate_after_inspection(*args: object, **kwargs: object) -> object:
-        found = real_inspect(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+    def mutate_after_inspection(target: Path, size: int, config: IngestConfig) -> object:
+        found = real_inspect(target, size, config)
         corpus.born_digital_pdf(path, pages=[["Rewritten while ingesting."]])
         return found
 

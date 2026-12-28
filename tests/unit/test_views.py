@@ -26,6 +26,7 @@ from chaos_to_model.store.tables import TableStore
 from chaos_to_model.store.views import connect
 from tests import factories
 from tests.factories import DOC, NOW
+from tests.typed import insert_lance
 
 P1, P2 = "1" * 64, "2" * 64
 
@@ -211,7 +212,7 @@ def test_current_rights_reads_rows_stored_before_r1(
     store: TableStore, stored: dict[str, object], expected: tuple[object, ...]
 ) -> None:
     row = factories.rights_row().model_dump() | {"jurisdiction": None, "acquisition_method": None} | stored
-    store.dataset("rights").insert(pa.Table.from_pylist([row], schema=store.dataset("rights").schema))  # pyright: ignore[reportUnknownMemberType]
+    insert_lance(store.dataset("rights"), pa.Table.from_pylist([row], schema=store.dataset("rights").schema))
     found = connect(store).execute("select status, acquisition_method, acquisition from current_rights")
     assert found.fetchone() == expected
 

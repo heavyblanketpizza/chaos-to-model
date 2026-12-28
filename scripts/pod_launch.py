@@ -209,7 +209,7 @@ class Remote(Protocol):
 
 
 class RunpodCtl:
-    def _call(self, *args: str, timeout: float = 90) -> Any:  # noqa: ANN401
+    def _call(self, *args: str, timeout: float = 90) -> object:
         command = ["runpodctl", *args, "-o", "json"]
         done = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)  # noqa: S603
         if done.returncode:
@@ -217,13 +217,14 @@ class RunpodCtl:
         return json.loads(done.stdout) if done.stdout.strip() else None
 
     def balance(self) -> float:
-        return float(self._call("user")["clientBalance"])
+        user = cast("Mapping[str, Any]", self._call("user"))
+        return float(user["clientBalance"])
 
     def gpus(self) -> list[dict[str, Any]]:
-        return list(self._call("gpu", "list"))
+        return list(cast("Sequence[dict[str, Any]]", self._call("gpu", "list")))
 
     def pods(self) -> list[Pod]:
-        listed: list[dict[str, Any]] = self._call("pod", "list") or []
+        listed = cast("Sequence[dict[str, Any]]", self._call("pod", "list") or ())
         return [
             Pod(
                 pod_id=str(pod["id"]),
@@ -234,16 +235,19 @@ class RunpodCtl:
         ]
 
     def create(self, name: str, gpu: Gpu, image: str, disk_gb: int) -> str:
-        made = self._call(
-            "pod", "create", "--name", name, "--gpu-id", gpu.gpu_id, "--cloud-type", gpu.cloud,
-            "--image", image, "--container-disk-in-gb", str(disk_gb), "--ports", "22/tcp",
-            "--min-cuda-version", MIN_CUDA, "--docker-args", ANNOUNCE_COMMAND, timeout=180,
+        made = cast(
+            "Mapping[str, Any]",
+            self._call(
+                "pod", "create", "--name", name, "--gpu-id", gpu.gpu_id, "--cloud-type", gpu.cloud,
+                "--image", image, "--container-disk-in-gb", str(disk_gb), "--ports", "22/tcp",
+                "--min-cuda-version", MIN_CUDA, "--docker-args", ANNOUNCE_COMMAND, timeout=180,
+            ),
         )  # fmt: skip
         return str(made["id"])
 
     def endpoint(self, pod_id: str) -> tuple[str, int] | None:
         try:
-            info: Any = self._call("ssh", "info", pod_id)
+            info: object = self._call("ssh", "info", pod_id)
         except LaunchError:
             info = None
         found = ssh_endpoint(cast("dict[str, Any]", info)) if isinstance(info, dict) else None
@@ -280,8 +284,11 @@ class SshRemote:
         return done.returncode == 0
 
     def put(self, host: str, port: int, local: Path, remote: str) -> None:
+        tar = shutil.which("tar")
+        if tar is None:
+            raise LaunchError("tar is not on PATH")
         packed = subprocess.run(  # noqa: S603
-            ["tar", "-C", str(local), "-czf", "-", "."],  # noqa: S607
+            [tar, "-C", str(local), "-czf", "-", "."],
             capture_output=True,
             check=True,
             env={**os.environ, "COPYFILE_DISABLE": "1"},
@@ -307,7 +314,10 @@ class SshRemote:
         except subprocess.TimeoutExpired:
             return
         if packed.returncode == 0 and packed.stdout:
-            subprocess.run(["tar", "-C", str(local), "-xzf", "-"], input=packed.stdout, check=False)  # noqa: S603, S607
+            tar = shutil.which("tar")
+            if tar is None:
+                raise LaunchError("tar is not on PATH")
+            subprocess.run([tar, "-C", str(local), "-xzf", "-"], input=packed.stdout, check=False)  # noqa: S603
 
 
 @dataclass(slots=True)
@@ -666,10 +676,10 @@ def _spawn_reaper(out: Path) -> Callable[[str, float], None]:
                 [sys.executable, str(Path(__file__).resolve()), "reap", "--prefix", prefix, "--at", str(at)],
                 stdout=written, stderr=written, stdin=subprocess.DEVNULL, start_new_session=True,
             )  # fmt: skip
-        if platform.system() == "Darwin" and shutil.which("caffeinate"):
+        if platform.system() == "Darwin" and (caffeinate := shutil.which("caffeinate")):
             for pid in (reaper.pid, os.getpid()):
                 subprocess.Popen(  # noqa: S603
-                    ["caffeinate", "-i", "-w", str(pid)],  # noqa: S607
+                    [caffeinate, "-i", "-w", str(pid)],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                 )  # fmt: skip
 

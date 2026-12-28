@@ -1,5 +1,3 @@
-"""TTY driver, inline graphics placement, interactive browser, and live progress loop for Signal Deck."""
-
 from __future__ import annotations
 
 import os
@@ -56,6 +54,7 @@ from chaos_to_model.cli.deck.verify_scene import (
     VerifyState,
     render_verify,
 )
+from chaos_to_model.core.errors import ConfigError, UnitError, WorkspaceError
 
 if TYPE_CHECKING:
     from rich.console import Console
@@ -126,8 +125,6 @@ _TOO_SMALL_MAX_PAD_Y = 4
 
 @dataclass(frozen=True, slots=True)
 class ShowRequest:
-    """Parameters governing a `c2m show` Signal Deck presentation."""
-
     snapshot: DeckSnapshot
     console: Console
     still: bool = False
@@ -137,8 +134,6 @@ class ShowRequest:
 
 @dataclass(frozen=True, slots=True)
 class BrowseRequest:
-    """Parameters governing an interactive `c2m show` Signal Deck browser session."""
-
     snapshot: DeckSnapshot
     console: Console
     row_ids: tuple[str, ...]
@@ -152,8 +147,6 @@ class BrowseRequest:
 
 @dataclass(frozen=True, slots=True)
 class VerifyRequest:
-    """Parameters governing a `c2m verify` Act 6 Verify & Audit Console presentation."""
-
     state: VerifyState
     console: Console
     still: bool = False
@@ -161,14 +154,12 @@ class VerifyRequest:
 
 
 def deck_mode(env: Mapping[str, str] | None = None) -> str:
-    """Return normalized `C2M_DECK` mode (`auto`, `cassette`, `compact`, `live`, `static`, `plain`, `off`)."""
     source = os.environ if env is None else env
     raw = source.get(_DECK_ENV, "auto").strip().lower()
     return _DECK_MODES.get(raw, "auto")
 
 
 def reel_style(env: Mapping[str, str] | None = None) -> ReelStyle:
-    """Return the Cassette Deck reel rendering style (`braille` by default, or `blocks`)."""
     source = os.environ if env is None else env
     raw = source.get(_REELS_ENV, "braille").strip().lower()
     if raw in ("blocks", "quadrants"):
@@ -177,7 +168,6 @@ def reel_style(env: Mapping[str, str] | None = None) -> ReelStyle:
 
 
 def alt_offsets(cols: int, rows: int, width: int, height: int) -> tuple[int, int]:
-    """Return 1-based `(row_offset, col_offset)` centering a `(width, height)` canvas in `(cols, rows)`."""
     return max(1, (rows - height) // 2 + 1), max(1, (cols - width) // 2 + 1)
 
 
@@ -186,7 +176,6 @@ def can_browse_interactive(
     *,
     env: Mapping[str, str] | None = None,
 ) -> bool:
-    """Return whether stdin and `console` form a foreground TTY suitable for interactive browsing."""
     keys = _keys_fd()
     return keys is not None and tty_io.is_foreground_tty(console, keys, env=env)
 
@@ -196,7 +185,6 @@ def inline_protocol(
     *,
     force: bool | None = None,
 ) -> InlineProtocol:
-    """Detect whether the current terminal supports Kitty or iTerm2 inline graphics."""
     source = os.environ if env is None else env
     pref = source.get(_IMAGES_ENV, "auto").strip().lower()
     result: InlineProtocol = "none"
@@ -224,7 +212,6 @@ def can_show_deck(
     force: bool | None = None,
     env: Mapping[str, str] | None = None,
 ) -> bool:
-    """Return whether `c2m show` should render Grand Signal Deck Live instead of classic plain text."""
     if force is False:
         return False
     if force is True:
@@ -245,7 +232,6 @@ def can_live_deck(
     *,
     env: Mapping[str, str] | None = None,
 ) -> bool:
-    """Return whether `render.progress()` should display the live Grand Signal Deck execution crown."""
     source = os.environ if env is None else env
     mode = deck_mode(source)
     if mode in ("off", "plain", "static"):
@@ -268,7 +254,6 @@ def viewport_size(
     width: int | None = None,
     height: int | None = None,
 ) -> tuple[int, int]:
-    """Resolve terminal `(columns, lines)` preferring the live OS tty ioctl, then env vars, then Rich."""
     if width is not None and height is not None:
         return max(1, width), max(1, height)
     size = tty_io.terminal_size(console.file)
@@ -296,7 +281,6 @@ def show_still(
     media: MediaLoader | None = None,
     protocol: InlineProtocol = "none",
 ) -> None:
-    """Print Grand Signal Deck Live immediately at rest (supporting Rich consoles and inline images)."""
     use_inline = options.inline_images and protocol != "none" and media is not None
     opts = replace(options, inline_images=use_inline)
     picture = render_show(snapshot, at=None, options=opts)
@@ -331,7 +315,6 @@ def play_show(
     *,
     env: Mapping[str, str] | None = None,
 ) -> None:
-    """Present Grand Signal Deck Live for `request.snapshot`: animated on live TTYs, static otherwise."""
     mode = deck_mode(env)
     cols, rows = viewport_size(request.console)
     reserve = _PROMPT_RESERVE_ROWS if request.console.is_terminal else 0
@@ -435,7 +418,6 @@ def verify_still(
     width: int | None = None,
     height: int | None = None,
 ) -> None:
-    """Print the settled Act 6 Verify & Audit Console immediately at rest."""
     cols, rows = viewport_size(console, width=width, height=height)
     reserve = _PROMPT_RESERVE_ROWS if console.is_terminal else 0
     fit_w = max(1, width) if width is not None else min(VERIFY_FULL_W, cols)
@@ -487,7 +469,6 @@ def play_verify(
     *,
     env: Mapping[str, str] | None = None,
 ) -> None:
-    """Present the Act 6 Verify & Audit Console: progressive reveal on live TTYs, static otherwise."""
     mode = deck_mode(env)
     cols, rows = viewport_size(request.console)
     fit_w, fit_h = _verify_size_for(cols, rows)
@@ -665,7 +646,6 @@ def browse_verify(  # noqa: PLR0913
     allow_show: bool = False,
     source: VerifySource = "show",
 ) -> VerifyExit:
-    """Run the interactive Act 6 Verify & Audit Console (`b` deck, `i` show, `q` quit)."""
     keys = _keys_fd()
     if keys is None or not tty_io.is_foreground_tty(console, keys, env=env):
         if not alt_screen:
@@ -748,8 +728,6 @@ def _put_lru[K, V](cache: OrderedDict[K, V], key: K, value: V, max_items: int) -
 
 
 class _BrowseCache:
-    """Thread-safe bounded LRU snapshot/media cache with single-worker neighbor prefetch."""
-
     def __init__(
         self,
         initial_id: str,
@@ -899,7 +877,7 @@ class _BrowseCache:
                 if not _slot_renderable(snap, kind):
                     continue
                 self.get_media(snap, kind, box_w, box_h)
-        except Exception:  # noqa: BLE001
+        except (ConfigError, UnitError, WorkspaceError, OSError, ValueError, LookupError, RuntimeError):
             return
         finally:
             with self._lock:
@@ -963,7 +941,6 @@ def browse_show(  # noqa: PLR0913
     manage_alt_screen: bool = False,
     allow_back: bool = False,
 ) -> BrowseExit:
-    """Run the interactive Signal Deck browser (`j/k` rows, `i` inline/ssh, `e` inspect, `q` quit)."""
     effective_alt = alt_screen or manage_alt_screen
     keys = _keys_fd()
     if request.still or keys is None or not tty_io.is_foreground_tty(request.console, keys, env=env):
@@ -1598,7 +1575,6 @@ def live_progress(
     *,
     command: str = "c2m pipeline",
 ) -> Generator[Callable[[str, int, int], None]]:
-    """Run the 15-row in-place **Grand Signal Deck Live** execution monitor during a pipeline run."""
     tracker = _LiveTracker(command)
     stop_evt = threading.Event()
     out = console.file
@@ -1706,12 +1682,10 @@ def _place_inline_images(
 
 
 def keys_fd() -> int | None:
-    """Return the active TTY file descriptor for interactive Signal Deck keyboard polling."""
     return _keys_fd()
 
 
 def read_key(keys: int, *, timeout: float) -> str | None:
-    """Read one key or escape-decoded arrow from `keys` within `timeout` seconds."""
     return _read_key(keys, timeout=timeout)
 
 

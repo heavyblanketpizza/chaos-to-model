@@ -151,8 +151,7 @@ class Stage(Protocol):
     @property
     def config(self) -> Frozen: ...
 
-    @property
-    def executor(self) -> ExecutorSpec: ...
+    executor: ExecutorSpec
 
     def pending(self, ctx: StageContext) -> Iterator[Unit]: ...
 

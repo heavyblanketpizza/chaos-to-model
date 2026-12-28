@@ -1,5 +1,3 @@
-"""Act 1 Opening Boot screen: Boss Cabinet + unified lower POST & TAPE LOADER bay."""
-
 from __future__ import annotations
 
 import platform
@@ -48,8 +46,6 @@ _BAY_CHROME_ROWS = 6
 
 @dataclass(frozen=True, slots=True)
 class BootCheck:
-    """One Power-On Self-Test (`POST`) diagnostic row inside the lower cabinet bay."""
-
     tag: str
     detail: str
     accent: int
@@ -58,8 +54,6 @@ class BootCheck:
 
 @dataclass(frozen=True, slots=True)
 class BootRuntimeInfo:
-    """Instantaneous runtime and workspace metadata used to populate Act 1 POST checks."""
-
     sandbox: bool = True
     read_model: str = "docling"
     gen_model: str = ""
@@ -71,8 +65,6 @@ class BootRuntimeInfo:
 
 @dataclass(frozen=True, slots=True)
 class BootScreenState:
-    """Complete Act 1 opening boot state for Boss Cabinet + lower POST + TAPE LOADER bay."""
-
     command: str
     checks: tuple[BootCheck, ...]
     tape_note: str
@@ -83,7 +75,6 @@ class BootScreenState:
 
 
 def default_boot_checks(info: BootRuntimeInfo | None = None) -> tuple[BootCheck, ...]:
-    """Build real, instantaneous runtime POST diagnostics for Act 1 boot."""
     cfg = info or BootRuntimeInfo()
     sys_name = platform.system() or "OS"
     release = platform.release() or ""
@@ -153,7 +144,6 @@ def default_boot_checks(info: BootRuntimeInfo | None = None) -> tuple[BootCheck,
 
 
 def banner_origin(width: int, height: int, banner_w: int, banner_h: int) -> tuple[int, int]:
-    """Compute settled top-left `(bx, by)` placing Boss Cabinet above the lower POST cabinet."""
     bx = max(0, (width - banner_w) // 2)
     by = 4 if height >= _TALL_MIN_H else 1
     by = min(by, max(0, height - banner_h))
@@ -481,7 +471,6 @@ def render_opening_boot(
     height: int,
     progress: float = 1.0,
 ) -> tuple[cv.DeckCanvas, Rect]:
-    """Render Act 1 Boss Cabinet + unified lower POST & TAPE LOADER cabinet bay."""
     scr = cv.DeckCanvas(width, height, fill_bg=pal.BG)
     p = cv.clamp(progress)
     tall = height >= _TALL_MIN_H

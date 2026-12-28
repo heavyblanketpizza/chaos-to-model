@@ -1,5 +1,3 @@
-# pyright: reportUnknownMemberType=false
-
 import base64
 import binascii
 import io
@@ -92,7 +90,6 @@ def page_image_of(value: object, *, max_side: int) -> PageImage:
 
 
 def load_raster_page_image(path: Path, *, page_no: int = 1, max_side: int = 1200) -> PageImage:
-    """Load an already-ingested CAS raster page image in-process without subprocess overhead."""
     try:
         image, (per_x, per_y) = shown_frame(path, page_no)
         page_width, page_height = image.width / per_x, image.height / per_y

@@ -1,8 +1,9 @@
 from collections.abc import Callable, Iterable, Iterator
 from functools import partial
-from typing import ClassVar, cast
+from pathlib import Path
+from typing import ClassVar, Protocol, cast
 
-from chaos_to_model.adapters.docling import DoclingAdapter, ensure_models, shared_adapter
+from chaos_to_model.adapters.docling import Conversion, ensure_models, shared_adapter
 from chaos_to_model.adapters.engine import OCR
 from chaos_to_model.adapters.sniff import MediaType
 from chaos_to_model.config import ParseConfig
@@ -16,6 +17,17 @@ from chaos_to_model.store.rows import PageRange, ParseRow, make_object
 from chaos_to_model.store.tables import quote
 
 type Routes = list[tuple[int, str]]
+
+
+class DocumentConverter(Protocol):
+    def convert(
+        self,
+        path: Path,
+        media: MediaType,
+        *,
+        page_range: tuple[int, int] | None,
+        full_page_ocr: bool,
+    ) -> Conversion: ...
 
 
 def contiguous_runs(pages: Iterable[int]) -> list[tuple[int, int]]:
@@ -42,7 +54,7 @@ class ParseStage:
     owns: ClassVar[tuple[str, ...]] = ("parse",)
 
     def __init__(
-        self, config: ParseConfig, adapter_factory: Callable[[], DoclingAdapter] | None = None
+        self, config: ParseConfig, adapter_factory: Callable[[], DocumentConverter] | None = None
     ) -> None:
         self.config = config
         self.executor = ExecutorSpec(kind="sandbox", prepare=ensure_models)

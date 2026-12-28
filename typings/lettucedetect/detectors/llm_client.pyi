@@ -1,0 +1,3 @@
+from typing import Any
+
+def build_generative_schema(*, explain: bool = ...) -> dict[str, Any]: ...

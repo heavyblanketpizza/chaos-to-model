@@ -191,10 +191,10 @@ def _sample_snapshot(
             ref="#/pictures/43",
             label="picture",
             text="한국산개구리 사진",
-            left=115.0,
-            top=126.0,
-            right=292.0,
-            bottom=259.0,
+            left_pt=115.0,
+            top_pt=126.0,
+            right_pt=292.0,
+            bottom_pt=259.0,
             active=visual is not None,
             tag="PROOF 1 · #/pictures/43" if visual is not None else "",
         ),
@@ -202,10 +202,10 @@ def _sample_snapshot(
             ref="#/texts/465",
             label="text",
             text="분포 : 전국(제주도 제외)",
-            left=78.0,
-            top=322.0,
-            right=400.0,
-            bottom=340.0,
+            left_pt=78.0,
+            top_pt=322.0,
+            right_pt=400.0,
+            bottom_pt=340.0,
             active=text_proof is not None,
             tag="PROOF 2 · #/texts/465" if text_proof is not None else "",
         ),
@@ -1562,7 +1562,6 @@ def test_workspace_deck_raster_fast_path_skips_sandbox_and_invalidates_on_write(
     assert rendered is not None
     assert rendered.startswith(_PNG_SIG)
 
-    # Writing a second document must invalidate the cached deck DuckDB connection cleanly
     raw_png2 = png_of(
         PageImage(
             width=64,
@@ -1602,12 +1601,10 @@ def test_workspace_deck_page_png_handles_prefix_sha_and_corrupt_or_bomb_rasters(
     ws.ingest([ok_path])
     snap = ws.deck_snapshot(ws.deck_row_ids("documents")[0])
 
-    # Prefix doc_sha256 falls back to Workspace.page_image prefix expansion instead of raising ValueError
     prefix_png = ws.deck_page_png(replace(snap, doc_sha256=snap.doc_sha256[:12]))
     assert prefix_png is not None
     assert prefix_png.startswith(_PNG_SIG)
 
-    # Synthetic 20000x20000 PNG decompression bomb raises ValueError at adapter boundary -> None
     ihdr = struct.pack(">IIBBBBB", 20000, 20000, 8, 2, 0, 0, 0)
     bomb_bytes = (
         _PNG_SIG
@@ -1624,7 +1621,6 @@ def test_workspace_deck_page_png_handles_prefix_sha_and_corrupt_or_bomb_rasters(
         load_raster_page_image(objects.path_of(bomb_sha))
     assert ws.deck_page_png(replace(snap, doc_sha256=bomb_sha, page_asset_path=None)) is None
 
-    # Corrupt CAS raster bytes also fall back cleanly to None (both sandboxed and non-sandboxed)
     corrupt_sha = str(objects.put_bytes(b"not a valid png"))
     assert ws.deck_page_png(replace(snap, doc_sha256=corrupt_sha, page_asset_path=None)) is None
     ws_nosandbox = Workspace.open(ws_root, sandbox=False)
@@ -1715,14 +1711,12 @@ def test_show_crown_fft_paints_on_deep_bg_and_updates_across_live_ticks() -> Non
             for c in range(x0, x0 + width)
         ]
 
-    # Settled and live full/compact renders paint Crown FFT over pal.DEEP (never pal.VOID)
     for w, h, fft_x0, fft_w in ((FULL_MIN_W, FULL_MIN_H, 3, 22), (COMPACT_MIN_W, COMPACT_MIN_H, 2, 14)):
         settled = render_show(snap, at=None, options=RenderOptions(width=w, height=h))
         settled_cells = _crown_cells(settled, fft_x0, fft_w)
         assert all(bg != pal.VOID for _, _, bg in settled_cells)
         assert any(bg == pal.DEEP for _, _, bg in settled_cells)
 
-    # Live clock ticks animate the Crown FFT and mini-reels
     live_a = render_show(
         snap, at=None, options=RenderOptions(width=FULL_MIN_W, height=FULL_MIN_H, live_clock=1.0)
     )
@@ -1734,7 +1728,6 @@ def test_show_crown_fft_paints_on_deep_bg_and_updates_across_live_ticks() -> Non
     assert all(bg != pal.VOID for _, _, bg in cells_a + cells_b)
     assert cells_a != cells_b
 
-    # Explicit RtaFftState snapshots drive distinct live Crown FFT frames
     rta = RtaFftState(initial_mode="play")
     fft_1 = rta.step(1.2, mode="play", activity=0.72)
     fft_2 = rta.step(2.9, mode="play", activity=0.85)
@@ -1758,7 +1751,6 @@ def test_show_vernier_gutter_renders_neon_double_bar_on_exact_proof_overlap() ->
     assert base.visual_proof is not None
     assert base.text_proof is not None
 
-    # Overlapping visual [0.20..0.55] and text [0.40..0.75] bands -> bright neon "║" in Vernier gutter col 102
     overlapping = replace(
         base,
         visual_proof=replace(base.visual_proof, y0_frac=0.20, y1_frac=0.55),
@@ -1782,7 +1774,6 @@ def test_show_vernier_gutter_renders_neon_double_bar_on_exact_proof_overlap() ->
     assert vis_only_rows
     assert txt_only_rows
 
-    # Disjoint visual [0.10..0.28] and text [0.65..0.82] bands -> zero "║" overlap markers
     disjoint = replace(
         base,
         visual_proof=replace(base.visual_proof, y0_frac=0.10, y1_frac=0.28),
@@ -1819,7 +1810,6 @@ def test_show_toast_text_on_penultimate_row_and_verify_footer_key() -> None:
     assert "v" in footer
     assert "verify" in footer
 
-    # Single-phrase toast without a short key prefix also renders cleanly on row height - 2
     plain_toast = render_show(
         snap,
         at=None,
@@ -1862,7 +1852,6 @@ def test_annotate_page_png_dual_proof_active_tags_do_not_overlap() -> None:
         ys = [y for _, y in coords]
         return min(xs), min(ys), max(xs) + 1, max(ys) + 1
 
-    # Two overlapping/adjacent active boxes whose naive top-left tags would collide directly
     box1_plain = DeckBox("#/pictures/1", "picture", 60.0, 120.0, 260.0, 240.0, active=True, tag="")
     box2_plain = DeckBox("#/texts/2", "text", 60.0, 124.0, 260.0, 260.0, active=True, tag="")
     box1_tagged = replace(box1_plain, tag="PROOF 1 · #/pictures/1")

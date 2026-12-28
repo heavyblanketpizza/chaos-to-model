@@ -1,5 +1,3 @@
-"""Full-screen Cassette Signal Deck renderer (`140..160` x `40..45`)."""
-
 from __future__ import annotations
 
 import math
@@ -584,7 +582,6 @@ def render_cassette(
     width: int = CASSETTE_FULL_W,
     height: int = CASSETTE_FULL_H,
 ) -> cv.DeckCanvas:
-    """Render the full-screen Cassette Signal Deck onto a deterministic `DeckCanvas`."""
     layout = build_cassette_layout(width, height)
     frame = _build_frame(state, layout)
     scr = cv.DeckCanvas(layout.width, layout.height, fill_bg=pal.BG)
@@ -614,10 +611,10 @@ def _sanitize_live_page(lp: CassetteLivePage | None) -> CassetteLivePage | None:
     elements = tuple(
         replace(
             el,
-            left=_finite(el.left),
-            top=_finite(el.top),
-            right=_finite(el.right),
-            bottom=_finite(el.bottom),
+            left_pt=_finite(el.left_pt),
+            top_pt=_finite(el.top_pt),
+            right_pt=_finite(el.right_pt),
+            bottom_pt=_finite(el.bottom_pt),
         )
         for el in lp.elements
     )
@@ -805,11 +802,6 @@ def _fmt_count(value: int) -> str:
     return f"{val / _BILLION:.2f}B"
 
 
-# ---------------------------------------------------------------------------
-# 1. Header Bar
-# ---------------------------------------------------------------------------
-
-
 def _draw_header(scr: cv.DeckCanvas, frame: _RenderFrame) -> None:
     _, y, w, _ = frame.layout.header
     state = frame.state
@@ -856,11 +848,6 @@ def _draw_model_pills(scr: cv.DeckCanvas, frame: _RenderFrame, *, right_limit: i
         rx = scr.rput(rx, y, dot_ch, dot_fg, pal.DEEP, bold=not is_off) - 1
         rx = scr.rput(rx, y, label, pal.DIM, pal.DEEP) - 2
     return rx
-
-
-# ---------------------------------------------------------------------------
-# 2. Manifest Panel
-# ---------------------------------------------------------------------------
 
 
 def _draw_manifest(scr: cv.DeckCanvas, frame: _RenderFrame) -> None:
@@ -970,11 +957,6 @@ def _manifest_row_style(
     if status == "quarantined":
         return "✗", pal.CORAL, pal.CORAL
     return "○", pal.SLATE, pal.DIM
-
-
-# ---------------------------------------------------------------------------
-# 3. J-CARD · C-17 Panel
-# ---------------------------------------------------------------------------
 
 
 def _draw_jcard(scr: cv.DeckCanvas, frame: _RenderFrame) -> None:
@@ -1100,11 +1082,6 @@ def _jcard_footer_status(frame: _RenderFrame, *, compact: bool) -> tuple[str, in
     if compact:
         return f"{done_n}/17 · {frame.state.side}", frame.side_accent
     return f"{done_n}/17 · side {frame.state.side}", frame.side_accent
-
-
-# ---------------------------------------------------------------------------
-# 4. TUNER · 88-108 FM Panel
-# ---------------------------------------------------------------------------
 
 
 def _flip_ease(progress: float) -> float:
@@ -1369,11 +1346,6 @@ def _tuner_wave_color(amp: float, peak: float) -> int:
         glow = (peak - _TUNER_PEAK_CYAN2) / (_TUNER_PEAK_ICE - _TUNER_PEAK_CYAN2)
         return pal.mix(base, pal.CYAN2, glow)
     return base
-
-
-# ---------------------------------------------------------------------------
-# 5. DECK — Hero Centerpiece Cassette Shell
-# ---------------------------------------------------------------------------
 
 
 _DECK_BORDER_COLORS: dict[TransportMode, int] = {
@@ -1713,8 +1685,6 @@ def _draw_face_label_oblique(
 
 
 class _PriorityDotBuffer:
-    """Single-pass priority-ranked 2x4 Braille or 2x2 Quadrant buffer rendered over pure CAS_VOID."""
-
     def __init__(self, width: int, height: int, *, quadrants: bool = False) -> None:
         self.width = max(1, width)
         self.height = max(1, height)
@@ -2798,11 +2768,6 @@ def _draw_flank_3col(
             target.put(c2, row, "▕", fp.rim_hairline, fp.body)
 
 
-# ---------------------------------------------------------------------------
-# 6. T+ LCD, 5 Native Transport Keys, and Progress Panel
-# ---------------------------------------------------------------------------
-
-
 def _draw_lcd(scr: cv.DeckCanvas, frame: _RenderFrame) -> None:
     lx, ly, lw, lh = frame.layout.lcd
     whole = max(0, int(frame.elapsed))
@@ -2970,11 +2935,6 @@ def _draw_mono_stage_track(
             scr.hline(x0, row, x1 - x0, "─", pal.GUTTER, pal.BG)
 
 
-# ---------------------------------------------------------------------------
-# 7. LEVELS Panel (Stereo VU Meters + 6 Corpus Counters)
-# ---------------------------------------------------------------------------
-
-
 def _draw_levels(scr: cv.DeckCanvas, frame: _RenderFrame) -> None:
     lx, ly, lw, lh = frame.layout.levels
     scr.panel(lx, ly, lw, lh, "LEVELS", pal.CYAN, right="VU", right_fg=pal.DIM, bg=pal.PANEL)
@@ -3110,11 +3070,6 @@ def _draw_counter_cell(
     scr.put(col, row, cv.fit(label, lbl_room), pal.DIM, pal.PANEL)
 
 
-# ---------------------------------------------------------------------------
-# 8. LIVE PAGE Panel
-# ---------------------------------------------------------------------------
-
-
 def _draw_live_page(scr: cv.DeckCanvas, frame: _RenderFrame) -> None:
     px, py, pw, ph = frame.layout.live_page
     state = frame.state
@@ -3209,11 +3164,6 @@ def _draw_live_page_meta(
         scr.put(mx, my + mh - 1, cv.fit("INLINE PNG" if inline else "WIREFRAME", mw), pal.SLATE, pal.PANEL)
 
 
-# ---------------------------------------------------------------------------
-# 9. TICKER Panel
-# ---------------------------------------------------------------------------
-
-
 def _draw_ticker(scr: cv.DeckCanvas, frame: _RenderFrame) -> None:
     tx, ty, tw, th = frame.layout.ticker
     scr.panel(tx, ty, tw, th, "TICKER", pal.BLUE, right="ledger", right_fg=pal.DIM, bg=pal.PANEL)
@@ -3268,11 +3218,6 @@ def _ticker_msg_color(level: Literal["info", "ok", "warn", "error"], *, newest: 
     return pal.ICE if newest else pal.BODY
 
 
-# ---------------------------------------------------------------------------
-# 10. Status Bar
-# ---------------------------------------------------------------------------
-
-
 def _draw_status_bar(scr: cv.DeckCanvas, frame: _RenderFrame) -> None:
     _, y, w, _ = frame.layout.status
     theme = frame.theme
@@ -3303,11 +3248,6 @@ def _draw_status_bar(scr: cv.DeckCanvas, frame: _RenderFrame) -> None:
 
     detail = frame.state.status_detail or f"{frame.state.active_stage_name or 'signal deck'} · ready"
     scr.put(x, y, cv.fit(detail, max(8, rx - x)), pal.BODY, pal.DEEP)
-
-
-# ---------------------------------------------------------------------------
-# Shared Helpers
-# ---------------------------------------------------------------------------
 
 
 def _put_centered(

@@ -1,6 +1,3 @@
-# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-# pyright: reportAttributeAccessIssue=false, reportPrivateImportUsage=false
-
 import base64
 import io
 import logging
@@ -36,7 +33,11 @@ if TYPE_CHECKING:
     from docling.datamodel.base_models import DocumentStream
     from docling.datamodel.document import ConversionResult
     from docling.document_converter import DocumentConverter
-    from docling_core.types.doc import DocItem, DoclingDocument, PictureItem, ProvenanceItem, TableItem
+    from docling_core.types.doc.common.reference import ProvenanceItem
+    from docling_core.types.doc.document import DoclingDocument
+    from docling_core.types.doc.items.node import DocItem
+    from docling_core.types.doc.items.picture.picture import PictureItem
+    from docling_core.types.doc.items.table.table import TableItem
 
 _EXTENSIONS: dict[MediaType, str] = {
     MediaType.PDF: "pdf",
@@ -89,7 +90,10 @@ class DocView:
 
 
 def read_document(document_json: str, *, pictures: bool = False) -> DocView:
-    from docling_core.types.doc import ContentLayer, DocItem, DoclingDocument, PictureItem  # noqa: PLC0415
+    from docling_core.types.doc.common.content_layer import ContentLayer  # noqa: PLC0415
+    from docling_core.types.doc.document import DoclingDocument  # noqa: PLC0415
+    from docling_core.types.doc.items.node import DocItem  # noqa: PLC0415
+    from docling_core.types.doc.items.picture.picture import PictureItem  # noqa: PLC0415
 
     document = DoclingDocument.model_validate_json(document_json)
     heights = {number: page.size.height for number, page in document.pages.items()}
@@ -111,7 +115,7 @@ def read_document(document_json: str, *, pictures: bool = False) -> DocView:
 
 
 def _picture_of(item: "DocItem", document: "DoclingDocument") -> str | None:
-    from docling_core.types.doc import PictureItem  # noqa: PLC0415
+    from docling_core.types.doc.items.picture.picture import PictureItem  # noqa: PLC0415
 
     parent = item.parent
     while parent is not None:
@@ -125,7 +129,7 @@ def _picture_of(item: "DocItem", document: "DoclingDocument") -> str | None:
 def _elements(
     item: "DocItem", document: "DoclingDocument", heights: Mapping[int, float], *, captions: str | None = None
 ) -> list[DocElement]:
-    from docling_core.types.doc import SectionHeaderItem, TextItem  # noqa: PLC0415
+    from docling_core.types.doc.items.text import SectionHeaderItem, TextItem  # noqa: PLC0415
 
     text, html, latex = _content(item, document)
     template = DocElement(
@@ -162,7 +166,10 @@ def _elements(
 
 
 def _content(item: "DocItem", document: "DoclingDocument") -> tuple[str, str | None, str | None]:
-    from docling_core.types.doc import DocItemLabel, PictureItem, TableItem, TextItem  # noqa: PLC0415
+    from docling_core.types.doc.items.picture.picture import PictureItem  # noqa: PLC0415
+    from docling_core.types.doc.items.table.table import TableItem  # noqa: PLC0415
+    from docling_core.types.doc.items.text import TextItem  # noqa: PLC0415
+    from docling_core.types.doc.labels import DocItemLabel  # noqa: PLC0415
 
     if isinstance(item, TableItem):
         return table_markdown(item), item.export_to_html(doc=document), None
@@ -223,7 +230,7 @@ class DoclingAdapter:
         converter = self._standard.get(full_page_ocr) or self._standard.setdefault(
             full_page_ocr, self._standard_converter(full_page_ocr=full_page_ocr)
         )
-        with _cut_short() as cut:
+        with cut_short() as cut:
             result, duration = _run(converter, path, media, page_range)
         conversion = _conversion(result, duration, ParseError, cut)
         if any("timeout" in error.lower() for error in _errors(result)):
@@ -275,8 +282,7 @@ class EmbeddedPicture:
 
 
 def extract_embedded_pictures(document_json: str) -> tuple[EmbeddedPicture, ...]:
-    """Decode embedded raster ImageRefs and native chart tables from Docling JSON (Office/ODF/HTML)."""
-    from docling_core.types.doc import DoclingDocument  # noqa: PLC0415
+    from docling_core.types.doc.document import DoclingDocument  # noqa: PLC0415
 
     document = DoclingDocument.model_validate_json(document_json)
     found: list[EmbeddedPicture] = []
@@ -390,7 +396,7 @@ def _source(path: Path, media: MediaType, directory: Path) -> "Path | DocumentSt
     return link
 
 
-class _CutShort(logging.Handler):
+class CutShort(logging.Handler):
     def __init__(self) -> None:
         super().__init__(logging.WARNING)
         self.messages: list[str] = []
@@ -406,8 +412,8 @@ class _CutShort(logging.Handler):
 
 
 @contextmanager
-def _cut_short() -> Generator[list[str]]:
-    handler = _CutShort()
+def cut_short() -> Generator[list[str]]:
+    handler = CutShort()
     loggers = [logging.getLogger(name) for name in _CUT_SHORT]
     for logger in loggers:
         logger.addHandler(handler)
@@ -500,13 +506,15 @@ def model_cache_dirs() -> tuple[Path, ...]:
 
 
 def ensure_models() -> None:
-    from docling.datamodel.pipeline_options import PdfPipelineOptions  # noqa: PLC0415
+    from docling.datamodel.pipeline_options import LayoutOptions, PdfPipelineOptions  # noqa: PLC0415
     from docling.models.stages.table_structure.table_structure_model import (  # noqa: PLC0415
         TableStructureModel,
     )
     from docling.models.utils.hf_model_download import download_hf_model  # noqa: PLC0415
 
-    spec = PdfPipelineOptions().layout_options.model_spec
-    download_hf_model(repo_id=spec.repo_id, revision=spec.revision)
+    layout_options = PdfPipelineOptions().layout_options
+    if isinstance(layout_options, LayoutOptions):
+        spec = layout_options.model_spec
+        download_hf_model(repo_id=spec.repo_id, revision=spec.revision)
     TableStructureModel.download_models()
     ensure_ocr_models()

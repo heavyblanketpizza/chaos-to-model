@@ -183,7 +183,7 @@ def _write(
             )
         )
         with _as_outcomes():
-            _place(staged, path, seen)
+            place_staged(staged, path, seen)
     _sync(path.parent)
     return "written", note
 
@@ -202,7 +202,7 @@ def _restore(session: "_Session", doc: str, path: Path) -> tuple[WriteOutcome, s
             _stage(path, staged, written.original_bytes, doc, b"")
         session.log(_restore_event(session, doc, path, digest, written.original_bytes))
         with _as_outcomes():
-            _place(staged, path, seen)
+            place_staged(staged, path, seen)
     _sync(path.parent)
     return "restored", None
 
@@ -273,7 +273,7 @@ def _stage(path: Path, staged: Path, size: int, doc: str, appended: bytes) -> Di
     return Digest(hasher.hexdigest())
 
 
-def _place(staged: Path, path: Path, seen: _Identity) -> None:
+def place_staged(staged: Path, path: Path, seen: _Identity) -> None:
     if _identity(path.lstat()) != seen:
         raise _Verdict("skipped", CHANGED_DURING)
     staged.replace(path)

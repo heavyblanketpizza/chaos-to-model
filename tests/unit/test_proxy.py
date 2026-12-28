@@ -1,5 +1,3 @@
-# pyright: reportUnknownMemberType=false
-
 import io
 import json
 from collections.abc import Callable, Generator, Mapping, Sequence
@@ -9,7 +7,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 from PIL import Image
 
@@ -36,6 +33,7 @@ from chaos_to_model.export.shards import export_file, write_parquet
 from chaos_to_model.proxy import Proxy, ProxyRun, compare_representation_arms
 from chaos_to_model.store.rows import ExportFile
 from tests import factories
+from tests.typed import write_parquet as write_parquet_table
 
 _HF_IMAGE_LIST = pa.list_(pa.struct([("bytes", pa.binary()), ("path", pa.string())]))
 
@@ -87,7 +85,7 @@ def _write_rows_file(
             else pa.array([row.get(key) for row in rows])
             for key in keys
         }
-        pq.write_table(pa.table(columns), target)
+        write_parquet_table(pa.table(columns), target)
     else:
         lines = [json.dumps(row, ensure_ascii=False) + "\n" for row in rows]
         target.write_bytes("".join(lines).encode("utf-8"))
@@ -285,8 +283,6 @@ class _MultimodalStub:
 
 @dataclass
 class _LegacyTextStub:
-    """Text-only Answers/Student stub with 2-arg reply/loglik (no ``images`` parameter)."""
-
     reply_text: str = "42"
     write_adapter: bool = False
 
@@ -488,11 +484,11 @@ def test_proxy_loads_parquet_multimodal_export_scores_task_matched_and_computes_
     stub = _MultimodalStub(
         name="mm",
         replies_by_image={
-            img_num: "41%",  # within 5% relaxed tolerance of 40%
-            img_anls: "Pamphlets",  # high ANLS (> 0.8) against "Pamphlet"
-            img_box: "[100, 100, 500, 500]",  # IoU 1.0 against [0.1, 0.1, 0.5, 0.5]
-            img_alt: "Busan",  # exact match
-            grey: "cannot see",  # blind image fails all 4
+            img_num: "41%",
+            img_anls: "Pamphlets",
+            img_box: "[100, 100, 500, 500]",
+            img_alt: "Busan",
+            grey: "cannot see",
         },
     )
     config = WorkspaceConfig(proxy=ProxyConfig(batch_size=2, iters=2))
@@ -510,19 +506,15 @@ def test_proxy_loads_parquet_multimodal_export_scores_task_matched_and_computes_
         "questions/rl.parquet",
         "questions/meta.parquet",
     }
-    # Training rows preserve embedded image bytes for VLM tuning
     assert len(stub.tuned[0]) == 2
     assert all(row["images"] == (img_train,) for row in stub.tuned[0])
-    # Adapter file recorded cleanly
     assert run.adapter is not None
     assert run.adapter.sha256 == sha256_file(result.path / run.adapter.path)
-    # Task-matched verifiers scored every open question
     by_id = {q.row_id: q for q in run.questions}
     assert by_id["rl-num"].exact == 1.0
     assert by_id["rl-anls"].exact > 0.8
     assert by_id["rl-box"].exact == 1.0
     assert by_id["alt-exact"].exact == 1.0
-    # Blind pass ran with neutral-grey PNG and populated MultimodalDelta
     assert run.multimodal_delta is not None
     assert run.multimodal_delta.acc_image.n == 4
     assert run.multimodal_delta.acc_image.clusters == 4
@@ -532,7 +524,6 @@ def test_proxy_loads_parquet_multimodal_export_scores_task_matched_and_computes_
     assert run.multimodal_delta.modality_gain.mean == pytest.approx(run.multimodal_delta.acc_image.mean)
     assert any(images == (grey,) for _, images in stub.calls)
 
-    # Cached run round-trips JSON cleanly, and legacy JSON without multimodal_delta still validates
     again = Proxy(tmp_path / "ws", config, stub).run(export_dir)
     assert again.reused
     assert again.run == run
@@ -571,15 +562,12 @@ def test_proxy_handles_eval_only_absent_adapter_legacy_text_answers_and_jsonl_st
         rl_meta=[_make_set_record("verl-1", qa_id="qa-v1", work_id="w1", split="test")],
         staged_assets={"assets/fig.png": fig_png},
     )
-    # iters=0 permits empty SFT train rows, legacy 2-arg Answers works, absent adapters file does not crash
     config = WorkspaceConfig(proxy=ProxyConfig(iters=0, batch_size=2))
     result = Proxy(tmp_path / "ws", config, _LegacyTextStub(reply_text="41", write_adapter=False)).run(
         export_dir
     )
     assert result.run.adapter is None
-    assert (
-        result.run.questions[0].exact == 1.0
-    )  # 41 is within 5% of 40 via extra_info.verifier_type="numeric"
+    assert result.run.questions[0].exact == 1.0
     assert result.run.multimodal_delta is not None
     assert result.run.multimodal_delta.acc_image.mean == 1.0
     assert result.run.multimodal_delta.acc_blind.mean == 1.0
@@ -614,7 +602,6 @@ def test_proxy_auto_selects_vlm_student_for_images_or_mlx_vlm_trainer_and_mlx_fo
     ]
     meta = [_make_set_record("r1", qa_id="qa-1", work_id="w1", split="test")]
 
-    # 1) Text-only TRL export -> selects _mlx, multimodal_delta is None
     text_dir = _write_export(
         tmp_path / "text_exp",
         trainer="mlx",
@@ -629,7 +616,6 @@ def test_proxy_auto_selects_vlm_student_for_images_or_mlx_vlm_trainer_and_mlx_fo
     assert chosen == ["mlx"]
     assert text_run.multimodal_delta is None
 
-    # 2) trainer="mlx-vlm" export (even without images) -> selects _mlx_vlm
     vlm_trainer_dir = _write_export(
         tmp_path / "vlm_trainer_exp",
         trainer="mlx-vlm",
@@ -642,7 +628,6 @@ def test_proxy_auto_selects_vlm_student_for_images_or_mlx_vlm_trainer_and_mlx_fo
     Proxy(tmp_path / "ws2", cfg).run(vlm_trainer_dir)
     assert chosen == ["mlx", "mlx-vlm"]
 
-    # 3) Image-bearing Parquet export with trainer="trl" -> selects _mlx_vlm automatically
     mm_dir = _write_export(
         tmp_path / "mm_exp",
         trainer="trl",
@@ -718,7 +703,6 @@ def test_proxy_compare_arms_compares_figure_caption_and_page_arms(tmp_path: Path
         "Full page",
     )
 
-    # Figure gets 2/2 (1.0), page gets 1/2 (0.5), caption gets 0/2 (0.0)
     stub = _MultimodalStub(
         name="arms",
         replies_by_image={fig_a: "10", fig_b: "20", page_a: "10", page_b: "wrong"},
@@ -736,7 +720,6 @@ def test_proxy_compare_arms_compares_figure_caption_and_page_arms(tmp_path: Path
     assert compared[1].candidate_mean.mean == pytest.approx(0.5)
     assert compared[1].difference.mean == pytest.approx(0.5)
 
-    # Disjoint workspaces raise ConfigError
     disjoint_dir = _write_export(
         tmp_path / "arm_disjoint",
         profile_name="other",
@@ -769,7 +752,6 @@ def test_proxy_extracts_openai_image_urls_routes_to_vlm_and_reports_all_progress
     img_b = _png_bytes((30, 210, 30))
     export_dir = tmp_path / "openai_exp"
 
-    # Unit check on _extract_images: messages, prompt, input.messages, JSON-encoded strings, URI skip, dedup
     (export_dir / "assets").mkdir(parents=True, exist_ok=True)
     (export_dir / "assets" / "a.png").write_bytes(img_a)
     (export_dir / "assets" / "b.png").write_bytes(img_b)
@@ -803,9 +785,8 @@ def test_proxy_extracts_openai_image_urls_routes_to_vlm_and_reports_all_progress
             ]
         },
     }
-    assert proxy_module._extract_images(row_multi, export_dir) == (img_a, img_b)  # pyright: ignore[reportPrivateUsage]
+    assert proxy_module.extract_images(row_multi, export_dir) == (img_a, img_b)
 
-    # End-to-end OpenAI multimodal export routes automatically to _mlx_vlm and emits all progress phases
     sft_rows = [
         {
             "id": "oa-sft-1",
@@ -881,7 +862,6 @@ def test_proxy_extracts_openai_image_urls_routes_to_vlm_and_reports_all_progress
     assert ("memo", 1, 1) in events
     assert events.index(("train", 0, 3)) < events.index(("train", 3, 3))
 
-    # ProxyReport defaults preserve backward compatibility and accept multimodal fields
     plain_report = proxy_module.ProxyReport(runs=(result,), comparison=None)
     assert plain_report.arm_comparisons == ()
     assert plain_report.family_warnings == ()

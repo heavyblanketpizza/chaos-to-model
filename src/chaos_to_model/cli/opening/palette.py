@@ -1,5 +1,3 @@
-"""Tokyo Night Signal Deck color tokens and RGB interpolation helpers for the CLI opening."""
-
 from collections.abc import Sequence
 
 NIGHT = 0x1A1B26
@@ -28,7 +26,6 @@ VU_STOPS = (TEAL, GREEN, GOLD, ORANGE, CORAL)
 
 
 def mix(first: int, second: int, amount: float) -> int:
-    """Linearly blend two 24-bit RGB colors."""
     weight = min(1.0, max(0.0, amount))
     red = (first >> 16) + ((second >> 16) - (first >> 16)) * weight
     green = (first >> 8 & 255) + ((second >> 8 & 255) - (first >> 8 & 255)) * weight
@@ -37,7 +34,6 @@ def mix(first: int, second: int, amount: float) -> int:
 
 
 def ramp(stops: Sequence[int], position: float) -> int:
-    """Interpolate evenly along a sequence of 24-bit RGB stops."""
     if len(stops) == 1:
         return stops[0]
     along = min(1.0, max(0.0, position)) * (len(stops) - 1)

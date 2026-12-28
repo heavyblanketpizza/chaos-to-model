@@ -105,7 +105,8 @@ class ContextStage:
     def run(self, unit: Unit, key: Digest, ctx: StageContext) -> Output:
         doc, name = str(unit.inputs["doc_sha256"]), str(unit.inputs["profile"])
         boilerplate = unit.inputs["boilerplate"]
-        assert isinstance(boilerplate, list)  # noqa: S101
+        if not isinstance(boilerplate, list):
+            raise TypeError(f"expected list for boilerplate input, got {type(boilerplate).__name__}")
         blocks = document_blocks(
             ctx.sql(), doc, self.profiles[name], frozenset(str(norm) for norm in boilerplate), Tally()
         )

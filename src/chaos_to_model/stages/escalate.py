@@ -11,6 +11,7 @@ from chaos_to_model.adapters.page_reader import read_layout_page
 from chaos_to_model.adapters.sniff import MediaType
 from chaos_to_model.config import BASE_READER, EscalateConfig, ParseConfig, ReaderConfig, ReaderIdentity
 from chaos_to_model.core.digest import Digest
+from chaos_to_model.core.errors import ConfigError
 from chaos_to_model.core.lineage import Lineage, SourceRef
 from chaos_to_model.core.model import Frozen
 from chaos_to_model.pipeline.stage import ExecutorSpec, HeadUpdate, Output, StageContext, Unit
@@ -175,7 +176,8 @@ class EscalateStage:
             texts[name] = page_texts(parse.docling_json).get(page_no, "")
             candidates.append(Candidate(reader=name, parse_id=parse.id))
             resolution = resolve(texts, self.escalate.preference, self.escalate.agree_threshold)
-        assert resolution is not None  # noqa: S101
+        if resolution is None:
+            raise ConfigError("escalate.readers must name at least one reader")
         selected = next(
             candidate.parse_id for candidate in candidates if candidate.reader == resolution.selected
         )
