@@ -304,17 +304,16 @@ def test_sidecar_serve_defaults_match_macos_and_linux_configs(tmp_path: Path) ->
     mac = load_config(ws / "c2m.toml", platform="darwin")
     linux = load_config(ws / "c2m.toml", platform="linux")
 
-    mlx_teacher = run_serve("mlx", "teacher")
-    assert f"--port 8080 --model {mac.generator.model}" in mlx_teacher
-    mlx_judge = run_serve("mlx", "judge")
-    assert f"--port 8080 --model {mac.judge.model}" in mlx_judge
+    for target, expected in (
+        ("teacher", f"--port 8080 --model {mac.generator.model}"),
+        ("judge", f"--port 8080 --model {mac.judge.model}"),
+        ("describer", f"--port 8003 --model {mac.figures.describer.model}"),
+        ("glm-ocr", f"--port 8001 --model {mac.readers['glm-ocr'].model}"),
+    ):
+        assert expected in run_serve("mlx", target)
     mlx_judge_text = run_serve("mlx", "judge", {"C2M_JUDGE_TEXT_ONLY": "1"})
     assert f"mlx_lm.server --host 127.0.0.1 --port 8080 --model {mac.judge.model}" in mlx_judge_text
     assert "python -m mlx_lm.server" not in mlx_judge_text
-    mlx_describer = run_serve("mlx", "describer")
-    assert f"--port 8003 --model {mac.figures.describer.model}" in mlx_describer
-    mlx_glm = run_serve("mlx", "glm-ocr")
-    assert f"--port 8001 --model {mac.readers['glm-ocr'].model}" in mlx_glm
 
     vllm_teacher = run_serve("vllm", "teacher")
     assert f"vllm serve {linux.generator.model} --host 127.0.0.1 --port 8080" in vllm_teacher
@@ -322,12 +321,15 @@ def test_sidecar_serve_defaults_match_macos_and_linux_configs(tmp_path: Path) ->
     vllm_judge = run_serve("vllm", "judge")
     assert f"vllm serve {linux.judge.model} --host 127.0.0.1 --port 8080" in vllm_judge
     assert "--tool-call-parser" not in vllm_judge
-    vllm_judge_qwen = run_serve("vllm", "judge", {"C2M_JUDGE_MODEL": linux.generator.model})
-    assert "--tool-call-parser qwen4" in vllm_judge_qwen
-    vllm_describer = run_serve("vllm", "describer")
-    assert f"vllm serve {linux.figures.describer.model} --host 127.0.0.1 --port 8003" in vllm_describer
-    vllm_glm = run_serve("vllm", "glm-ocr")
-    assert f"vllm serve {linux.readers['glm-ocr'].model} --host 127.0.0.1 --port 8001" in vllm_glm
+    assert "--tool-call-parser qwen4" in run_serve(
+        "vllm", "judge", {"C2M_JUDGE_MODEL": linux.generator.model}
+    )
+    assert f"vllm serve {linux.figures.describer.model} --host 127.0.0.1 --port 8003" in run_serve(
+        "vllm", "describer"
+    )
+    assert f"vllm serve {linux.readers['glm-ocr'].model} --host 127.0.0.1 --port 8001" in run_serve(
+        "vllm", "glm-ocr"
+    )
 
     bad = subprocess.run(
         ["bash", str(SIDECAR_SERVE), "bogus"],
