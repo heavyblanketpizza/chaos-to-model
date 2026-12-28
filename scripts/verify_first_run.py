@@ -352,7 +352,8 @@ def _check_linux_config_and_doctor(tmp: Path) -> None:
             .replace("http://127.0.0.1:8001/v1", url)
         )
         (min_ws / "c2m.toml").write_text(doc_cfg, encoding="utf-8")
-        checks = Workspace.open(min_ws, sandbox=False).doctor(platform="linux")
+        linux_cfg = load_config(min_ws / "c2m.toml", platform="linux")
+        checks = Workspace(min_ws, linux_cfg).doctor(platform="linux")
     failed_required = [c for c in checks if not c.ok and not c.optional]
     _check(not failed_required, f"Linux doctor failed required checks: {failed_required}")
     sandbox_checks = [c for c in checks if c.name == "sandbox"]
