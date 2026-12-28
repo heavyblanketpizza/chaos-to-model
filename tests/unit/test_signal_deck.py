@@ -1959,6 +1959,8 @@ def test_standalone_browse_show_alt_screen_fits_80x24_60x18_and_play_show_bounds
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("C2M_DECK", raising=False)
     snap1 = _sample_snapshot(mode="dual")
     snap2 = replace(snap1, row_id="0d0d388c6afff87e", row_full="0d0d388c6afff87e" + "1" * 48, page_no=12)
     rows = {snap1.row_full: snap1, snap2.row_full: snap2}

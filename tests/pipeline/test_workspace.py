@@ -646,6 +646,7 @@ def test_doctor_linux_parity_exits_zero_with_overlay_and_fails_when_sandbox_forc
     (root / "c2m.toml").write_text("", encoding="utf-8")
     shutil.copyfile(repo / "sidecar" / "c2m.linux.toml", root / "c2m.linux.toml")
     monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr("chaos_to_model.workspace.load_config", load_config)
     monkeypatch.setattr(
         "chaos_to_model.workspace._linux_checks",
         lambda: [Check("linux", ok=True, detail="Linux test"), Check("ocr", ok=True, detail="RapidOCR")],
@@ -677,6 +678,10 @@ def test_doctor_and_hints_cover_vision_embeddings_vlm_resolved_paths_and_busy_po
     offline: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(
+        "chaos_to_model.workspace._macos_checks",
+        lambda: [Check("macos", ok=True, detail="macOS test")],
+    )
     real_find_spec = importlib.util.find_spec
 
     def _find_spec(name: str, package: str | None = None) -> importlib.machinery.ModuleSpec | None:
